@@ -746,8 +746,11 @@ def _plist():
     for k in ('LOCALMODELS_PORT', 'LMSTUDIO_URL', 'LMSTUDIO_LOGS', 'LOCALMODELS_STATE', 'LMS', 'OPENCODE_DB', 'XDG_DATA_HOME'):
         if os.environ.get(k): env[k] = os.environ[k]
     env['LOCALMODELS_PY'] = PY                               # the stable interpreter path a worker is started with
+    # Interactive: with no ProcessType launchd throttles the job to priority 20 (31 for other programs), and the workers and
+    # any LM Studio server they start inherit it; on a saturated CPU the engines then answered at about a token a second.
     return dict(Label=LABEL, ProgramArguments=[PY, os.path.join(INSTALLED, 'bin', 'localmodels'), 'gateway'], RunAtLoad=True,
-                KeepAlive=True, ThrottleInterval=10, AbandonProcessGroup=True, StandardOutPath=os.path.join(LOGS, 'gateway.log'),
+                KeepAlive=True, ThrottleInterval=10, AbandonProcessGroup=True, ProcessType='Interactive',
+                StandardOutPath=os.path.join(LOGS, 'gateway.log'),
                 StandardErrorPath=os.path.join(LOGS, 'gateway.log'), EnvironmentVariables=env, SoftResourceLimits=dict(NumberOfFiles=8192))
 
 

@@ -165,7 +165,7 @@ git clone https://github.com/haedolabs/local-models-hub.git ~/local-models
 ```
 
 `install` does the following:
-- builds an immutable release of the code, `~/Library/Application Support/LocalModels/releases/<digest>/`, points `hub` there and starts the gateway's supervisor from it as a LaunchAgent (`KeepAlive`, `AbandonProcessGroup`, started at login);
+- builds an immutable release of the code, `~/Library/Application Support/LocalModels/releases/<digest>/`, points `hub` there and starts the gateway's supervisor from it as a LaunchAgent (`KeepAlive`, `AbandonProcessGroup`, `ProcessType` `Interactive`, started at login). With no `ProcessType`, launchd throttles a job to priority 20 against 31 for other programs, and its workers and any LM Studio server they start inherit that: on a saturated CPU the engines then answered at about one token a second;
 - writes the settings file if there is none, sized to this Mac: the measured default when its model is downloaded and two instances fit, else the largest downloaded model that fits, as two instances when two fit;
 - registers the MCP server at user scope (when `claude` is on `PATH`), adds the maintenance hook to `~/.claude/settings.json`, and adds one signpost line to `~/.claude/CLAUDE.md` (`--plugin` leaves all three to the plugin; `--no-claude` skips them);
 - links `localmodels` onto `PATH`.

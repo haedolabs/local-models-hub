@@ -175,6 +175,9 @@ def run(procs):
         t('fresh: SHARED/hub -> releases/D, the plist with AbandonProcessGroup, bootstrapped; gen 1 serves D on both addresses',
           code == 0 and h and h.get('code') == d1 and H.health(PORT, '::1').get('code') == d1 and os.path.islink(os.path.join(STATE, 'hub'))
           and plistlib.load(open(cli.PLIST, 'rb')).get('AbandonProcessGroup') is True, (code, words, tail() if code else ''))
+        kind = plistlib.load(open(cli.PLIST, 'rb')).get('ProcessType')
+        t('the plist makes the supervisor an Interactive job: with no ProcessType launchd throttles it to priority 20, and '
+          'the workers and an LM Studio server it starts inherit that', kind == 'Interactive', kind)
         procs.append(ld.job)
 
         print('install: nothing to deploy')
