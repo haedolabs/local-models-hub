@@ -1,6 +1,8 @@
 """cli - `localmodels`: every hub job as one command that prints a short summary.
 
-  localmodels                    status: gateway, LM Studio instances, peers, clients, admission queue
+  localmodels                    status: gateway, LM Studio instances, peers, clients, admission queue; with peers, whether
+                                 routing has shifted to them (this Mac's CPU at or above 90% busy for 5 s: peers' free
+                                 slots first for every kind until below 75% for 5 s; models.json "cpu_routing")
   localmodels open               the dashboard in the browser (http://localhost:1235)
   localmodels dash               the live console in a terminal (--once, --json)
   localmodels log [--hours 24]   request log by project: count, tokens, active and queued time
@@ -307,13 +309,18 @@ def door_link(force=False, timeout=8):
 
 
 def peer_lines(door_up=True):
-    """The status's lines about peers: one a peer, one when this Mac serves as one ([] when neither)."""
-    from . import peers
+    """The status's lines about peers: one a peer, one when routing has shifted to the peers (this Mac's CPU saturated,
+    routing.py), one when this Mac serves as one ([] when none)."""
+    from . import peers, routing
     out, seen = [], set()
     for p in peers.view():
         seen.add(p['name']); out.append('  ' + p['words'])                      # (the words begin 'peer <name>: ...')
     for name in peers.configured():
         if name not in seen: out.append(f"  peer {name}: not polled yet" + ('' if door_up else ' (gateway not running)'))
+    if seen or peers.configured():
+        try: rw = routing.words()
+        except Exception as e: rw = f'routing: could not read the CPU reading ({type(e).__name__}: {e})'   # shown, not recorded
+        if rw: out.append('  ' + rw)
     for w in peers.problems(): out.append(f'  peer settings error: {w}')
     if peers.serving():
         d = door_link() if door_up else None

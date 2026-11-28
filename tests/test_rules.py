@@ -2179,12 +2179,89 @@ def test_affinity():
     affinity.SIZE = size; affinity._seen.clear()
 
 
+def test_routing(box):
+    print("load-aware routing: this Mac's CPU busy fraction (mach tick deltas), a shift to the peers with hysteresis, and the slot order in one place")
+    from unittest.mock import patch
+    from localmodels import admission, routing
+    P, Q = 'qwen/qwen3.6-35b-a3b on m4pro', 'qwen/qwen3.6-35b-a3b on other'
+    t('the mach CPU ticks: four counters (user, system, idle, nice) that only grow',
+      (lambda a, b: a and b and len(a) == 4 and all(y >= x for x, y in zip(a, b)))(routing.ticks(), (time.sleep(0.05), routing.ticks())[1]), routing.ticks())
+    t('the busy fraction between two readings: user, system and nice over all ticks; a counter that wrapped at 2**32 still counts',
+      routing.busy_between((100, 50, 800, 50), (180, 70, 900, 50)) == 0.5 and routing.busy_between((2**32 - 10, 0, 0, 0), (30, 0, 40, 0)) == 0.5
+      and routing.busy_between((1, 1, 1, 1), (1, 1, 1, 1)) is None)
+    m = routing.Meter(window=3)
+    seq = [m.add(0, (0, 0, 0, 0)), m.add(1, (90, 0, 10, 0)), m.add(2, (180, 0, 20, 0)), m.add(3, (190, 0, 110, 0)), m.add(4, (200, 0, 200, 0))]
+    t('the meter: none from one reading, then the busy fraction over the last WINDOW seconds, not since the start',
+      seq[0] is None and seq[1] == 0.9 and seq[2] == 0.9 and seq[3] == round(190 / 300, 3) and seq[4] == round(110 / 300, 3), seq)
+    c = dict(above=0.9, below=0.75, seconds=5)
+    s = routing.Shift()
+    states = [s.step(b, k, c) for k, b in enumerate([0.95] * 5)]
+    t('above the threshold for less than its seconds: no shift yet', not any(states), states)
+    t('above it for its seconds: shifted, since then', s.step(0.95, 5, c) and s.since == 5)
+    t('between the two thresholds: still shifted (hysteresis)', s.step(0.8, 6, c) and s.step(0.76, 20, c))
+    t('below the lower threshold for less than its seconds: still shifted', all(s.step(0.5, 21 + k, c) for k in range(5)))
+    t('below it for its seconds: the normal order again', not s.step(0.5, 26, c))
+    s = routing.Shift()
+    flaps = [s.step(b, k, c) for k, b in enumerate([0.95, 0.95, 0.95, 0.8, 0.95, 0.95, 0.95, 0.95])]
+    t('a dip below the threshold starts the count again: no shift from a few busy seconds at a time', not any(flaps), flaps)
+    t('no reading: no shift', not routing.Shift().step(None, 0, c))
+    with patch.object(llmshare, 'settings', return_value=dict(families={})):
+        t('the default thresholds: 90% busy for 5 s shifts, below 75% for 5 s returns', routing.conf() == dict(above=0.9, below=0.75, seconds=5), routing.conf())
+    with patch.object(llmshare, 'settings', return_value=dict(families={}, cpu_routing=dict(above=0.8))):
+        t('"cpu_routing" in models.json sets them, the rest default', routing.conf() == dict(above=0.8, below=0.75, seconds=5), routing.conf())
+    with patch.object(llmshare, 'settings', return_value=dict(families={}, cpu_routing=False)):
+        t('"cpu_routing": false turns the shift off (the busy fraction is still measured)', routing.conf() is None)
+    for bad in ('on', dict(above='90%')):
+        try: llmshare.validate(dict(families={}, cpu_routing=bad)); rejected = False
+        except ValueError as e: rejected = 'cpu_routing' in str(e)
+        t(f'a "cpu_routing" of the wrong shape ({bad!r}) is not taken', rejected)
+
+    print('load-aware routing: the slot order')
+    o = routing.order
+    t('normal: a batch takes this Mac\'s first instance, the peers\' first instances, then the second instance here', o([B, C2], [P], 'batch') == [B, P, C2])
+    t('normal: a person waiting (chat, ask) takes this Mac\'s instances first', o([B, C2], [P], 'chat') == [B, C2, P] and o([B, C2], [P], 'ask') == [B, C2, P])
+    t('normal: a peer whose first instance is full comes after this Mac\'s', o([B, C2], [P], 'batch', first_free=lambda x: False) == [B, C2, P])
+    t('shifted: the peers come first for every kind', all(o([B, C2], [P], k, shifted=True) == [P, B, C2] for k in ('batch', 'chat', 'ask', 'other')))
+    t('shifted: a peer whose own CPU is saturated keeps its normal place; one that is not goes first',
+      o([B, C2], [P, Q], 'batch', shifted=True, busy_peer=lambda x: x == P) == [Q, B, P, C2]
+      and o([B, C2], [P], 'chat', shifted=True, busy_peer=lambda x: True) == [B, C2, P])
+    t('shifted with no peer up: this Mac\'s order', o([B, C2], [], 'batch', shifted=True) == [B, C2])
+    t('prefix affinity, normal: the conversation\'s own copy first', o([B, C2], [P], 'batch', prefer=C2) == [C2, B, P] and o([B, C2], [P], 'chat', prefer=P) == [P, B, C2])
+    t('prefix affinity, shifted: its own copy first among the peers, or first after them when it is on this Mac',
+      o([B, C2], [P, Q], 'batch', shifted=True, prefer=Q) == [Q, P, B, C2] and o([B, C2], [P], 'batch', shifted=True, prefer=C2) == [P, C2, B])
+    t('prefix affinity: a copy that is not a candidate changes nothing', o([B], [P], 'batch', prefer=C2) == [B, P])
+
+    print("load-aware routing: the sampler publishes the figure; every gateway reads it")
+    fake = [(0, 0, 0, 0)]
+    def ticking():                                   # every reading: 97 ticks busy, 3 idle
+        u, s_, i, n = fake[0]; fake[0] = (u + 90, s_ + 5, i + 3, n + 2); return fake[0]
+    with patch.object(admission, 'SAMPLE', os.path.join(box, 'routing-sample.json')), patch.object(admission, '_sample', {}), patch.object(admission, '_checked', 0), \
+         patch.object(routing, 'ticks', ticking), patch.object(routing, 'METER', routing.Meter()), patch.object(routing, 'SHIFT', routing.Shift()), \
+         patch.object(llmshare, 'settings', return_value=dict(families={}, cpu_routing=dict(above=0.9, below=0.75, seconds=0))), \
+         patch.object(admission, 'engines', return_value={}), patch.object(llmshare, 'recent_requests', return_value=[]):
+        from localmodels import models
+        with patch.object(models, 'memory', return_value=(64.0, 128.0)), patch.object(models, 'gpu', return_value={'limit_gb': 100}):
+            admission.refresh_sample(); time.sleep(0.02); sample = admission.refresh_sample()
+        cpu = sample.get('cpu') or {}
+        t('run/admission.json carries this Mac\'s CPU busy fraction and whether routing is shifted', cpu.get('busy') == 0.97 and cpu.get('saturated') is True and cpu.get('at'), sample)
+        admission._sample, admission._checked = {}, 0          # another gateway reads the published sample
+        t('another gateway reads the shift from the shared sample', routing.saturated() and routing.here().get('busy') == 0.97, routing.here())
+        v = routing.view()
+        t('the view says why: the busy fraction, since when, and the thresholds',
+          v.get('shifted') and '97%' in (v.get('words') or '') and '90%' in v['words'] and '75%' in v['words'], v)
+        llmshare._write(admission.SAMPLE, dict(sample, cpu=dict(cpu, at=time.time() - 60))); admission._checked = 0
+        t('a CPU reading a minute old: no shift (the normal order)', not routing.saturated() and not routing.view().get('shifted'))
+    a = routing.ticks()
+    t('a request\'s CPU: the busy fraction between its start and its end', 0 <= (routing.since(a) or 0) <= 1 and routing.since(None) is None, routing.since(a))
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-rulestest-')
     try:
         sandbox(box)
         test_recycle()
         test_affinity()
+        test_routing(box)
         test_admission(box)
         test_admission_sample(box)
         test_listing(box)

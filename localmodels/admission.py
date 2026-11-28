@@ -183,9 +183,12 @@ def engines():
 
 
 def refresh_sample():
-    """The memory-sampler role owns the probes and log calibration. Publish one snapshot for all workers and clients."""
-    from . import models
+    """The memory-sampler role owns the probes and log calibration. Publish one snapshot for all workers and clients:
+    memory, bytes per token, and this Mac's CPU busy fraction with the routing shift's state (`cpu`, routing.py)."""
+    from . import models, routing
     global _sample, _checked
+    try: cpu = routing.sample()                           # first: the CPU reading is cheap, and routing reads it (routing.py)
+    except Exception as e: cpu = None; llmshare._error('admission: CPU reading', e)
     gpu = models.gpu()
     used, total = models.memory(gpu.get('total_gb'))
     if not total or not 0 <= used <= total: return {}
@@ -197,7 +200,7 @@ def refresh_sample():
     if now - _ratio['at'] >= 60:
         rows = llmshare.recent_requests(200, 6, ratio_sample)
         _ratio.update(at=now, v=measured_ratio(rows))
-    sample = dict(at=now, used=used, total=total, others=_others['v'], limit=gpu.get('limit_gb') or 0, ratio=_ratio['v'])
+    sample = dict(at=now, used=used, total=total, others=_others['v'], limit=gpu.get('limit_gb') or 0, ratio=_ratio['v'], **({'cpu': cpu} if cpu else {}))
     os.makedirs(os.path.dirname(SAMPLE), mode=0o700, exist_ok=True)
     llmshare._write(SAMPLE, sample)
     with _lock: _sample, _checked = sample, time.monotonic()

@@ -15,7 +15,7 @@ runs while nobody looks, except the memory sample.
 """
 import collections, json, os, re, subprocess, threading, time
 
-from . import HOME, NAME, VERSION, admission, crashes, dash, errors, llmshare, maint, names, peers, recycle, sessions
+from . import HOME, NAME, VERSION, admission, crashes, dash, errors, llmshare, maint, names, peers, recycle, routing, sessions
 from . import names as names_mod          # colors() takes a parameter called names
 
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dash.html')
@@ -179,6 +179,8 @@ def _snapshot():
             for f in (p.get('families') or {}).values(): f['holders'] = {names.project(k): v for k, v in (f.get('holders') or {}).items()}
         out['link'] = dict(me=peers.me(), serving=peers.serving(), listening=peers.LISTEN.get('words'), problems=peers.problems())
     except Exception as e: out['peers'], out['link'] = [], dict(problems=[f'could not read the peers: {type(e).__name__}: {e}']); errors.record('snapshot: peers', e)
+    try: out['routing'] = routing.view()                               # the CPU shift: peers first while this Mac's CPU is saturated
+    except Exception as e: out['routing'] = None; errors.record('snapshot: routing', e)
     out['pool'] = dash.pool(out['mac'], out['peers'])                    # memory across this Mac and its peers
     out['errors'] = errors.summary(10)                                   # anything the error record holds from the last 10 minutes
     if out['errors'] and names.presenting(): out['errors'] = {k: v for k, v in out['errors'].items() if k != 'last'}   # (screenshot mode: a count only)

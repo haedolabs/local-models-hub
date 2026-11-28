@@ -546,7 +546,7 @@ def capacity_for(fam, front):
 def report(front=None):
     """This Mac as a peer sees itself (GET /hub/peer): {name, version, time, maintenance, listing_ok, families: {id:
     {copies, slots, busy, answering: {front: n}, holders: {project: n}, fingerprint, in_settings, ctx: {budget, load, by:
-    {front: tokens}}}}, keeper}: ctx is the context its usable copies may hold in flight (admission.budget), what they hold,
+    {front: tokens}}}}, keeper, memory, soc, cpu: {at, busy, saturated, since} (routing.py)}: ctx is the context its usable copies may hold in flight (admission.budget), what they hold,
     and how much of it each front sent, so a front sends only what fits. Never content."""
     from . import admission, crashes, models, recycle
     rows, busy, fams = llmshare.loaded(), llmshare.busy_slots(), {}
@@ -594,14 +594,15 @@ def report(front=None):
             w = models.guardrail_words(keeper['gpu'], size / 2**30, guardrail_mode())
             if w: keeper['warnings'].append(f'{base}: {w}')
     for base, w in recycle.held_back().items(): keeper['warnings'].append(f'{base}: {w}')
-    from . import dash
+    from . import dash, routing
     sample = admission.host_sample()
+    cpu = {k: v for k, v in routing.here().items() if k in ('at', 'busy', 'saturated', 'since')} or None   # a front passes over a saturated peer
     mem = dict(used=round(sample['used'], 1), total=round(sample['total'], 1), at=sample['at']) if sample else None
     try: chip = {k: v for k, v in dash.every('soc', 2, dash.soc).items() if k != 'cpu'}   # the front shows this host's chip at work
     except Exception as e: chip = None; errors.record('peer report: soc', e)
     return dict(hub='local-models', version=VERSION, batch_inference=1, ensure_embeddings=1, name=me(), time=round(time.time(), 1), maintenance=maint.view(), switching=maint.switching(),
                 listing_ok=llmshare.read_ok(), families={b: dict(f, answering=dict(f['answering']), holders=dict(f['holders'])) for b, f in fams.items()},
-                keeper=keeper, memory=mem, soc=chip)
+                keeper=keeper, memory=mem, soc=chip, cpu=cpu)
 
 
 # ---------------------------------------------------------------- the front's side: the link
@@ -832,6 +833,15 @@ class Link:
             limit = min(p.cap.get(fam, 0), p.first.get(fam, 0))
         return self.held(name, fam) < limit
 
+    def cpu(self, c):
+        """The CPU reading a peer gave in its last report: {at, busy, saturated, since}, or None (an older hub, or none yet)."""
+        _, name = split(c)
+        self.follow()
+        with self.lock:
+            p = self.peers.get(name)
+            d = (p.report or {}).get('cpu') if p and p.state == 'up' else None
+        return d if isinstance(d, dict) else None
+
     def give(self, c, h=None):
         fam, name = split(c)
         if h is not None: llmshare.Counted.give(h)
@@ -928,6 +938,7 @@ class Link:
                           keeper=rep.get('keeper'), version=rep.get('version'), batch_inference=rep.get('batch_inference'), their_name=rep.get('name'),
                           embedding_note=p.embedding_note,
                          memory=rep.get('memory') if p.state in ('up', 'maintenance') else None,
+                         cpu=rep.get('cpu') if p.state in ('up', 'maintenance') and isinstance(rep.get('cpu'), dict) else None,
                          soc=rep.get('soc') if p.state in ('up', 'maintenance') else None)
                 d['words'] = words(d)
                 out.append(d)
@@ -1087,4 +1098,6 @@ def words(p):
         bits.append(f"{b}: {n} instance{'s' if n != 1 else ''}, {f.get('free_here')}/{f.get('slots')} slots free for this gateway ({f.get('busy')} busy, {f.get('here')} from this gateway)")
     warn = [w for w in (p.get('route_words'), p.get('address_words'), p.get('embedding_note')) if w] + list((p.get('keeper') or {}).get('warnings') or [])
     if p.get('version') and p['version'] != VERSION: warn.append(f"runs release {p['version']}, this host {VERSION}")
+    cpu = p.get('cpu') or {}
+    if cpu.get('saturated') and isinstance(cpu.get('busy'), (int, float)): warn.append(f"its CPU saturated ({100 * cpu['busy']:.0f}% busy): not put first when this host's CPU is")
     return f"peer {name}: reachable{link} · " + ('; '.join(bits) or 'no model loaded') + (' · ' + '; '.join(warn) if warn else '')

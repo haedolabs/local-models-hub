@@ -356,6 +356,9 @@ def validate(d):
         if k in d and not _number(d[k], positive=positive): raise ValueError(f'"{k}" must be a number, not {d[k]!r}')
     for k in ('peers', 'serve'):
         if k in d and not isinstance(d[k], dict): raise ValueError(f'"{k}" must be an object')
+    v = d.get('cpu_routing')
+    if 'cpu_routing' in d and not (isinstance(v, bool) or isinstance(v, dict) and all(_number(x) for x in v.values())):
+        raise ValueError(f'"cpu_routing" must be true, false or an object of numbers (above, below, seconds), not {v!r}')
 
 
 def settings():

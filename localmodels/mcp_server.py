@@ -31,7 +31,7 @@ FOLDER = {'type': 'string', 'description': "a folder inside this session's proje
 TOOLS = [
     {'name': 'status', 'description': 'What is using the local models now: LM Studio and its loaded models (each instance\'s tokens since load against its '
      'recycle threshold), the gateway, its peers (replicas on other hosts that take requests when local slots are full) and link state (RTT, interface), every client using a model by '
-     'project and session (Claude Code or OpenCode), batch progress, crashes, stalled instances and recycles, the switched-off state (peers only: requests go to the peers), and the last hour by project.',
+     'project and session (Claude Code or OpenCode), batch progress, crashes, stalled instances and recycles, the switched-off state (peers only: requests go to the peers), load-aware routing (peers first while this Mac\'s CPU is saturated, and why), and the last hour by project.',
      'inputSchema': _o({})},
     {'name': 'guide', 'description': "The hub's rules for any project that uses the local models (endpoints, "
      "leases, swaps, local agents, logs). section=... reads one part; no section: the Now section and the section list.",

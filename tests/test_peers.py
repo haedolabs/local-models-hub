@@ -699,7 +699,8 @@ def test_two_doors(box):
     lms_b = lmstudio_home(os.path.join(peer_dir, 'lmstudio'), 'model: test/family\n')
     open(os.path.join(peer_dir, 'lmstudio', 'ps.json'), 'w').write(json.dumps([ps_row(F), ps_row('test/other', device='third-mac')]))
     json.dump(dict(name='peer', families={F: dict(key=F, copies=1, context=4096, parallel=2, recycle=False)},
-                   serve=dict(address='127.0.0.1', port=link_port), batch_at_once=2, headroom_gb=1), open(os.path.join(peer_dir, 'models.json'), 'w'))
+                   serve=dict(address='127.0.0.1', port=link_port), batch_at_once=2, headroom_gb=1, cpu_routing=False),   # its own CPU never judged saturated:
+              open(os.path.join(peer_dir, 'models.json'), 'w'))                                              # the test machine's load cannot move routing
     tok = os.path.join(peer_dir, 'peer-token'); open(tok, 'w').write(TOKEN + '\n'); os.chmod(tok, 0o600)
     env = dict(os.environ, LOCALMODELS_STATE=peer_dir, LOCALMODELS_PORT=str(peer_port), LMSTUDIO_URL=f'http://127.0.0.1:{up_b.server_address[1]}',
                LMS=lms_b, LMSTUDIO_LOGS=os.path.join(peer_dir, 'logs'), LOCALMODELS_NO_KEEPER='1')
@@ -824,6 +825,61 @@ def test_two_doors(box):
           len(mine) == 3 and all(x.get('copy') == 'test/family on peer' for x in mine), [(x.get('copy'), x.get('peer')) for x in logged(llmshare.REQUESTS, 9)])
         L.poll(force=True)
         t("at_once counts the peer's free slots: 2 here and 2 there", llmshare.at_once(F) == 4, llmshare.at_once(F))
+
+        print("two doors: load-aware routing: this Mac's CPU saturated, the peer's free slots first for every kind")
+        from localmodels import admission, cli, routing
+        code, rep = link('/hub/peer')
+        pc = rep.get('cpu') or {}
+        t("the peer's report carries its own CPU busy fraction and whether it judges itself saturated",
+          code == 200 and isinstance(pc.get('busy'), (int, float)) and 0 <= pc['busy'] <= 1 and pc.get('saturated') is False, pc)
+        L.poll(force=True)
+        t("this Mac's look at the peer keeps its CPU figure (for passing over a busy peer)",
+          isinstance((({p['name']: p for p in peers.view()}.get('peer') or {}).get('cpu') or {}).get('busy'), (int, float)) and not routing.peer_saturated(peers.cid(F, 'peer')))
+        hot = threading.Event(); hot_stop = threading.Event()
+        def publish_cpu():                               # the memory sampler's file, as a saturated CPU would write it
+            while not hot_stop.is_set():
+                now = time.time()
+                llmshare._write(admission.SAMPLE, dict(at=now, used=10.0, total=128.0, others=4.0, limit=100.0, ratio=3.0,
+                                                       cpu=dict(at=now, busy=0.98 if hot.is_set() else 0.2, saturated=hot.is_set(), since=now - 30, above=0.9, below=0.75)))
+                admission._checked = 0
+                hot_stop.wait(0.2)
+        ticks_ = [(0, 0, 0, 0)]
+        def fake_ticks():                                # this Mac's ticks: 4 of every 5 busy
+            u, s_, i, n_ = ticks_[0]; ticks_[0] = (u + 80, s_, i + 20, n_); return ticks_[0]
+        writer = threading.Thread(target=publish_cpu, daemon=True); real_ticks = routing.ticks; routing.ticks = fake_ticks
+        try:
+            writer.start(); time.sleep(0.3)
+            plan(A); plan(B)
+            code, r, h = ask('n1', kind='batch')
+            t('CPU not saturated: a batch request with every slot free is answered here, as before', code == 200 and [s_[1] for s_ in A.seen] == ['n1'] and not B.seen, (code, A.seen, B.seen))
+            hot.set(); time.sleep(0.5)
+            t('saturated: the routing shift is read from the sample', routing.saturated())
+            for kind_ in ('batch', 'chat', 'ask'):
+                plan(A); plan(B)
+                code, r, h = ask('s-' + kind_, kind=kind_)
+                t(f'saturated: one {kind_} request with every slot free goes to the peer', code == 200 and [s_[1] for s_ in B.seen] == ['s-' + kind_] and not A.seen, (code, A.seen, B.seen))
+            row_ = (logged(llmshare.REQUESTS) or [{}])[-1]
+            t("its log row: this Mac's CPU busy over the request, and that routing put the peers first",
+              row_.get('cpu') == 0.8 and row_.get('peers_first') is True and row_.get('peer') == 'peer', row_)
+            plan(A, 'slow', 'slow'); plan(B, 'slow', 'slow'); A.slow = B.slow = 2.0
+            out = together(('x1', {}), ('x2', {}), ('x3', {}), ('x4', {}), ordered=True)
+            t("saturated: a batch, four at once: the peer's two slots first, then this Mac's two instances; all answered",
+              all(out[k][0] == 200 for k in out) and sorted(s_[1] for s_ in B.seen) == ['x1', 'x2'] and [s_[1] for s_ in A.seen] == ['x3', 'x4'],
+              ({k: v_[0] for k, v_ in out.items()}, A.seen, B.seen))
+            lines = cli.peer_lines()
+            t('the status line says routing has shifted to the peers, and why', any('peers first' in x and '98%' in x for x in lines), lines)
+            hot.clear(); time.sleep(0.5)
+            plan(A); plan(B)
+            code, r, h = ask('n2', kind='batch')
+            row_ = (logged(llmshare.REQUESTS) or [{}])[-1]
+            t('the CPU free again: the normal order returns (answered here), and the row has no shift', code == 200 and [s_[1] for s_ in A.seen] == ['n2'] and not B.seen
+              and 'peers_first' not in row_ and row_.get('cpu') == 0.8, (code, A.seen, B.seen, row_))
+            t('the status says nothing of a shift', not any('peers first' in x for x in cli.peer_lines()), cli.peer_lines())
+        finally:
+            hot_stop.set(); writer.join(5); routing.ticks = real_ticks
+            try: os.remove(admission.SAMPLE)
+            except OSError: pass
+            admission._sample, admission._checked = {}, 0
 
         print('two doors: who a request is from, forwarded')
         with crashes._state() as st: st['down'] = {F: dict(crashed=time.time(), models=[F, F2], state='loading again')}

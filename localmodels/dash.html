@@ -814,6 +814,8 @@ function renderAlerts() {
     el('span', {}, el('b', {}, `${x.copy} stalled at ${clock(x.at)}`), ' ', el('span', {class: 'ink2'}, `(${x.why}). `), 'Out of routing, its requests resent; the instance manager reloads it.')));
   for (const w of Object.values((S.recycle && S.recycle.held) || {})) out.push(el('div', {class: 'alert warning', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'), el('span', {}, w)));
   if (S.recycle && S.recycle.words) out.push(el('div', {class: 'alert info', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '↻'), el('span', {}, S.recycle.words)));
+  if (S.routing && S.routing.words) out.push(el('div', {class: 'alert info', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '⇄'),   // the CPU shift (routing.py)
+    el('span', {}, el('b', {}, 'Routing: '), S.routing.words.replace(/^routing: /, ''))));
   for (const p of S.peers || []) {
     const said = [];
     if (p.state === 'refused') said.push(`peer ${p.name}: ${p.why}`);

@@ -42,7 +42,7 @@ only requests with the shared token, and only a model's work, the model listing 
 """
 import http.client, http.server, itertools, json, os, re, resource, select, socket, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 
-from . import HOME, VERSION, admission, affinity, batches, crashes, dash, errors, icon, llmshare, maint, names, peers, recycle, runs, web, whois
+from . import HOME, VERSION, admission, affinity, batches, crashes, dash, errors, icon, llmshare, maint, names, peers, recycle, routing, runs, web, whois
 
 llmshare.REMOTE = peers.LINK                            # slots on peers' copies are counted by this process's link
 PORT = llmshare.HUB_PORT
@@ -431,6 +431,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     _sent, _dialect, _link = False, 'openai', None      # _link: the front's name, for a request that came over the link
     _stall = None                                        # the instance a forward was cut from because it stalled (watchdog.py)
     _batch_pin, _batch_peers = None, ()
+    _shifted = False                                     # the last slot order put a peer first for the CPU shift (routing.py)
     _reserved = 0                                        # decoded body bytes charged to this worker's BODY_BUDGET
 
     def log_message(self, *a): pass
@@ -674,16 +675,16 @@ class Door(http.server.BaseHTTPRequestHandler):
         path = next(path for path, alias in batches.ROUTES.items() if route == alias)
         return self.generate(path, body, j, self.headers.get('X-Project'))
 
-    def _candidates(self, model, skip=(), kind=None):
+    def _candidates(self, model, skip=(), kind=None, prefer=None):
         """The copies this request may go to right now, in the order it takes them: the model's loaded copies, less those
         down after a crash or being drained for a recycle, and the family's copies on peers (peers.LINK: those up, with
-        the same model, and not skipped because this request failed there). A person waiting (chat, ask) takes this Mac's
-        copies first, the fastest per request; anything else takes each Mac's first copy before a second copy on any one
-        Mac, since a peer's GPU and memory are its own (measured: a second copy here added 23%, a peer 38%; GUIDE.md,
-        Peers). A request that names one copy goes to that copy, or to its siblings when that copy is down, draining or
-        stalled. [] when nothing can answer: the door then holds, or answers 503, never forwards the bare id. A request
-        that came over the link is answered here only (no chains of Macs). Switched off to peers only: the peers' copies
-        alone."""
+        the same model, and not skipped because this request failed there), in the slot order of routing.order: a person
+        waiting (chat, ask) takes this Mac's copies first, anything else each Mac's first copy before a second copy on
+        any one Mac; while this Mac's CPU is saturated, the peers' first for every kind; prefer (the conversation's own
+        copy, affinity.py) first. A request that names one copy goes to that copy, or to its siblings when that copy is
+        down, draining or stalled. [] when nothing can answer: the door then holds, or answers 503, never forwards the
+        bare id. A request that came over the link is answered here only (no chains of Macs). Switched off to peers only:
+        the peers' copies alone. self._shifted: whether the CPU shift put peers first in the last order built."""
         if maint.peers_only(): out = []
         else:
             away = crashes.down_copies(model) | recycle.draining() | crashes.stalled_copies(model)
@@ -698,16 +699,16 @@ class Door(http.server.BaseHTTPRequestHandler):
             ids = {r['id'] for r in llmshare.loaded() if r['state'] != 'LOADING' and r['id'] in out
                    and batches.pin(peers.fingerprint(r)) == self._batch_pin}
             out = [c for c in out if c in ids and llmshare.read_ok()]
+        there = []
         if not self._link and (llmshare.family(model) == model or not out):
             there = peers.LINK.replicas(model, skip)
             if self._batch_pin:
                 there = [c for c in there if peers.split(c)[1] in self._batch_peers
                          and batches.pin(peers.LINK.batch_fingerprint(c)) == self._batch_pin]
-            if there and len(out) > 1 and kind not in llmshare.PEOPLE:
-                first = [c for c in there if peers.LINK.first_free(c)]
-                out = out[:1] + first + out[1:] + [c for c in there if c not in first]
-            else: out += there
-        return out
+        shifted = bool(there) and routing.saturated()
+        got = routing.order(out, there, kind, peers.LINK.first_free, prefer, shifted, routing.peer_saturated)
+        self._shifted = shifted and bool(got) and peers.split(got[0])[1] is not None
+        return got
 
     def _hold(self, model, rec, mark, t0, until=None):
         """Wait while no copy can answer: the model crashed and is loading again, or the only copy is being recycled.
@@ -747,6 +748,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         except ValueError: xt = 0
         until = t0 + 0.9 * min(86400.0, max(5.0, xt)) if xt > 0 else None     # the program's own budget: never wait past it
         code, usage, waited, chosen, held, note, tries, peer = 0, {}, 0.0, model, 0.0, None, 0, None
+        cpu0, shifted = routing.ticks(), False           # this Mac's CPU over the request (its row's cpu), and whether the shift applied
         lease = None
         mark, need, room, prefer = None, 0, [None], None   # what the finally reads, whatever fails before the request goes out
         try:                                               # from the lease on: the finally always releases it and the marker
@@ -789,10 +791,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                     else: rec.pop('wait_for', None)
                     mark_write(mark, rec)
 
-            def eligible():
-                candidates = self._candidates(model, skip, kind)
+            def eligible():                                # the slot order, the conversation's own copy first (routing.order)
+                candidates = self._candidates(model, skip, kind, affinity.preferred(akey))
                 if self._batch_pin and not candidates: raise NoBatchReplica
-                return affinity.order(akey, candidates)
+                return candidates
 
             base = llmshare.family(model)
             m = maint.refusing()
@@ -823,6 +825,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                                            kind=kind, since=t0, publish=publish, need=need, fits=admission.fits, waiting=waiting,
                                            cancelled=lambda: client_gone(self.connection)) as (chosen, w):
                         waited += w
+                        shifted = self._shifted and peers.split(chosen)[1] is not None
                         if client_gone(self.connection): code, note = 499, 'client closed the connection while queued'; break
                         m = maint.refusing()
                         if m:                                       # maintenance began while it waited for its turn
@@ -875,13 +878,15 @@ class Door(http.server.BaseHTTPRequestHandler):
             if lease: end_lease(lease)
             if code >= 400 and code != 499 and note != 'maintenance' and not peers.split(chosen)[1]: crashes.nudge()   # maybe the model crashed: the keeper looks at once
             p, c = _usage(usage)
+            cpu = routing.since(cpu0)
             log(dict(at=round(time.time(), 1), project=project, session=who.get('session'), host_session=who.get('host_session'),
                      kind=kind, model=model, copy=chosen, endpoint=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1], status=code, stream=bool(j.get('stream')),
                      seconds=round(time.time() - t0, 2), waited=round(held + (waited or 0), 2), prompt_tokens=p, completion_tokens=c,
                      bytes=admission.prompt_bytes(body), ctx=need, **({'wait_for': room[0]} if room[0] else {}),   # sizes only, never content
                      **({'held': round(held, 2)} if held else {}), **({'note': note} if note else {}), **({'step': step} if step else {}),
                      **({'tries': tries} if tries > 1 else {}), **({'affinity': 'same' if chosen == prefer else 'moved'} if prefer and code == 200 else {}), **run, **({'peer': peers.split(chosen)[1]} if peers.split(chosen)[1] else {}),
-                     **({'from': front} if front else {})))
+                     **({'from': front} if front else {}), **({'cpu': cpu} if cpu is not None else {}),   # this Mac's CPU busy over it
+                     **({'peers_first': True} if shifted else {})))
 
     def _response_meta(self, resp):
         """Safe end-to-end metadata for SDKs; transport framing and hop-by-hop headers stay under the gateway's control."""
