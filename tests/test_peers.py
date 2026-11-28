@@ -841,7 +841,7 @@ def test_two_doors(box):
                 now = time.time()
                 llmshare._write(admission.SAMPLE, dict(at=now, used=10.0, total=128.0, others=4.0, limit=100.0, ratio=3.0,
                                                        cpu=dict(at=now, busy=0.98 if hot.is_set() else 0.2, saturated=hot.is_set(), since=now - 30, above=0.9, below=0.75)))
-                admission._checked = 0
+                admission._checked = float('-inf')     # reread at once (3.9's monotonic clock starts with the process)
                 hot_stop.wait(0.2)
         ticks_ = [(0, 0, 0, 0)]
         def fake_ticks():                                # this Mac's ticks: 4 of every 5 busy

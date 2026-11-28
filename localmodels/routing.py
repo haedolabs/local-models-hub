@@ -139,7 +139,7 @@ def peer_cpu(copy):
     """A peer's own CPU reading, from its last report ({} for an older hub or none)."""
     from . import peers
     try: return peers.LINK.cpu(copy) or {}
-    except Exception: return {}
+    except Exception as e: llmshare._error('routing: a peer\'s CPU reading', e); return {}
 
 
 def peer_saturated(copy):
@@ -172,7 +172,7 @@ def view():
     if not out['shifted']: return out
     from . import peers
     try: ps = [p for p in peers.view() if p.get('state') == 'up']
-    except Exception: ps = []
+    except Exception as e: ps = []; llmshare._error('routing: the peers\' view', e)
     out['passed'] = [p['name'] for p in ps if (p.get('cpu') or {}).get('saturated')]
     calm = [p['name'] for p in ps if p['name'] not in out['passed']]
     why = (f"this Mac's CPU {100 * d['busy']:.0f}% busy" + (f" since {time.strftime('%H:%M:%S', time.localtime(d['since']))}" if d.get('since') else '')

@@ -319,7 +319,7 @@ def peer_lines(door_up=True):
         if name not in seen: out.append(f"  peer {name}: not polled yet" + ('' if door_up else ' (gateway not running)'))
     if seen or peers.configured():
         try: rw = routing.words()
-        except Exception as e: rw = f'routing: could not read the CPU reading ({type(e).__name__}: {e})'   # shown, not recorded
+        except Exception as e: rw = f'routing: could not read the CPU reading ({type(e).__name__}: {e})'   # not recorded: shown to the person running the command
         if rw: out.append('  ' + rw)
     for w in peers.problems(): out.append(f'  peer settings error: {w}')
     if peers.serving():

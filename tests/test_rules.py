@@ -2244,12 +2244,12 @@ def test_routing(box):
             admission.refresh_sample(); time.sleep(0.02); sample = admission.refresh_sample()
         cpu = sample.get('cpu') or {}
         t('run/admission.json carries this Mac\'s CPU busy fraction and whether routing is shifted', cpu.get('busy') == 0.97 and cpu.get('saturated') is True and cpu.get('at'), sample)
-        admission._sample, admission._checked = {}, 0          # another gateway reads the published sample
+        admission._sample, admission._checked = {}, float('-inf')   # another gateway reads the published sample (3.9's monotonic clock starts with the process)
         t('another gateway reads the shift from the shared sample', routing.saturated() and routing.here().get('busy') == 0.97, routing.here())
         v = routing.view()
         t('the view says why: the busy fraction, since when, and the thresholds',
           v.get('shifted') and '97%' in (v.get('words') or '') and '90%' in v['words'] and '75%' in v['words'], v)
-        llmshare._write(admission.SAMPLE, dict(sample, cpu=dict(cpu, at=time.time() - 60))); admission._checked = 0
+        llmshare._write(admission.SAMPLE, dict(sample, cpu=dict(cpu, at=time.time() - 60))); admission._checked = float('-inf')
         t('a CPU reading a minute old: no shift (the normal order)', not routing.saturated() and not routing.view().get('shifted'))
     a = routing.ticks()
     t('a request\'s CPU: the busy fraction between its start and its end', 0 <= (routing.since(a) or 0) <= 1 and routing.since(None) is None, routing.since(a))
