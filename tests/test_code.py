@@ -449,6 +449,19 @@ def main():
         t("the color setting: Haedo Labs™ Sapphire is the default, with the system accent (/hub/accent) and one's own color, kept per browser",
           '<option value="sapphire">color: Haedo Labs™ Sapphire</option>' in page and "fetch('/hub/accent')" in page and 'type="color" id="accent-own"' in page
           and "localStorage.setItem('lm-accent'" in page and 'style="fill: var(--brand)"' in page)
+        t('the run to watch has a tile of its own (items done of its size, its phases as one bar, its finish), drawn on every snapshot',
+          'id="run-tile"' in page and 'function renderRun()' in page and "guard('Run', renderRun)" in page and "phaseBar(r, 'segbar')" in page and 'id="k-cc"' not in page)
+        t("each phase leads with its state in words (now, next, later, done), the same words in the Clients card and the Run tile's hover",
+          "const STATE = {running: 'now', waiting: 'next', later: 'later', done: 'done'}" in page and "el('i', {class: 'state'}, STATE[s])" in page
+          and 'function phaseStates(ps)' in page and "tag('later'," in page and "${STATE[st] || st}: ${r.phases[i].name}" in page)
+        t("the Queued tile's parts come from the reading its number does, so they add up",
+          "`${waiting - people} batch · ${people} interactive`" in page and 'q.others' not in page)
+        t('a table with no room for a row says what it left out (a run\'s progress, clients, agent jobs), not only how many',
+          'function hiddenWords(rows)' in page and "{'data-what': 'progress'}" in page and "{'data-what': 'client'}" in page and "{'data-what': 'agent job'}" in page)
+        t('the throughput tile reads at least one bucket of the chart in every window, and says how long a span',
+          'per = Math.max(1, Math.round(60 / H.step))' in page and "tokens/s, last ${per * H.step > 90 ? span(per * H.step) : 'minute'}" in page)
+        t('routine upkeep (a recycle) is one line naming the replica, with the gateway\'s whole account on hover',
+          'function recycleWords(r)' in page and "title: S.recycle.words" in page and 'function copyWords(id)' in page)
         t('the check catches the kind of slip it is for (a helper removed while still passed as a callback)',
           js_undefined('<script>function a(xs) { return xs.map(short).join(", "); }</script>') == ['short'])
         print('the inventories kept by hand')

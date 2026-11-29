@@ -110,6 +110,8 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .kpis { display: flex; gap: 10px; }
 .kpis > .card { flex: 1 1 0; min-width: 0; }
 .kpis > .soc { flex-grow: 1.35; }            /* a chip and three lines: room for "m4pro GPU 100% CPU 100%" beside the chip at 1512 px */
+.kpis > .run { flex-grow: 1.15; }            /* the run to watch: its items, its phases as a bar, and when it is done, on one line each */
+.tile .segbar { margin: 6px 0 4px; }
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
 .soc .socbody { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .soc .socnums { min-width: 0; flex: 1; }
@@ -253,7 +255,10 @@ td.sub.prog { padding-top: 0; padding-bottom: 3px; }
 .segbar > div.waiting > div { opacity: 0.55; }
 .segbar.inl { flex: 0 0 120px; margin: 0; }                     /* beside the run's words, on its one line */
 .phwords { display: flex; flex-wrap: wrap; gap: 2px 14px; }
-.phwords .done { color: var(--muted); }
+.phwords .done, .phwords .later { color: var(--muted); }
+.phwords .state { font: 500 10px/1 "Libre Franklin", system-ui, sans-serif; font-style: normal; text-transform: uppercase; letter-spacing: .14em;
+                  color: var(--muted); margin-right: 5px; }   /* now, queued, done: the state before the phase's name */
+.phwords .running .state { color: var(--s1); }
 .chart { position: relative; flex: 1 1 auto; min-height: 60px; }
 .chart > svg { display: block; }                                    /* no inline baseline gap under the chart */
 .tablebox { max-height: 100%; overflow: hidden; }
@@ -301,7 +306,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="card tile"><div class="label">Requests</div><div class="value" id="k-req">–</div><div class="foot" id="k-req-f"></div></div>
     <div class="card tile"><div class="label">Memory used</div><div class="value" id="k-mem">–</div><div class="meter"><div id="k-mem-m" style="width:0"></div></div><div class="foot" id="k-mem-f" style="margin-top:4px"></div></div>
     <div class="card tile soc" id="soc-tile"><div class="label">SoC load</div><div class="socbody"><div class="pkg"><div class="die"><div class="cores cpu" id="k-soc-cpu"></div><div class="cores gpu" id="k-soc-gpu"></div></div></div><div class="socnums"><div class="value" id="k-soc">–</div><div class="minor" id="k-soc-c"></div><div class="foot" id="k-soc-f"></div></div></div></div>
-    <div class="card tile"><div class="label">Coding sessions</div><div class="value" id="k-cc">–</div><div class="minor" id="k-session-sources"></div><div class="foot" id="k-cc-f"></div></div>
+    <div class="card tile run" id="run-tile"><div class="label" id="k-run-l">Run</div><div class="value" id="k-run">–</div><div class="segbar" id="k-run-m"></div><div class="foot" id="k-run-f"></div></div>
   </section>
 
   <section class="row a">
@@ -311,7 +316,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
   </section>
 
   <section class="row b">
-    <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering, estimated at their instance's measured rate</div></div><button class="btn" data-table="tok">table</button></div>
+    <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering (estimated)</div></div><button class="btn" data-table="tok">table</button></div>
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
     <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
       <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
@@ -320,7 +325,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
   </section>
 
   <section class="row c">
-    <article class="card"><h2>Clients</h2><div class="hint">requests in flight or a lease held (2 min idle); run progress and finish estimates</div><div class="body" id="users"></div></article>
+    <article class="card"><h2>Clients</h2><div class="hint">programs using the models now (and for 2 min after); each run's progress by phase</div><div class="body" id="users"></div></article>
     <article class="card"><h2>Coding sessions</h2><div class="hint" id="session-counts">Claude Code and OpenCode · last 3 h, newest first</div><div class="body" id="sessions"></div></article>
     <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
   </section>
@@ -388,10 +393,17 @@ function ticks(max, n = 4) { const s = niceMax(max / n); const out = []; for (le
 function kindWords(k) { return k || 'other'; }
 function merge(c) { if (c) Object.assign(COLORS, c); }
 function rowsThatFit(box, rowPx = 25, headPx = 26) { return Math.max(2, Math.floor((box.clientHeight - headPx - 4) / rowPx)); }
+const WHAT = {client: ['1 more client', n => `${n} more clients`], progress: ["a run's progress (above: Run)", n => `${n} runs' progress`],
+              'agent job': ['1 agent job', n => `${n} agent jobs`], batch: ['1 submitted batch', n => `${n} submitted batches`]};
+function hiddenWords(rows) {       // what the rows a table had no room for are, for rows that say what they are (data-what)
+  const n = {};
+  for (const r of rows) { if (!WHAT[r.dataset.what]) return ''; n[r.dataset.what] = (n[r.dataset.what] || 0) + 1; }
+  return Object.entries(n).map(([w, k]) => k === 1 ? WHAT[w][0] : WHAT[w][1](k)).join(', ');
+}
 function tableIn(box, head, rows, more) {
   let n = Math.min(rows.length, rowsThatFit(box));
   const draw = () => box.replaceChildren(el('table', {}, el('thead', {}, el('tr', {}, ...head)), el('tbody', {}, ...rows.slice(0, n))),
-    rows.length > n ? el('div', {class: 'more'}, `+ ${rows.length - n} more` + (more ? ' · ' + more : '')) : '');
+    rows.length > n ? el('div', {class: 'more'}, (hiddenWords(rows.slice(n)) ? `+ ${hiddenWords(rows.slice(n))}` : `+ ${rows.length - n} more`) + (more ? ' · ' + more : '')) : '');
   draw();
   while (n > 1 && box.scrollHeight > box.clientHeight + 1) { n--; draw(); }   // two-line rows (a step under the kind) take more than the estimate
 }
@@ -652,7 +664,8 @@ function renderCharts() {
   if (!H) return;
   merge(H.colors);
   renderAnswering(); renderTokens(); renderRequests(); renderMemory();
-  const n = H.n, from = Math.max(0, n - Math.round(60 / H.step)), mean = xs => xs.reduce((a, b) => a + (b || 0), 0) / Math.max(1, xs.length);
+  const n = H.n, per = Math.max(1, Math.round(60 / H.step)), from = Math.max(0, n - per), mean = xs => xs.reduce((a, b) => a + (b || 0), 0) / Math.max(1, xs.length);
+  $('k-tok-f').textContent = `tokens/s, last ${per * H.step > 90 ? span(per * H.step) : 'minute'}`;   // a long window's buckets are longer than a minute
   const done = mean(H.tokens.slice(from)), flying = mean((H.inflight || []).slice(from));   // finished, and still answering (estimated)
   $('k-tok').textContent = (flying >= 0.5 ? '~' : '') + full(done + flying);
   $('k-tok').parentElement.title = flying >= 0.5 ? `${full(done)} tokens/s from requests that finished, and ~${full(flying)} estimated for the ${H.estimated} still answering,`
@@ -724,14 +737,12 @@ function renderNow() {
   $('k-ans').replaceChildren(String(busy), el('small', {}, `of ${cap} slots`));
   $('k-ans').title = hosts.join(' · ');
   const answering = S.users.filter(u => u.answering).map(u => u.project);
-  const fin = u => (u.batch && u.batch.finish) || (u.job && u.job.finish);
-  const ends = S.users.filter(fin);
-  $('k-ans-f').textContent = ends.length ? `${ends[0].project} done ~${finishAt(fin(ends[0]))}`
-    : answering.length ? [...new Set(answering)].join(', ') : 'idle';
-  const waiting = S.users.reduce((s, u) => s + (u.waiting || 0), 0), q = S.door.queue || {};
+  $('k-ans-f').textContent = hosts.length > 1 ? hosts.join(' · ') : answering.length ? [...new Set(answering)].join(', ') : 'idle';   // where they run
+  const waiting = S.users.reduce((s, u) => s + (u.waiting || 0), 0);        // the number and its parts from one reading, so they add up
+  const people = S.users.reduce((s, u) => s + (PEOPLE.includes(u.kind) ? u.waiting || 0 : 0), 0);
   $('k-wait').textContent = String(waiting);
   $('k-wait-f').title = waiting ? 'interactive requests (chat, ask) are admitted before batch and other requests' : '';
-  $('k-wait-f').textContent = waiting ? `${q.others || 0} batch · ${q.people || 0} interactive` : `7 d: ${full(S.waits7.waits)} waits > 2 s · ${S.waits7.minutes >= 120 ? Math.round(S.waits7.minutes / 60) + ' h' : span(S.waits7.minutes * 60)}`;
+  $('k-wait-f').textContent = waiting ? `${waiting - people} batch · ${people} interactive` : `7 d: ${full(S.waits7.waits)} waits > 2 s · ${S.waits7.minutes >= 120 ? Math.round(S.waits7.minutes / 60) + ' h' : span(S.waits7.minutes * 60)}`;
   const m = S.mac, P = S.pool || {used: m.used, total: m.total, hosts: [{name: 'this Mac', used: m.used, total: m.total}]};
   const fill = h => h.used / Math.max(1, h.total), share = fill(P), worst = Math.max(...P.hosts.map(fill));   // color: the fullest host
   const hue = v => v > 0.92 ? 'var(--critical)' : v > 0.85 ? 'var(--warning)' : '';
@@ -741,11 +752,7 @@ function renderNow() {
   $('k-mem-f').replaceChildren(...(P.hosts.length > 1
     ? P.hosts.flatMap((h, i) => [i ? ' · ' : '', el('span', {style: hue(fill(h)) ? `color:${hue(fill(h))}` : ''}, `${h.name} ${Math.round(h.used)}/${Math.round(h.total)}`)])
     : [(share > 0.92 ? 'almost full · ' : share > 0.85 ? 'getting full · ' : '') + `${Math.round(m.free)} GB free on disk`]));
-  const cs = S.sessions || S.claude || [], work = cs.filter(c => c.working);
-  $('k-cc').replaceChildren(String(work.length), el('small', {}, 'working'));
-  const openWorking = work.filter(c => c.source === 'OpenCode').length;
-  $('k-session-sources').textContent = `${work.length - openWorking} Claude Code · ${openWorking} OpenCode`;
-  $('k-cc-f').textContent = `${cs.length - work.length} idle in the last 3 hours`;
+  guard('Run', renderRun);
   guard('SoC load', renderSoc); guard('Loaded models', renderModels); guard('Clients', renderUsers); guard('Coding sessions', renderSessions); guard('footer', renderAbout);
   guard('alerts', renderAlerts); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); guard('tiles (cut lines)', tipCut);
   guard('title', () => renderTitle(busy, cap, waiting)); guard('rects', writeRects);
@@ -827,7 +834,8 @@ function renderAlerts() {
   for (const x of (S.crashes && S.crashes.stalled) || []) out.push(el('div', {class: 'alert warning', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'),
     el('span', {}, el('b', {}, `${x.copy} stalled at ${clock(x.at)}`), ' ', el('span', {class: 'ink2'}, `(${x.why}). `), 'Out of routing, its requests resent; the instance manager reloads it.')));
   for (const w of Object.values((S.recycle && S.recycle.held) || {})) out.push(el('div', {class: 'alert warning', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'), el('span', {}, w)));
-  if (S.recycle && S.recycle.words) out.push(el('div', {class: 'alert info', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '↻'), el('span', {}, S.recycle.words)));
+  if (S.recycle && S.recycle.words) out.push(el('div', {class: 'alert info', role: 'status', title: S.recycle.words}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '↻'),
+    el('span', {}, recycleWords(S.recycle))));                     // routine upkeep in one line; the gateway's whole account on hover
   if (S.routing && S.routing.words) out.push(el('div', {class: 'alert info', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '⇄'),   // the CPU shift (routing.py)
     el('span', {}, el('b', {}, 'Routing: '), S.routing.words.replace(/^routing: /, ''))));
   for (const p of S.peers || []) {
@@ -851,6 +859,23 @@ function renderAlerts() {
   const key = out.map(e => e.className + '|' + e.textContent).join('\n');
   const box = $('alerts');
   if (box.dataset.key !== key) { box.replaceChildren(...out); box.dataset.key = key; }   // unchanged alerts are not re-announced
+}
+
+function copyWords(id) {           // an instance as the Loaded models card names it: "replica 2 of qwen3.6-35b-a3b"
+  for (const f of (S.lmstudio && S.lmstudio.families) || []) {
+    const k = (f.copies || []).findIndex(c => c.id === id);
+    if (k >= 0) return f.copies.length > 1 ? `replica ${k + 1} of ${short(f.id)}` : short(f.id);
+  }
+  return short(id);
+}
+
+function recycleWords(r) {         // a recycle or stall reload in one line: which instance, what is happening to it, and why
+  const j = r.job;
+  if (!j || !j.copy) return r.words;
+  const c = ((S.lmstudio && S.lmstudio.families) || []).flatMap(f => f.copies || []).find(x => x.id === j.copy), n = c ? c.busy || 0 : null;
+  const what = j.stall ? `Reloading ${copyWords(j.copy)} after a stall` : `Recycling ${copyWords(j.copy)}` + (j.share ? ` at ${Math.round(j.share * 100)}% of its threshold` : '');
+  if (j.state === 'reloading') return `${what}: unload and reload under way; the other instances keep serving.`;
+  return `${what}: no new requests go to it; it reloads once ` + (n ? `its ${n} request${n === 1 ? '' : 's'} in flight finish${n === 1 ? 'es' : ''}.` : 'its requests in flight finish.');
 }
 
 function chip(id, ok, yes, no) {
@@ -978,24 +1003,80 @@ function track(word, name, p, why) {  // one line: Run or Phase, its name, a bar
 const BASIS = {measured: "measured in this phase", 'this run earlier': 'measured earlier in this run', 'an earlier run': 'from the same phase in an earlier run',
   "this run's other phases": "from this run's other phases"};
 
-function phaseText(p) {            // a phase in a few words: done, 75 of 247 · 1 h 20 min, 482 · ~2 h 40 min
+const STATE = {running: 'now', waiting: 'next', later: 'later', done: 'done'};   // a phase's state in one word, the same everywhere on the page
+function phaseStates(ps) {        // each phase's word: now (running), next (the first waiting), later (the waiting after it), done
+  let seen = false;
+  return ps.map(p => p.state === 'waiting' ? (seen ? 'later' : (seen = true, 'waiting')) : p.state);
+}
+const PEOPLE = ['chat', 'ask'];    // kinds a person is waiting on (llmshare.PEOPLE): admitted before batch and other requests
+
+function phaseText(p) {            // a phase in words, by its state: "145 of 8,693 · 2 d 19 h left"; queued: "~1,406 items · ~11 h"
   if (p.state === 'done') return 'done';
-  const size = p.state === 'running' && p.total != null ? `${p.done} of ${p.total}` : p.total != null ? `${p.approx ? '~' : ''}${p.total}` : 'size not said';
-  return size + ' · ' + (p.left == null ? 'not estimated yet' : (p.basis === 'measured' ? '' : '~') + span(p.left));
+  const est = p.basis === 'measured' ? '' : '~';                     // ~: estimated before the phase has measured itself
+  const size = p.total == null ? 'size not said' : p.state === 'running' ? `${p.done.toLocaleString()} of ${p.total.toLocaleString()}`
+    : `${p.approx ? '~' : ''}${p.total.toLocaleString()} items`;
+  return size + ' · ' + (p.left == null ? 'not estimated yet' : p.state === 'running' ? est + left(p.left) : est + span(p.left));
 }
 
 function phaseTitle(p) {
-  return [`phase ${p.name}: ${p.state}`, p.total != null ? `${p.done} of ${p.total} items${p.approx ? ' (approximate size)' : ''}` : 'size not said',
+  return [`phase ${p.name}: ${p.state === 'running' ? 'running now' : p.state === 'waiting' ? 'queued, starts after the phases before it' : 'done'}`,
+    p.total != null ? `${p.done.toLocaleString()} of ${p.total.toLocaleString()} items${p.approx ? ' (the size the run declared, approximate)' : ''}` : 'size not said',
     p.tokens_per_item ? `${p.tokens_per_item.toLocaleString()} tokens an item, ${BASIS[p.basis] || 'estimated'}` : '',
     p.left ? `${left(p.left)}` + (p.finish ? ` · done about ${finishAt(p.finish)}` : '') : '',
     p.started ? 'started ' + clock(p.started) : '', p.ended ? 'ended ' + clock(p.ended) : ''].filter(Boolean).join(' · ');
 }
 
-function phaseParts(b) {           // a run in phases: a segment per phase, as wide as its items, filled as it is done; and each phase in words
-  const ps = (b.phases || []).map((p, i) => Object.assign({}, p, {name: p.name || `#${i + 1}`})), size = p => Math.max(p.total || 0, 1), all = ps.reduce((a, p) => a + size(p), 0) || 1;
-  return [el('div', {class: 'segbar inl'}, ...ps.map(p => el('div', {class: p.state, style: `flex:${size(p) / all} 1 0`, title: phaseTitle(p)},
-      el('div', {style: `width:${p.state === 'done' ? 100 : p.pct || 0}%`})))),
-    ps.length > 1 ? el('div', {class: 'phwords ink2'}, ...ps.map(p => el('span', {class: p.state, title: phaseTitle(p)}, el('b', {}, p.name), ' ' + phaseText(p)))) : ''];
+function phaseBar(b, cls) {        // a run's phases as one bar: a segment per phase, as wide as its items, filled as it is done
+  const ps = b.phases || [], size = p => Math.max(p.total || 0, 1), all = ps.reduce((a, p) => a + size(p), 0) || 1;
+  if (!ps.length) return el('div', {class: cls}, el('div', {class: 'running', style: 'flex:1 1 0'}, el('div', {style: `width:${b.pct || 0}%`})));
+  return el('div', {class: cls}, ...ps.map((p, i) => el('div', {class: p.state, style: `flex:${size(p) / all} 1 0`, title: phaseTitle(Object.assign({}, p, {name: p.name || `#${i + 1}`}))},
+    el('div', {style: `width:${p.state === 'done' ? 100 : p.pct || 0}%`}))));
+}
+
+function phaseWords(b) {           // the phases in words, each led by its state: now (running), queued (next, then the rest as one), done
+  const ps = (b.phases || []).map((p, i) => Object.assign({}, p, {name: p.name || `#${i + 1}`}));
+  if (ps.length < 2) return '';
+  const tag = (s, title, ...rest) => el('span', {class: s, title}, el('i', {class: 'state'}, STATE[s]), ...rest);
+  const done = ps.filter(p => p.state === 'done'), now = ps.filter(p => p.state === 'running'), queued = ps.filter(p => p.state === 'waiting');
+  const out = now.map(p => tag('running', phaseTitle(p), el('b', {}, p.name), ' ' + phaseText(p)));
+  if (queued[0]) out.push(tag('waiting', phaseTitle(queued[0]), el('b', {}, queued[0].name), ' ' + phaseText(queued[0])));
+  const rest = queued.slice(1);
+  if (rest.length) {                // the phases after the next one, as one: how many, their items and their estimated time together
+    const items = rest.reduce((a, p) => a + (p.total || 0), 0), secs = rest.every(p => p.left != null) ? rest.reduce((a, p) => a + p.left, 0) : null;
+    out.push(tag('later', rest.map(p => `${p.name}: ${phaseText(p)}`).join('\n'), `${rest.length} phase${rest.length === 1 ? '' : 's'} · ~${items.toLocaleString()} items`
+      + (secs != null ? ` · ~${span(secs)}` : '')));
+  }
+  if (done.length) out.push(tag('done', done.map(phaseTitle).join('\n'), done.map(p => p.name).join(', ')));
+  return el('div', {class: 'phwords ink2'}, ...out);
+}
+
+function phaseParts(b) {           // a run in phases: its bar beside the run's words, and its phases in words below
+  return [phaseBar(b, 'segbar inl'), phaseWords(b)];
+}
+
+function runsNow() {               // the runs going on, the one that finishes last first: the one to watch
+  return (S.users || []).filter(u => u.batch && u.batch.total).map(u => Object.assign({project: u.project}, u.batch))
+    .sort((a, b) => (b.finish || (b.left != null ? Date.now() / 1000 + b.left : Infinity)) - (a.finish || (a.left != null ? Date.now() / 1000 + a.left : Infinity)));
+}
+
+function renderRun() {             // the Run tile: how far the run is, its phases as a bar, and when it is done
+  const rs = runsNow(), r = rs[0], tile = $('run-tile');
+  if (!r) {
+    $('k-run-l').textContent = 'Run'; $('k-run').replaceChildren(el('span', {class: 'muted'}, 'none'));
+    $('k-run-m').replaceChildren(); $('k-run-f').textContent = 'no run in progress'; tile.title = ''; return;
+  }
+  const pct = Math.min(100, Math.floor(100 * r.done / Math.max(1, r.total)));
+  $('k-run-l').textContent = 'Run' + (r.name ? ' · ' + r.name : '');
+  $('k-run').replaceChildren(r.done.toLocaleString(), el('small', {}, `of ${r.total.toLocaleString()} items · ${pct}%`));
+  $('k-run-m').replaceWith(Object.assign(phaseBar(r, 'segbar'), {id: 'k-run-m'}));
+  const [fin, when] = whenWords(r), now = (r.phases || []).filter(p => p.state === 'running').map(p => p.name);
+  $('k-run-f').textContent = (r.left != null && r.left > 0 ? `done ~${finishAt(fin)} · ${span(r.left)} left` : when)
+    + (rs.length > 1 ? ` · ${rs.length - 1} more run${rs.length > 2 ? 's' : ''}` : '');   // the phase at work: the bar's outlined segment, and on hover
+  $('k-run-m').title = now.length ? `now: ${now.join(', ')} (hover a segment for its phase)` : '';
+  tile.title = [`${r.name || 'run'} (${r.project}): ${r.done.toLocaleString()} of ${r.total.toLocaleString()} items · ${when}`]
+    .concat(phaseStates(r.phases || []).map((st, i) => `${STATE[st] || st}: ${r.phases[i].name} · ${phaseText(r.phases[i])}`),
+            r.basis ? [`~: estimated (${BASIS[r.basis] || r.basis}); the finish follows the throughput the run gets`] : [],
+            rs.slice(1).map(x => `also: ${x.name || 'run'} (${x.project}) · ${x.done.toLocaleString()} of ${x.total.toLocaleString()} · ${whenWords(x)[1]}`)).join('\n');
 }
 
 function progress(u) {             // the run (all its phases) and the phase it is on now, each with its own bar; a run in phases adds a strip of them
@@ -1032,7 +1113,7 @@ function renderUsers() {
     else now = el('span', {class: 'muted'}, 'idle (lease held)');
     const flag = u.direct && u.via !== 'hub' ? el('div', {}, el('span', {class: 'badge warn'}, 'direct to LM Studio (bypasses the gateway)')) : '';
     const prog = progress(u);
-    rows.push(el('tr', {},
+    rows.push(el('tr', {'data-what': 'client'},
       el('td', {}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
       el('td', {}, kindWords(u.kind), u.app ? (prog ? el('span', {class: 'muted'}, ' · ' + u.app) : el('div', {class: 'muted'}, u.app)) : ''),   // one line when a progress row follows
       el('td', {}, now, flag),
@@ -1040,13 +1121,13 @@ function renderUsers() {
       el('td', {class: 'num', title: ((u.batch || u.job || {}).started ? 'this run started ' : 'using a model since ') + clock(u.since)}, ago(u.since)),
       el('td', {title: u.title || ''}, u.session_source || (u.session ? 'Claude Code' : '–'), u.title ? ` · ${u.title}` : ''),
     ));
-    if (prog) rows.push(el('tr', {}, el('td', {class: 'sub prog', colspan: head.length}, prog)));
+    if (prog) rows.push(el('tr', {'data-what': 'progress'}, el('td', {class: 'sub prog', colspan: head.length}, prog)));
     for (const j of (b.now || []).slice(0, 8)) {
-      rows.push(el('tr', {}, el('td', {class: 'sub', colspan: 4}, `agent ${j.job}` + (j.step ? ` · ${j.step}` : '')), el('td', {class: 'num ink2'}, ago(j.since)),
+      rows.push(el('tr', {'data-what': 'agent job'}, el('td', {class: 'sub', colspan: 4}, `agent ${j.job}` + (j.step ? ` · ${j.step}` : '')), el('td', {class: 'num ink2'}, ago(j.since)),
         el('td', {}, j.pct != null ? el('div', {class: 'ink2'}, `${j.pct}%` + (j.left ? ` · ~${left(j.left)}` : ''), el('div', {class: 'bar-thin'}, el('div', {style: `width:${j.pct}%`}))) : el('span', {class: 'muted'}, 'starting'))));
     }
   }
-  for (const b of batches) rows.push(el('tr', {}, el('td', {}, b.project), el('td', {}, 'batch'),
+  for (const b of batches) rows.push(el('tr', {'data-what': 'batch'}, el('td', {}, b.project), el('td', {}, 'batch'),
     el('td', {colspan: 4}, `${b.state} · ${b.done} of ${b.total} done` + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : ''))));
   tableIn(box, head, rows, 'localmodels for all of them');
 }
@@ -1075,7 +1156,7 @@ function renderRecent() {
   const box = $('recent');
   if (!R.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No requests through the gateway yet.')); return; }
   const tips = {secs: 'seconds from the request to its last token', queued: 'seconds held in the admission queue before a slot', tokens: 'completion tokens',
-    instance: 'the instance that answered: #N on this Mac, or the peer'};
+    instance: 'the instance that answered: replica N on this Mac (as in Loaded models), or the peer'};
   const head = ['time', 'project', 'kind / step', 'instance', 'secs', 'queued', 'tokens'].map((h, i) => el('th', {class: i >= 4 ? 'num' : '', title: tips[h] || ''}, h));
   const status = r => r.status === 499 ? el('span', {class: 'badge', title: '499: the client closed the connection' + (r.note ? ' · ' + r.note : '')}, '499 closed') : (r.status || 0) >= 400 ? el('span', {class: 'badge warn', title: r.note || ''}, `error ${r.status}`)
     : r.tries > 1 ? el('span', {class: 'badge cycle', title: r.note || ''}, 'resent') : '';
@@ -1084,7 +1165,7 @@ function renderRecent() {
     el('td', {class: 'num', style: 'text-align:left'}, clockS(r.at)),
     el('td', {title: [r.project, r.session_source, r.title].filter(Boolean).join(' · ')}, el('span', {class: 'dot', style: `background:${color(r.project)}`}), r.project || '?'),
     el('td', {title: [r.kind, r.step, r.note].filter(Boolean).join(' · ')}, el('div', {}, kindWords(r.kind), st ? ' ' : '', st, r.step ? el('span', {class: 'muted'}, ' · ' + r.step) : '')),   // one line a request: more of them fit
-    el('td', {class: 'ink2', title: peer ? `peer ${peer}` : r.copy || ''}, peer || (r.copy && r.copy !== r.model ? '#' + (String(r.copy).match(/:(\d+)$/) || [0, 1])[1] : '#1')),
+    el('td', {class: 'ink2', title: peer ? `peer ${peer}` : r.copy || ''}, peer || 'replica ' + (r.copy && r.copy !== r.model ? (String(r.copy).match(/:(\d+)$/) || [0, 1])[1] : 1)),
     el('td', {class: 'num'}, (+r.seconds || 0).toFixed(1)),
     el('td', {class: 'num'}, (+r.waited || 0) >= 0.1 ? (+r.waited).toFixed(1) : '–'),
     el('td', {class: 'num'}, full(r.out_tokens))); });
