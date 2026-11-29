@@ -54,7 +54,7 @@ html { background: var(--plane); } body { background: transparent; }   /* the gr
 body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: var(--pcb);   /* a circuit board in the color (pcb.svg, */
   background: var(--brand); -webkit-mask: url("/pcb.svg") 0 0 / 640px repeat; mask: url("/pcb.svg") 0 0 / 640px repeat; }   /* tools/pcb.py, as a mask: one tile, no seam), faint */
 body { font: 13px/1.4 "Libre Franklin", system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; overflow: hidden; }
-.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; padding: 10px 16px 8px; }
+.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; padding: 10px 16px 8px; }
 @media (max-height: 700px), (max-width: 1100px) { body { overflow: auto; } .wrap { height: auto; grid-template-rows: none; } .card { min-height: 220px; } }
 @media (max-width: 700px) {
   header { grid-template-columns: 1fr; } .h-status, .h-actions { justify-content: flex-start; }
@@ -110,8 +110,33 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .kpis { display: flex; gap: 10px; }
 .kpis > .card { flex: 1 1 0; min-width: 0; }
 .kpis > .soc { flex-grow: 1.35; }            /* a chip and three lines: room for "m4pro GPU 100% CPU 100%" beside the chip at 1512 px */
-.kpis > .run { flex-grow: 1.15; }            /* the run to watch: its items, its phases as a bar, and when it is done, on one line each */
-.tile .segbar { margin: 6px 0 4px; }
+/* Runs: a block per run (who sent it | its progress by phase | its work lately), the other clients on a line each */
+.runs { padding-bottom: 8px; }
+.runs .body { overflow: hidden; }
+.runrow { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(0, 4fr) minmax(0, 3.9fr); gap: 2px 22px; padding: 6px 0 4px; }
+.runrow + .runrow, .runrow + .others { border-top: 1px solid var(--ring); }
+.rwho { min-width: 0; line-height: 1.45; }
+.rwho .rname { font-size: 15px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rwho .rname .dot { margin-right: 7px; }
+.rsub { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rsub .k, .stat .k { color: var(--muted); font: 500 10px/1.4 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .14em; margin-right: 6px; }
+.rprog { min-width: 0; }
+.rprog .segbar { height: 10px; gap: 3px; margin: 3px 0 6px; }
+.rnums { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+.rnums .big { font-size: 22px; color: var(--ink); font-weight: 400; margin-right: 5px; font-variant-numeric: tabular-nums; }
+.rwhen { font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 1px 0 3px; }
+.rwhen .ink2 { color: var(--ink-2); }
+.rprog .phwords { font-size: 11.5px; }
+.rstats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px 16px; align-content: start; min-width: 0; }
+.stat { display: flex; flex-direction: column; min-width: 0; padding-left: 8px; box-shadow: inset 1px 0 0 var(--ring); }
+.stat .v { font-size: 13.5px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; line-height: 1.35; }
+.stat .v small { font-size: 11px; color: var(--ink-2); margin-left: 3px; }
+.spark-cell { grid-column: 1 / -1; }
+.spark { display: block; width: 100%; height: 20px; margin-top: 2px; }
+.others { display: flex; flex-direction: column; gap: 1px; padding-top: 5px; }
+.others .oth { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.others .oth b { color: var(--ink); font-weight: 500; }
+@media (max-width: 1100px) { .runrow { grid-template-columns: 1fr; } }
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
 .soc .socbody { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .soc .socnums { min-width: 0; flex: 1; }
@@ -134,13 +159,15 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 @keyframes breathe { 50% { filter: brightness(1.16); } }
 @media (prefers-reduced-motion: reduce) { .cores.gpu.busy i { animation: none; } }
 .row { display: grid; gap: 10px; min-height: 0; }
-.row.a { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); }
-.row.b { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.row.c { grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 4fr); }
+.row.a { grid-template-columns: minmax(0, 4fr) repeat(3, minmax(0, 3fr)); }     /* the instances, then three charts side by side */
+.row.b { grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 4fr); }
 .card { background: var(--surface); border-radius: 4px; box-shadow: 0 0 0 1px var(--ring); padding: 10px 14px 10px; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
-.card h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; margin: 0; flex: none; }   /* small tracked capitals */
+.card h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; margin: 0; flex: none;
+           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* small tracked capitals */
 .card .hint { color: var(--muted); font-size: 11px; margin: 1px 0 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; }   /* only the body gives way */
 .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex: none; }
+.card-head > div { min-width: 0; flex: 1 1 auto; }                   /* the title and hint give way; the table button stays */
+.card-head > .btn { flex: none; }
 .card .body { flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .tile { padding: 8px 12px; }
 .tile .label { color: var(--muted); font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; white-space: nowrap; }
@@ -178,7 +205,7 @@ svg text { font: 11px "Libre Franklin", system-ui, -apple-system, "Segoe UI", sa
 #models-body.cols { column-count: 2; column-gap: 24px; }        /* more models still: one-line models in two columns */
 #models-body.cols .fam { break-inside: avoid; }
 .copy .nm { color: var(--ink-2); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@media (min-height: 701px) and (min-width: 1101px) { .wrap.peers { grid-template-rows: auto auto auto minmax(0, 1.45fr) minmax(0, 1fr) minmax(0, 1fr) auto; } }
+@media (min-height: 701px) and (min-width: 1101px) { .wrap.peers { grid-template-rows: auto auto auto auto minmax(0, 1.3fr) minmax(0, 1fr) auto; } }
 .slots { display: flex; align-items: flex-end; gap: calc(3px * var(--mk, 1)); min-width: 0; }   /* the modules share the row's free width */
 #models-body.compact .slots { display: inline-flex; }
 #models-body.compact .slot { flex: none; width: calc(30px * var(--mk, 1)); }
@@ -306,28 +333,26 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="card tile"><div class="label">Requests</div><div class="value" id="k-req">–</div><div class="foot" id="k-req-f"></div></div>
     <div class="card tile"><div class="label">Memory used</div><div class="value" id="k-mem">–</div><div class="meter"><div id="k-mem-m" style="width:0"></div></div><div class="foot" id="k-mem-f" style="margin-top:4px"></div></div>
     <div class="card tile soc" id="soc-tile"><div class="label">SoC load</div><div class="socbody"><div class="pkg"><div class="die"><div class="cores cpu" id="k-soc-cpu"></div><div class="cores gpu" id="k-soc-gpu"></div></div></div><div class="socnums"><div class="value" id="k-soc">–</div><div class="minor" id="k-soc-c"></div><div class="foot" id="k-soc-f"></div></div></div></div>
-    <div class="card tile run" id="run-tile"><div class="label" id="k-run-l">Run</div><div class="value" id="k-run">–</div><div class="segbar" id="k-run-m"></div><div class="foot" id="k-run-f"></div></div>
   </section>
+
+  <section class="card runs" id="runs-card"><div class="card-head"><div><h2>Runs</h2><div class="hint" id="runs-hint">programs using the models now</div></div></div>
+    <div class="body" id="runs"></div></section>
 
   <section class="row a">
     <article class="card" id="models"><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
-    <article class="card"><div class="card-head"><div><h2>Concurrent requests, by project</h2><div class="hint" id="ans-hint">dashed line: slots across loaded instances; right edge: now</div></div><button class="btn" data-table="ans">table</button></div>
+    <article class="card"><div class="card-head"><div><h2>Concurrent requests</h2><div class="hint" id="ans-hint">by project; dashed line: slots across loaded instances; right edge: now</div></div><button class="btn" data-table="ans">table</button></div>
       <div class="legend" id="ans-legend"></div><div class="chart" id="ans"></div></article>
-  </section>
-
-  <section class="row b">
     <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering (estimated)</div></div><button class="btn" data-table="tok">table</button></div>
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
-    <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
-      <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
     <article class="card"><div class="card-head"><div><h2>Memory used</h2><div class="hint" id="mem-hint">sampled every 15 s</div></div><button class="btn" data-table="mem">table</button></div>
       <div class="legend" id="mem-legend"></div><div class="chart" id="mem"></div></article>
   </section>
 
-  <section class="row c">
-    <article class="card"><h2>Clients</h2><div class="hint">programs using the models now (and for 2 min after); each run's progress by phase</div><div class="body" id="users"></div></article>
-    <article class="card"><h2>Coding sessions</h2><div class="hint" id="session-counts">Claude Code and OpenCode · last 3 h, newest first</div><div class="body" id="sessions"></div></article>
+  <section class="row b">
     <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
+    <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
+      <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
+    <article class="card"><h2>Coding sessions</h2><div class="hint" id="session-counts">Claude Code and OpenCode · last 3 h, newest first</div><div class="body" id="sessions"></div></article>
   </section>
 
   <footer><span id="foot-left"><span id="clock" class="muted"></span><button class="btn" id="theme" title="Light, dark or the Mac's setting">theme: auto</button><select id="accent" title="The dashboard's color: Haedo Labs™ Sapphire, the Mac's system accent (System Settings > Appearance), or a color of your own" aria-label="Color"><option value="sapphire">color: Haedo Labs™ Sapphire</option><option value="system">color: system accent</option><option value="own">color: your own</option></select><input type="color" id="accent-own" value="#0f52ba" title="Your own color" aria-label="Your own color" hidden></span><span id="about"></span></footer>
@@ -393,17 +418,10 @@ function ticks(max, n = 4) { const s = niceMax(max / n); const out = []; for (le
 function kindWords(k) { return k || 'other'; }
 function merge(c) { if (c) Object.assign(COLORS, c); }
 function rowsThatFit(box, rowPx = 25, headPx = 26) { return Math.max(2, Math.floor((box.clientHeight - headPx - 4) / rowPx)); }
-const WHAT = {client: ['1 more client', n => `${n} more clients`], progress: ["a run's progress (above: Run)", n => `${n} runs' progress`],
-              'agent job': ['1 agent job', n => `${n} agent jobs`], batch: ['1 submitted batch', n => `${n} submitted batches`]};
-function hiddenWords(rows) {       // what the rows a table had no room for are, for rows that say what they are (data-what)
-  const n = {};
-  for (const r of rows) { if (!WHAT[r.dataset.what]) return ''; n[r.dataset.what] = (n[r.dataset.what] || 0) + 1; }
-  return Object.entries(n).map(([w, k]) => k === 1 ? WHAT[w][0] : WHAT[w][1](k)).join(', ');
-}
 function tableIn(box, head, rows, more) {
   let n = Math.min(rows.length, rowsThatFit(box));
   const draw = () => box.replaceChildren(el('table', {}, el('thead', {}, el('tr', {}, ...head)), el('tbody', {}, ...rows.slice(0, n))),
-    rows.length > n ? el('div', {class: 'more'}, (hiddenWords(rows.slice(n)) ? `+ ${hiddenWords(rows.slice(n))}` : `+ ${rows.length - n} more`) + (more ? ' · ' + more : '')) : '');
+    rows.length > n ? el('div', {class: 'more'}, `+ ${rows.length - n} more` + (more ? ' · ' + more : '')) : '');
   draw();
   while (n > 1 && box.scrollHeight > box.clientHeight + 1) { n--; draw(); }   // two-line rows (a step under the kind) take more than the estimate
 }
@@ -703,7 +721,7 @@ function renderNow() {
     chip('chip-peers', up.length === ps.length && (!serve || /^listening/.test(serve)), said, said);
     $('chip-peers').title = ps.map(p => p.words).filter(Boolean).join('\n');
     if (up.length < ps.length && ps.every(p => p.state === 'up' || p.state === 'maintenance')) $('chip-peers').querySelector('i').style.background = 'var(--warning)';
-    $('ans-hint').textContent = 'dashed line: slots on this Mac and its peers; right edge: now';
+    $('ans-hint').textContent = 'by project; dashed line: slots on this Mac and its peers; right edge: now';
   }
   const mt = S.maintenance, mc = $('chip-maint');
   mc.style.display = mt ? '' : 'none';
@@ -752,8 +770,7 @@ function renderNow() {
   $('k-mem-f').replaceChildren(...(P.hosts.length > 1
     ? P.hosts.flatMap((h, i) => [i ? ' · ' : '', el('span', {style: hue(fill(h)) ? `color:${hue(fill(h))}` : ''}, `${h.name} ${Math.round(h.used)}/${Math.round(h.total)}`)])
     : [(share > 0.92 ? 'almost full · ' : share > 0.85 ? 'getting full · ' : '') + `${Math.round(m.free)} GB free on disk`]));
-  guard('Run', renderRun);
-  guard('SoC load', renderSoc); guard('Loaded models', renderModels); guard('Clients', renderUsers); guard('Coding sessions', renderSessions); guard('footer', renderAbout);
+  guard('SoC load', renderSoc); guard('Loaded models', renderModels); guard('Runs', renderRuns); guard('Coding sessions', renderSessions); guard('footer', renderAbout);
   guard('alerts', renderAlerts); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); guard('tiles (cut lines)', tipCut);
   guard('title', () => renderTitle(busy, cap, waiting)); guard('rects', writeRects);
 }
@@ -775,7 +792,7 @@ const RECTS = new URLSearchParams(location.search).has('rects');
 function writeRects() {          // ?rects (localmodels pictures): each card's box in CSS pixels, written into the page for a headless --dump-dom
   if (!RECTS) return;
   const box = e => { const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]; };
-  const out = {vw: innerWidth, vh: innerHeight, models: box($('models-body').closest('.card')), ans: box($('ans').closest('.card')), users: box($('users').closest('.card'))};
+  const out = {vw: innerWidth, vh: innerHeight, models: box($('models-body').closest('.card')), ans: box($('ans').closest('.card')), users: box($('runs').closest('.card'))};   // users: the Runs panel (pictures.py's clients crop)
   document.querySelectorAll('.kpis > .card').forEach((e, i) => out['tile' + i] = box(e));
   let pre = $('lm-rects'); if (!pre) { pre = el('pre', {id: 'lm-rects', hidden: ''}); document.body.append(pre); }
   pre.textContent = JSON.stringify(out);
@@ -925,9 +942,10 @@ function renderModels() {
       const state = c.stalled || stallJob ? el('span', {class: 'badge down', title: ((S.crashes && S.crashes.stalled) || []).filter(x => x.copy === c.id).map(x => x.words).join('\n') || (stallJob ? S.recycle.words : '')}, c.recycling === 'reloading' ? 'stalled: reloading' : 'stalled: out of routing')
         : c.down ? el('span', {class: 'badge down'}, 'down: reloading') : c.recycling ? el('span', {class: 'badge cycle'}, c.recycling === 'draining' ? 'draining for recycle' : 'recycling')
         : el('span', {title: c.ctx && c.ctx.budget ? `context in flight ${full(c.ctx.load)} of a budget of ${full(c.ctx.budget)} tokens (admission by context size)` : ''},
-            (c.busy ? 'generating' : c.state === 'IDLE' ? 'idle' : c.state.toLowerCase()) + ` · ${c.busy}/${c.parallel} active`,
-            c.ctx && c.ctx.budget && c.busy ? el('span', {class: 'ctx-note'}, ` · ${compact(c.ctx.load)}/${compact(c.ctx.budget)} context`) : '',
-            el('span', {class: 'bandpct'}, c.served && c.served.band ? ` · ${Math.round((c.served.share || 0) * 100)}% of recycle threshold` : ''));
+            (c.busy ? `${c.busy}/${c.parallel} active` : c.state === 'IDLE' ? 'idle' : c.state.toLowerCase()),   // the modules show it generating
+            c.ctx && c.ctx.budget && c.busy ? el('span', {class: 'ctx-note', title: `context in flight ${full(c.ctx.load)} of a budget of ${full(c.ctx.budget)} tokens`},
+              ` · ${compact(c.ctx.load)}/${compact(c.ctx.budget)} ctx`) : '',
+            el('span', {class: 'bandpct', title: 'tokens since load, as a share of the recycle threshold'}, c.served && c.served.band ? ` · recycle ${Math.round((c.served.share || 0) * 100)}%` : ''));
       const sv_ = c.served, parts = [el('span', {class: 'nm'}, f.copies.length > 1 ? `replica ${k + 1}` : 'slots'), slots, el('span', {class: 'st'}, state)];
       if (sv_) {
         const sh = sv_.share == null ? null : Math.min(1, sv_.share);
@@ -992,14 +1010,6 @@ function clashBadge(fin) {         // a run that would still be going when an an
   return mt && mt.phase === 'announced' && fin && fin > mt.start ? el('span', {class: 'badge warn', style: 'margin-left:6px'}, `ends after maintenance starts (${clock(mt.start)})`) : '';
 }
 
-function track(word, name, p, why) {  // one line: Run or Phase, its name, a bar, done of total, time left, finish in local time
-  const [fin, when] = whenWords(p);
-  return el('div', {class: 'track', title: [name, why, p.started ? 'started ' + clock(p.started) : ''].filter(Boolean).join(' · ')},
-    el('b', {}, word), name ? el('span', {class: 'muted'}, name) : '',
-    el('div', {class: 'bar-thin'}, el('div', {style: `width:${p.pct || 0}%`})),
-    el('span', {class: 'ink2 tw'}, `${p.done} of ${p.total} · ${when}`), clashBadge(fin));
-}
-
 const BASIS = {measured: "measured in this phase", 'this run earlier': 'measured earlier in this run', 'an earlier run': 'from the same phase in an earlier run',
   "this run's other phases": "from this run's other phases"};
 
@@ -1050,86 +1060,79 @@ function phaseWords(b) {           // the phases in words, each led by its state
   return el('div', {class: 'phwords ink2'}, ...out);
 }
 
-function phaseParts(b) {           // a run in phases: its bar beside the run's words, and its phases in words below
-  return [phaseBar(b, 'segbar inl'), phaseWords(b)];
+function dayClock(t) {              // a time behind: the clock today, else its weekday and clock
+  const d = new Date(t * 1000);
+  return d.toDateString() === new Date().toDateString() ? clock(t) : d.toLocaleDateString([], {weekday: 'short'}) + ' ' + clock(t);
 }
 
-function runsNow() {               // the runs going on, the one that finishes last first: the one to watch
-  return (S.users || []).filter(u => u.batch && u.batch.total).map(u => Object.assign({project: u.project}, u.batch))
-    .sort((a, b) => (b.finish || (b.left != null ? Date.now() / 1000 + b.left : Infinity)) - (a.finish || (a.left != null ? Date.now() / 1000 + a.left : Infinity)));
+function stat(k, v, title, small) {  // one figure of a run's work: a tracked label over its value
+  return el('div', {class: 'stat', title: title || ''}, el('span', {class: 'k'}, k), el('span', {class: 'v'}, v, small ? el('small', {}, small) : ''));
 }
 
-function renderRun() {             // the Run tile: how far the run is, its phases as a bar, and when it is done
-  const rs = runsNow(), r = rs[0], tile = $('run-tile');
-  if (!r) {
-    $('k-run-l').textContent = 'Run'; $('k-run').replaceChildren(el('span', {class: 'muted'}, 'none'));
-    $('k-run-m').replaceChildren(); $('k-run-f').textContent = 'no run in progress'; tile.title = ''; return;
-  }
-  const pct = Math.min(100, Math.floor(100 * r.done / Math.max(1, r.total)));
-  $('k-run-l').textContent = 'Run' + (r.name ? ' · ' + r.name : '');
-  $('k-run').replaceChildren(r.done.toLocaleString(), el('small', {}, `of ${r.total.toLocaleString()} items · ${pct}%`));
-  $('k-run-m').replaceWith(Object.assign(phaseBar(r, 'segbar'), {id: 'k-run-m'}));
-  const [fin, when] = whenWords(r), now = (r.phases || []).filter(p => p.state === 'running').map(p => p.name);
-  $('k-run-f').textContent = (r.left != null && r.left > 0 ? `done ~${finishAt(fin)} · ${span(r.left)} left` : when)
-    + (rs.length > 1 ? ` · ${rs.length - 1} more run${rs.length > 2 ? 's' : ''}` : '');   // the phase at work: the bar's outlined segment, and on hover
-  $('k-run-m').title = now.length ? `now: ${now.join(', ')} (hover a segment for its phase)` : '';
-  tile.title = [`${r.name || 'run'} (${r.project}): ${r.done.toLocaleString()} of ${r.total.toLocaleString()} items · ${when}`]
-    .concat(phaseStates(r.phases || []).map((st, i) => `${STATE[st] || st}: ${r.phases[i].name} · ${phaseText(r.phases[i])}`),
-            r.basis ? [`~: estimated (${BASIS[r.basis] || r.basis}); the finish follows the throughput the run gets`] : [],
-            rs.slice(1).map(x => `also: ${x.name || 'run'} (${x.project}) · ${x.done.toLocaleString()} of ${x.total.toLocaleString()} · ${whenWords(x)[1]}`)).join('\n');
+function runBlock(u) {             // a run: who sent it | how far it is, by phase, and when it is done | its work over the last hour
+  const b = u.batch, s = b.stats || {}, now = Date.now() / 1000, [fin, when] = whenWords(b);
+  const pct = Math.min(100, Math.floor(100 * b.done / Math.max(1, b.total))), elapsed = Math.max(0, now - (b.started || now));
+  const total = b.left != null && b.left > 0 ? elapsed + b.left : null, lately = s.window ? `the last ${span(s.window)}` : 'lately';
+  const per = (v, f) => v == null ? '–' : f(v), agents = b.now || [];
+  const where = Object.entries(s.where || {}).map(([h, n]) => `${h} ${n}`).join(' · ');
+  const who = el('div', {class: 'rwho'},
+    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
+    el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`),
+    el('div', {class: 'rsub', title: typeof u.pid === 'number' ? `process ${u.pid}` : ''}, el('span', {class: 'k'}, 'sent by'),
+      (u.app || 'a program') + (typeof u.pid === 'number' ? ` · pid ${u.pid}` : '')),
+    el('div', {class: 'rsub', title: u.title || ''}, el('span', {class: 'k'}, 'session'), u.session_source || (u.session ? 'Claude Code' : '–'), u.title ? ` · ${u.title}` : ''),
+    el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'started'), `${dayClock(b.started)} · running ${span(elapsed)}`));
+  const prog = el('div', {class: 'rprog', title: [b.name, b.basis ? `estimate: ${BASIS[b.basis] || b.basis}, at the throughput the run gets` : ''].filter(Boolean).join(' · ')},
+    phaseBar(b, 'segbar'),
+    el('div', {class: 'rnums'}, el('span', {class: 'big'}, b.done.toLocaleString()), `of ${b.total.toLocaleString()} items · ${pct}%`
+      + ((b.phases || []).length > 1 ? ` · ${b.phases.length} phases` : '')),
+    el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`
+      + (total ? ` · ~${span(total)} in all` : ''))) : when, clashBadge(fin)),
+    phaseWords(b) || '');
+  const stats = el('div', {class: 'rstats'},
+    stat('items / hour', per(s.items_h, v => v >= 10 ? full(v) : v.toFixed(1)), `items this run finished in ${lately}`),
+    stat('time / item', per(s.s_item, span), `wall-clock time per item over ${lately}, at the run's concurrency`),
+    stat('requests / item', per(s.req_item, v => v.toFixed(1)), `answered requests per finished item, over ${lately}`),
+    stat('tokens / item', per(s.tok_item, compact), `completion tokens per item over ${lately}` + (s.tok_in_item ? `; prompt tokens ${full(s.tok_in_item)}` : ''), s.tok_item != null ? 'out' : ''),
+    stat('tokens / s', per(s.tok_s, full), `this run's completion tokens a second over ${lately} (finished requests)`),
+    stat('per request', per(s.median_s, span), `median time an answered request took from its slot to its end, over ${lately}; queued before it: ${span(s.median_wait || 0)}`,
+      s.median_wait >= 1 ? `+ ${span(s.median_wait)} queued` : ''),
+    stat('in flight', `${s.answering || 0}`, 'its requests answering now, and those in the admission queue', s.queued ? `+ ${s.queued} queued` : ''),
+    stat('answering on', where || '–', 'its requests answering now, by Mac'),
+    stat('failed', `${s.failed || 0}`, `requests refused or failed (HTTP 4xx, 5xx) in ${lately}; a client that left is not counted`,
+      s.failed ? Object.entries(s.failed_by || {}).map(([c, n]) => `${n}× ${c}`).join(', ') : ''));
+  if (agents.length) stats.append(stat('agents', `${agents.length}`, agents.map(j => `${j.job}${j.step ? ' · ' + j.step : ''}`).join('\n'), 'at work'));
+  if ((s.pace || []).some(v => v > 0)) stats.append(paceSpark(s));
+  return el('div', {class: 'runrow'}, who, prog, stats);
 }
 
-function progress(u) {             // the run (all its phases) and the phase it is on now, each with its own bar; a run in phases adds a strip of them
-  const b = u.batch && u.batch.total ? u.batch : null;
-  let j = u.job && u.job.total ? u.job : null;
-  const whole = b && j && Math.abs(j.total - b.total) <= 0.05 * b.total;   // a phase about as large as the whole run: one line, not two the same
-  if (whole) j = null;
-  if (!b && !j) return u.step ? el('div', {class: 'muted'}, el('b', {}, 'Step'), ' ' + u.step) : null;
-  if (b && b.phases && b.phases.length) {   // a run in phases: one line for the run, its phases as the bar, a line of phase estimates
-    const why = b.basis ? `estimate in tokens per item at the throughput this run gets; least certain part: ${BASIS[b.basis] || b.basis}` : '';
-    const [fin, when] = whenWords(b);
-    const [bar, words] = phaseParts(b);
-    return el('div', {class: 'runblock', title: [b.name, why, b.started ? 'started ' + clock(b.started) : ''].filter(Boolean).join(' · ')},
-      el('div', {class: 'track'}, el('b', {}, 'Run'), b.name ? el('span', {class: 'muted'}, b.name) : '', bar,
-        el('span', {class: 'ink2 tw'}, `${b.done.toLocaleString()} of ${b.total.toLocaleString()} · ${when}`), clashBadge(fin)),
-      words);
-  }
-  const why = b && (b.basis === 'the last run' ? 'estimate from the last run of this name' : b.basis ? "estimate from this run's pace" : '');
-  return el('div', {class: 'tracks'},
-    b ? track('Run', b.name, b, why) : el('div', {class: 'muted track', title: 'the script can say its whole size with X-Run and its phases with X-Phase and POST /hub/runs (GUIDE.md)'}, el('b', {}, 'Run'), ' size not said'),
-    j ? track('Phase', j.name, j) : u.step && !whole ? el('div', {class: 'muted track'}, el('b', {}, 'Phase'), ' ' + u.step) : '');
+function paceSpark(s) {            // the items a run finished in each twelfth of the last hour, as bars, the newest at the right (still under way)
+  const w = 240, h = 20, n = s.pace.length, top = Math.max(1, ...s.pace), bw = w / n;
+  const svg = sv('svg', {viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: 'none', class: 'spark', 'aria-hidden': 'true'});
+  s.pace.forEach((v, i) => { const bh = v ? Math.max(1.5, h * v / top) : 0.8;
+    svg.append(sv('rect', {x: (i * bw + 1).toFixed(1), y: (h - bh).toFixed(1), width: (bw - 2).toFixed(1), height: bh.toFixed(1), rx: 1,
+      fill: v ? 'var(--s1)' : 'var(--ring)', 'fill-opacity': i === n - 1 ? 0.5 : 0.9})); });
+  return el('div', {class: 'stat spark-cell', title: `items finished in each ${span(s.pace_step)}, oldest first: ${s.pace.join(', ')} (the last is still under way)`},
+    el('span', {class: 'k'}, `items per ${span(s.pace_step)}, last ${span(s.window)}`), svg);
 }
 
-function renderUsers() {
-  const box = $('users'), us = S.users, batches = S.batches || [];
-  if (!us.length && !batches.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No active clients.')); return; }
-  const head = ['project', 'what', 'now', 'model', 'running', 'session'].map(h => el('th', {}, h));
-  const rows = [];
-  for (const u of us) {
-    const b = u.batch || {};
-    let now;
-    if (u.answering || u.waiting) now = el('span', {}, el('span', {class: 'badge live'}, `${u.answering} active`), u.waiting ? ' ' : '', u.waiting ? el('span', {class: 'badge'}, `${u.waiting} queued`) : '');
-    else if (u.direct) now = el('span', {class: 'badge'}, `${u.direct} connected`);
-    else now = el('span', {class: 'muted'}, 'idle (lease held)');
-    const flag = u.direct && u.via !== 'hub' ? el('div', {}, el('span', {class: 'badge warn'}, 'direct to LM Studio (bypasses the gateway)')) : '';
-    const prog = progress(u);
-    rows.push(el('tr', {'data-what': 'client'},
-      el('td', {}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
-      el('td', {}, kindWords(u.kind), u.app ? (prog ? el('span', {class: 'muted'}, ' · ' + u.app) : el('div', {class: 'muted'}, u.app)) : ''),   // one line when a progress row follows
-      el('td', {}, now, flag),
-      el('td', {}, (u.models || []).map(short).join(', ') || '–'),
-      el('td', {class: 'num', title: ((u.batch || u.job || {}).started ? 'this run started ' : 'using a model since ') + clock(u.since)}, ago(u.since)),
-      el('td', {title: u.title || ''}, u.session_source || (u.session ? 'Claude Code' : '–'), u.title ? ` · ${u.title}` : ''),
-    ));
-    if (prog) rows.push(el('tr', {'data-what': 'progress'}, el('td', {class: 'sub prog', colspan: head.length}, prog)));
-    for (const j of (b.now || []).slice(0, 8)) {
-      rows.push(el('tr', {'data-what': 'agent job'}, el('td', {class: 'sub', colspan: 4}, `agent ${j.job}` + (j.step ? ` · ${j.step}` : '')), el('td', {class: 'num ink2'}, ago(j.since)),
-        el('td', {}, j.pct != null ? el('div', {class: 'ink2'}, `${j.pct}%` + (j.left ? ` · ~${left(j.left)}` : ''), el('div', {class: 'bar-thin'}, el('div', {style: `width:${j.pct}%`}))) : el('span', {class: 'muted'}, 'starting'))));
-    }
-  }
-  for (const b of batches) rows.push(el('tr', {'data-what': 'batch'}, el('td', {}, b.project), el('td', {}, 'batch'),
-    el('td', {colspan: 4}, `${b.state} · ${b.done} of ${b.total} done` + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : ''))));
-  tableIn(box, head, rows, 'localmodels for all of them');
+function renderRuns() {            // every program using the models: a block per run, then the clients with no run and submitted batches, a line each
+  const box = $('runs'), us = S.users || [], subs = S.batches || [];
+  const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
+  const runs = us.filter(u => u.batch && u.batch.total).sort((a, b) => end(b) - end(a)), rest = us.filter(u => !(u.batch && u.batch.total));
+  const out = runs.map(runBlock);
+  const line = (u) => el('div', {class: 'oth', title: [u.title, u.step].filter(Boolean).join(' · ')},
+    el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('b', {}, u.project), ' · ',
+    [kindWords(u.kind), u.app !== u.project ? u.app : '', u.answering ? `${u.answering} active` : '', u.waiting ? `${u.waiting} queued` : '',
+     u.direct ? `${u.direct} connected straight to LM Studio (bypasses the gateway)` : '', !u.answering && !u.waiting && !u.direct ? 'idle (lease held)' : '',
+     u.step ? `step: ${u.step}` : '', u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : ''].filter(Boolean).join(' · '));
+  if (rest.length || subs.length) out.push(el('div', {class: 'others'}, ...rest.map(line),
+    ...subs.map(b => el('div', {class: 'oth'}, el('b', {}, b.project), ` · submitted batch · ${b.state} · ${b.done} of ${b.total} done`
+      + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : '')))));
+  if (!out.length) out.push(el('div', {class: 'empty'}, 'No program is using the models.'));
+  box.replaceChildren(...out);
+  $('runs-hint').textContent = runs.length ? `who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate`
+    + (rest.length ? ` · ${rest.length} other client${rest.length === 1 ? '' : 's'}` : '') : 'programs using the models now (and for 2 min after)';
 }
 
 function renderSessions() {
@@ -1508,7 +1511,7 @@ try { const a = JSON.parse(localStorage.getItem('lm-accent') || 'null');
   if (a && ['sapphire', 'system', 'own'].includes(a.mode)) ACCENT = {mode: a.mode, own: /^#[0-9a-f]{6}$/i.test(a.own || '') ? a.own : SAPPHIRE}; } catch (e) {}
 applyAccent(); readSystemAccent();
 try { const r = +localStorage.getItem('lm-range'); if ([15, 60, 360, 1440].includes(r)) { RANGE = r; for (const x of $('range').querySelectorAll('button')) x.setAttribute('aria-pressed', +x.dataset.m === r ? 'true' : 'false'); } } catch (e) {}
-const relayout = () => { guard('charts', renderCharts); if (S) { guard('Clients', renderUsers); guard('Coding sessions', renderSessions); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); } guard('Recent requests', renderRecent); };
+const relayout = () => { guard('charts', renderCharts); if (S) { guard('Runs', renderRuns); guard('Coding sessions', renderSessions); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); } guard('Recent requests', renderRecent); };
 let resizing, laidOut = 0; window.addEventListener('resize', () => {    // at once on the first resize (a window shown or resized is drawn
   if (Date.now() - laidOut > 250) { laidOut = Date.now(); relayout(); }   // for its new size in the same frame), again once it settles
   clearTimeout(resizing); resizing = setTimeout(() => { laidOut = Date.now(); relayout(); }, 150); });

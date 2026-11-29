@@ -233,10 +233,16 @@ def live_runs():
     """The runs going on now (runs.py): from the last 3 hours of requests and those in flight, with each run name's last
     pace and each phase's tokens per item on this Mac (the last 7 days, reread every 10 minutes) for an estimate before
     the first unit is done, and the runs' declared plans (POST /hub/runs)."""
-    rows = every('runrows', 5, lambda: llmshare.requests_log(3))
+    rows, marks = every('runrows', 5, lambda: llmshare.requests_log(3)), llmshare.inflight()
     week = lambda: llmshare.requests_log(24 * 7)
     hist = every('runhist', 600, lambda: (lambda w: (runs.history(w), runs.costs(w)))(week()))
-    return runs.progress(rows, llmshare.inflight(), history=hist[0], plans=every('runplans', 5, runs.plans), costs=hist[1])
+    out = runs.progress(rows, marks, history=hist[0], plans=every('runplans', 5, runs.plans), costs=hist[1])
+    for g in out.values():                       # a named run's work lately: per item, per request, where, what failed (runs.stats)
+        if g.get('kind') == 'run' and g.get('started'):
+            try: g['stats'] = runs.stats(rows, marks, g['project'], g['name'], g['started'])
+            except Exception as e:
+                from . import errors; errors.record('dash: run stats', e)
+    return out
 
 
 def attach_runs(out):

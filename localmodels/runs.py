@@ -340,6 +340,52 @@ def phased(project, run, plan, phases_evs, now, costs=None):
                          started=job['started'] or now) if job and job['total'] else None)
 
 
+def _median(xs):
+    xs = sorted(xs)
+    if not xs: return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def stats(rows, inflight, project, run, started, now=None, window=3600):
+    """A run's work lately, from its own requests (the project's X-Run of that name) over the last `window` seconds, or
+    since it started when that is sooner: {window, pace (the items finished in each twelfth of it, pace_step seconds each),
+    items (finished in it, from the rise of the run's X-Run-Done), items_h,
+    s_item (wall-clock seconds an item takes at the run's concurrency), requests (answered), req_item, tok_item and
+    tok_in_item (completion and prompt tokens an item), tok_s (completion tokens a second), median_s (an answered request's
+    time from its slot to its end) and median_wait (its time in the queue), failed and failed_by (HTTP 4xx and 5xx; a
+    client that closed the connection, 499, is not a failure), answering and queued (its requests in flight now), where
+    ({'this Mac' or peer: answering})}. Per-item figures are None until an item has finished in the window."""
+    import collections, time
+    now = now or time.time()
+    since = max(started or 0, now - window)
+    span_ = max(1.0, now - since)
+    mine = [r for r in rows if r.get('project') == project and r.get('run') == run and (r.get('at') or 0) >= (started or 0)]
+    recent = [r for r in mine if (r.get('at') or 0) >= since]
+    ok = [r for r in recent if r.get('status') == 200]
+    failed = [r for r in recent if (r.get('status') or 0) >= 400 and r.get('status') != 499]
+    counts = [(r.get('at') or 0, r['run_done']) for r in mine if isinstance(r.get('run_done'), int)]
+    inside, before = [d for t, d in counts if t >= since], [d for t, d in counts if t < since]
+    items = max(0, max(inside) - (max(before) if before else min(inside))) if inside else 0
+    out_t, in_t = sum(r.get('completion_tokens') or 0 for r in ok), sum(r.get('prompt_tokens') or 0 for r in ok)
+    marks = [f for f in inflight if f.get('project') == project and f.get('run') == run]
+    where = collections.Counter(str(f.get('copy')).split(' on ', 1)[1] if ' on ' in str(f.get('copy') or '') else 'this Mac'
+                                for f in marks if f.get('state') == 'answering')
+    per = lambda x: x / items if items else None
+    n, step, hi = 12, span_ / 12, (max(before) if before else (min(inside) if inside else 0))
+    pace = [0] * n                                # items finished in each twelfth of the window: the rise of the highest count seen
+    for t, d in sorted((t, d) for t, d in counts if t >= since):
+        i = min(n - 1, int((t - since) // step))
+        if d > hi: pace[i] += d - hi; hi = d
+    return dict(window=int(span_), pace=pace, pace_step=step, items=items, items_h=items * 3600 / span_, s_item=span_ / items if items else None,
+                requests=len(ok), req_item=per(len(ok)), tok_item=per(out_t), tok_in_item=per(in_t), tok_s=out_t / span_,
+                median_s=_median(max(0.0, (r.get('seconds') or 0) - (r.get('waited') or 0)) for r in ok),
+                median_wait=_median(r.get('waited') or 0 for r in ok), failed=len(failed),
+                failed_by={str(k): v for k, v in collections.Counter(r.get('status') for r in failed).items()},
+                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') != 'answering'),
+                where=dict(where))
+
+
 def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
     """{(project, name): {name, project, kind ('run' or 'phase'), phase, done, total, pct, left, basis, started}} for each
     run going on now, with finish (now plus left, a time) and scope: kind "run" (the program said it with X-Run) covers the

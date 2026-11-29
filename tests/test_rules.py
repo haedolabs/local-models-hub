@@ -892,6 +892,25 @@ def test_runs():
     r = runs.progress(slow, now=now)[('proj', 'report')]
     t('a Mac four times slower gets an estimate four times longer, from its own measurements', r['left'] >= 4 * 1650, r['left'])
 
+    # a run's work lately (runs.stats): per item and per request, where its requests answer now, and what failed
+    work = [rec(now - 3000 + 120 * k, seconds=200, waited=20 if k % 2 else 0, run='report', run_total=100, run_done=k, completion_tokens=1000,
+                prompt_tokens=3000, copy='fam on m4' if k % 5 == 0 else 'fam') for k in range(25)]
+    work += [rec(now - 60, seconds=5, status=503, run='report', run_total=100, run_done=24), rec(now - 30, seconds=5, status=499, run='report', run_total=100, run_done=24),
+             rec(now - 50, seconds=100, run='other run', run_total=10, run_done=3, completion_tokens=999)]
+    marks = [dict(project='proj', run='report', state='answering', copy='fam'), dict(project='proj', run='report', state='answering', copy='fam on m4'),
+             dict(project='proj', run='report', state='queued'), dict(project='else', run='report', state='answering', copy='fam')]
+    s = getattr(runs, 'stats', lambda *a, **k: {})(work, marks, 'proj', 'report', started=now - 3200, now=now)
+    t('a run lately, from its own requests only: 24 items in 3,200 s (27 an hour, 133 s an item), 25 answered requests (1.04 an item), 1,000 tokens written each',
+      s.get('window') == 3200 and s.get('items') == 24 and round(s.get('items_h') or 0) == 27 and round(s.get('s_item') or 0) == 133
+      and s.get('requests') == 25 and round(s.get('req_item') or 0, 2) == 1.04 and round(s.get('tok_item') or 0) == 1042 and round(s.get('tok_s') or 0, 1) == 7.8, s)
+    t('its requests: the median time answering (less the queue) and in the queue; a refusal counted as failed, a client that left is not',
+      s.get('median_s') == 200 and s.get('median_wait') == 0 and s.get('failed') == 1 and s.get('failed_by') == {'503': 1}, s)
+    t('where it is answering now, by Mac, and how many of its requests wait; another project\'s run of the same name is not counted',
+      s.get('answering') == 2 and s.get('queued') == 1 and s.get('where') == {'this Mac': 1, 'm4': 1}, s)
+    pace = s.get('pace') or []
+    t('its pace: the items it finished in each twelfth of the window, which add up to its items; none before its first request',
+      len(pace) == 12 and sum(pace) == 24 and pace[0] == 0 and s.get('pace_step') == 3200 / 12 and max(pace) <= 3, (pace, s.get('pace_step')))
+
     # no headers: a step that says "N of M" still gives the phase's progress (8 at once, items finishing out of order)
     ph = []
     for k in range(24):
