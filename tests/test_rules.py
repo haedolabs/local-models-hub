@@ -1824,6 +1824,31 @@ def test_names(box):
     t('forget a label, then a project name: back to as seen', names.project('folder-123') == 'folder-123' and names.label('casework', 'night run') == 'night run')
     t('the names file stays a plain JSON object', isinstance(json.load(open(names.FILE)), dict))
 
+    print('the throughput chart: requests still answering count at the rate their instance was measured at; the bucket under way is its own average')
+    real_colors, web.COLORS = web.COLORS, os.path.join(box, 'colors.json')
+    now_, rated, unrated = time.time(), 'fam/rate on m4', 'fam/rate:2'
+    with open(L.REQUESTS, 'a') as f:           # three answers on the peer's copy, 7 to 17 minutes ago: 2,000 tokens in 200 s of answering each
+        for k in range(3): f.write(json.dumps(dict(at=now_ - 420 - 300 * k, project='rate-test', kind='batch', status=200, copy=rated,
+                                                   seconds=230, waited=30, completion_tokens=2000)) + '\n')
+    os.makedirs(L.INFLIGHT, exist_ok=True)
+    marks, base = [os.path.join(L.INFLIGHT, f'{os.getpid()}-rate{k}.json') for k in range(4)], dict(hub_pid=os.getpid(), project='rate-test', kind='batch',
+                                                                                                  since=now_ - 130, t0=now_ - 130, ep='completions', answer=5000)
+    for path, more in zip(marks, (dict(state='answering', answering_since=now_ - 120, copy=rated), dict(state='answering', answering_since=now_ - 120, copy=rated),
+                                  dict(state='queued', copy=None), dict(state='answering', answering_since=now_ - 120, copy=unrated))):
+        with open(path, 'w') as f: json.dump(dict(base, **more), f)
+    try: h = web._history(60)
+    finally:
+        for path in marks: os.remove(path)
+        web.COLORS = real_colors
+    n, per = h['n'], 60 // h['step']
+    inflight = h.get('inflight') or [0.0] * n
+    minute = lambda xs: sum(xs[n - per:]) / per
+    t("in flight: the two answering on the measured copy count 10 tokens a second each (its answers' tokens over their answering time), to the present;"
+      " the queued one and the copy never measured add nothing", abs(minute(inflight) - 20) < 0.5 and h.get('estimated') == 2 and h.get('unmeasured') == 1,
+      (minute(inflight), h.get('estimated'), h.get('unmeasured')))
+    t('the bucket under way reads the average over its elapsed part, not over the whole step: the right edge does not dip',
+      abs(inflight[-1] - 20) < 0.5 and abs(h['answering'].get('rate-test', [0])[-1] - 3) < 0.05, (inflight[-1], {p: v[-1] for p, v in h['answering'].items()}))
+
     print('screenshot mode: the projects kept show by name; every other one as "other", private; no session title anywhere')
     from localmodels import web
     names.set_present(5, ['research', 'local-models'])

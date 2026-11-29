@@ -19,7 +19,7 @@ Close-ups from an earlier hour-long demo with 12 slots.
   <img src="tiles-2-dark.png" width="675" alt="Dashboard tiles: memory 148 of 176 GB (m5max 105 of 128, m4pro 43 of 48); SoC load GPU 87%, CPU 77%, m4pro GPU 99%, CPU 8%; 1 Claude Code session working, 14 idle">
 </p>
 
-**Tiles:** requests in flight against every slot the gateway can use (local and peer), the admission queue, throughput, requests in the last hour, memory as one pool across both Macs, GPU and CPU load per Mac, and coding sessions (Claude Code and OpenCode).
+**Tiles:** requests in flight against every slot the gateway can use (local and peer), the admission queue, throughput (completion tokens a second over the last minute: from the requests that finished, plus, marked `~`, those still answering at their instance's measured rate, since a non-streaming answer shows nothing until it is whole), requests in the last hour, memory as one pool across both Macs, GPU and CPU load per Mac, and coding sessions (Claude Code and OpenCode).
 
 <img src="clients-dark.png" alt="Clients card: the evals, docs and research batches, each running for 58 minutes, each with its run on one line: answer grading 768 of 989, summaries 1018 of 1311 and consistency check 636 of 818, each about 18 minutes from done, finishing at about 00:25 to 00:26">
 

@@ -6,7 +6,9 @@
                     crashes and recycles of the week, every program using a model (with the step it is on), every
                     coding session, the door's queue, the Mac
   /hub/history      the last minutes from the hub's request log and the requests in flight now: answers at once by
-                    project, waits, tokens a second, requests by project, and the memory the door samples every 15 s
+                    project, waits, tokens a second (measured from the requests that finished; `inflight`: the requests
+                    still answering, estimated at their instance's measured rate, rates()), requests by project, and the
+                    memory the door samples every 15 s. The bucket under way holds the average over its elapsed part.
   /hub/recent       the last requests (project, kind, copy, seconds, waits, tokens, the step; never the content)
   /hub/accent       the Mac's system accent color (System Settings > Appearance), for the page's color setting
 
@@ -192,6 +194,23 @@ def _snapshot():
 
 
 # ---------------------------------------------------------------- over time
+RATE_WINDOW, RATE_LAST = 1800, 20     # an instance's rate: its last 20 answers that ended within 30 minutes
+
+
+def rates(rows, now):
+    """Each instance's completion tokens a second per request, measured on its answers lately: {copy: rate}. A request
+    answered without streaming shows nothing until it is whole (LM Studio's log writes no line per token), so one still
+    answering is counted at this rate: the tokens of the copy's last RATE_LAST answers over the seconds they took from
+    their slot to their end (prompt reading included), within RATE_WINDOW seconds. A copy with none has no rate; nothing
+    is assumed for it."""
+    by = collections.defaultdict(list)
+    for r in rows:
+        copy, toks, at = r.get('copy'), r.get('completion_tokens') or 0, r.get('at') or 0
+        work = (r.get('seconds') or 0) - (r.get('waited') or 0)
+        if r.get('status') == 200 and copy and toks > 0 and work > 0 and now - RATE_WINDOW <= at <= now: by[copy].append((at, toks, work))
+    return {c: sum(x[1] for x in xs) / sum(x[2] for x in xs) for c, xs in ((c, sorted(xs)[-RATE_LAST:]) for c, xs in by.items())}
+
+
 def history(minutes=60):
     try: minutes = int(float(minutes or 60))
     except (TypeError, ValueError): minutes = 60
@@ -206,7 +225,7 @@ def _history(minutes):
     t0 -= t0 % step
     n = int((now - t0) // step) + 1
     rows = llmshare.requests_log(minutes / 60 + 0.5)
-    answering, waiting, tokens = collections.defaultdict(lambda: [0.0] * n), [0.0] * n, [0.0] * n
+    answering, waiting, tokens, inflight = collections.defaultdict(lambda: [0.0] * n), [0.0] * n, [0.0] * n, [0.0] * n
 
     def spread(a, b, add):
         """add(bucket, share of the bucket covered) for the interval [a, b]."""
@@ -225,14 +244,22 @@ def _history(minutes):
         work = max(0.001, end - start - wait)
         toks = r.get('completion_tokens') or 0
         if toks: spread(start + wait, end, lambda i, s, k=toks / work: tokens.__setitem__(i, tokens[i] + s * k))   # tokens a second, averaged over the bucket
-    live = 0
+    live, rate, estimated, unmeasured = 0, rates(rows, now), 0, 0
     for f in llmshare.inflight():                       # the requests in flight now: the chart's right edge is the present, not the last finished request
         p, since = names.project(f.get('project')), f.get('since') or now
         if f.get('state') == 'answering':
             a0 = f.get('answering_since') or since
             spread(since, a0, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
             spread(a0, now, lambda i, s, p=p: answering[p].__setitem__(i, answering[p][i] + s)); live += 1
+            if f.get('ep') == 'embeddings': continue    # no completion tokens
+            k = rate.get(f.get('copy'))                 # its copy's measured rate (rates()): an estimate until it finishes
+            if not k: unmeasured += 1; continue
+            asked = f.get('answer') or 0                # its max_tokens: never counted past what it may write
+            spread(a0, min(now, a0 + asked / k) if asked else now, lambda i, s, k=k: inflight.__setitem__(i, inflight[i] + s * k)); estimated += 1
         else: spread(since, now, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+    under_way = (now - (t0 + (n - 1) * step)) / step    # the last bucket has only begun: its average over the part elapsed,
+    if 0 < under_way < 1:                               # so the right edge reads the present instead of dipping
+        for xs in (*answering.values(), waiting, tokens, inflight): xs[-1] /= under_way
     # requests by project, in coarser bars
     bar = max(step, 60 if minutes <= 60 else 300 if minutes <= 360 else 1800)
     b0 = now - minutes * 60; b0 -= b0 % bar
@@ -247,7 +274,7 @@ def _history(minutes):
     rnd = lambda xs: [round(x, 2) for x in xs]
     shown = sorted(set(answering) | set(req))
     return dict(start=t0, step=step, n=n, now=now, answering={p: rnd(v) for p, v in answering.items()}, waiting=rnd(waiting),
-                tokens=rnd(tokens), at_once=llmshare.at_once(), live=live,
+                tokens=rnd(tokens), inflight=rnd(inflight), estimated=estimated, unmeasured=unmeasured, at_once=llmshare.at_once(), live=live,
                 requests=dict(start=b0, step=bar, n=nb, by=dict(req)),
                 memory=dict(t=[round(x[0]) for x in mem], used=[round(x[1], 1) for x in mem], total=local, name=peers.me(),
                             hosts={k: [((x[2] or {}).get(k) or [None])[0] for x in mem] for k in there},

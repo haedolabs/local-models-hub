@@ -311,7 +311,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
   </section>
 
   <section class="row b">
-    <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects (completed requests)</div></div><button class="btn" data-table="tok">table</button></div>
+    <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering, estimated at their instance's measured rate</div></div><button class="btn" data-table="tok">table</button></div>
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
     <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
       <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
@@ -541,26 +541,36 @@ function renderAnswering() {
 function renderTokens() {
   const box = $('tok'); if (!H) return;
   const n = H.n, t = i => H.start + (i + 0.5) * H.step;
+  const est = H.inflight || [], tot = H.tokens.map((v, i) => v + (est[i] || 0)), flying = est.some(v => v > 0);   // in flight: estimated (web.rates)
   if (tables.tok) {
-    const rows = [], per = Math.max(1, Math.round(60 / H.step));
-    for (let i = 0; i < n; i += per) rows.push([clock(H.start + i * H.step), full(H.tokens.slice(i, i + per).reduce((s, v) => s + v, 0) / Math.min(per, n - i))]);
-    return tableView(box, ['minute', 'tokens/s'], rows.reverse());
+    const rows = [], per = Math.max(1, Math.round(60 / H.step)), avg = (xs, i) => xs.slice(i, i + per).reduce((s, v) => s + (v || 0), 0) / Math.min(per, n - i);
+    for (let i = 0; i < n; i += per) rows.push([clock(H.start + i * H.step), full(avg(H.tokens, i))].concat(flying ? ['~' + full(avg(est, i))] : []));
+    return tableView(box, ['minute', 'tokens/s'].concat(flying ? ['in flight, est.'] : []), rows.reverse());
   }
-  legend($('tok-legend'), eventKeys(H.start, H.start + n * H.step));
-  const ymax = niceMax(Math.max(...H.tokens, 10));
+  legend($('tok-legend'), (flying ? [{name: 'finished', color: 'var(--s1)', line: true}, {name: 'with requests still answering (est.)', color: 'var(--s1)', dash: true}] : [])
+    .concat(eventKeys(H.start, H.start + n * H.step)));
+  const ymax = niceMax(Math.max(...tot, 10));
   const f = frame(box, H.start, H.start + n * H.step, ymax);
-  if (!H.tokens.some(v => v > 0)) emptyNote(f, `No completed requests in the ${rangeWords()}`);
+  if (!tot.some(v => v > 0)) emptyNote(f, `No completed requests in the ${rangeWords()}`);
   const xs = Array.from({length: n}, (_, i) => f.x(t(i)));
   let d = '', a = '';
   xs.forEach((x, i) => { d += (i ? 'L' : 'M') + x.toFixed(1) + ',' + f.y(H.tokens[i]).toFixed(1); });
   a = d + `L${xs[n - 1].toFixed(1)},${f.y(0)}L${xs[0].toFixed(1)},${f.y(0)}Z`;
   f.svg.append(sv('path', {d: a, fill: 'var(--s1)', 'fill-opacity': 0.1}));
+  if (flying) {                  // the requests still answering, on top of what finished: a lighter band under a dashed line, where there are any
+    let top = '', on = false;
+    xs.forEach((x, i) => { if ((est[i] || 0) > 0 || (est[i - 1] || 0) > 0 || (est[i + 1] || 0) > 0) { top += (on ? 'L' : 'M') + x.toFixed(1) + ',' + f.y(tot[i]).toFixed(1); on = true; } else on = false; });
+    const band = xs.map((x, i) => (i ? 'L' : 'M') + x.toFixed(1) + ',' + f.y(tot[i]).toFixed(1)).join('') + xs.map((x, i) => 'L' + x.toFixed(1) + ',' + f.y(H.tokens[i]).toFixed(1)).reverse().join('') + 'Z';
+    f.svg.append(sv('path', {d: band, fill: 'var(--s1)', 'fill-opacity': 0.05}));
+    f.svg.append(sv('path', {d: top, fill: 'none', stroke: 'var(--s1)', 'stroke-width': 1.5, 'stroke-dasharray': '4 3', 'stroke-linejoin': 'round'}));
+  }
   f.svg.append(sv('path', {d, fill: 'none', stroke: 'var(--s1)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'}));
-  const last = H.tokens[n - 1] || 0;
+  const last = tot[n - 1] || 0, guess = (est[n - 1] || 0) > 0 ? '~' : '';
   f.svg.append(sv('circle', {cx: xs[n - 1], cy: f.y(last), r: 4, fill: 'var(--s1)', stroke: 'var(--surface)', 'stroke-width': 2}));
-  const tx = sv('text', {x: xs[n - 1] + 8, y: f.y(last) + 4}); tx.textContent = full(last) + '/s'; tx.style.fill = 'var(--ink-2)'; f.svg.append(tx);
+  const tx = sv('text', {x: xs[n - 1] + 8, y: f.y(last) + 4}); tx.textContent = guess + full(last) + '/s'; tx.style.fill = 'var(--ink-2)'; f.svg.append(tx);
   markEvents(f, H.start, H.start + n * H.step);
-  crosshair(f, xs, (i, cx, cy) => showTip(cx, cy, clockS(H.start + i * H.step), [{name: 'tokens/s', color: 'var(--s1)', line: true, value: full(H.tokens[i])}]
+  crosshair(f, xs, (i, cx, cy) => showTip(cx, cy, clockS(H.start + i * H.step), [{name: flying ? 'tokens/s, finished' : 'tokens/s', color: 'var(--s1)', line: true, value: full(H.tokens[i])}]
+    .concat(flying ? [{name: 'still answering, est.', color: 'var(--s1)', line: true, value: '~' + full(est[i] || 0)}] : [])
     .concat(eventRows(H.start + i * H.step - H.step, H.start + (i + 1) * H.step))));
   box.replaceChildren(f.svg);
 }
@@ -642,8 +652,12 @@ function renderCharts() {
   if (!H) return;
   merge(H.colors);
   renderAnswering(); renderTokens(); renderRequests(); renderMemory();
-  const n = H.n, last = H.tokens.slice(Math.max(0, n - Math.round(60 / H.step)));
-  $('k-tok').textContent = full(last.reduce((a, b) => a + b, 0) / Math.max(1, last.length));
+  const n = H.n, from = Math.max(0, n - Math.round(60 / H.step)), mean = xs => xs.reduce((a, b) => a + (b || 0), 0) / Math.max(1, xs.length);
+  const done = mean(H.tokens.slice(from)), flying = mean((H.inflight || []).slice(from));   // finished, and still answering (estimated)
+  $('k-tok').textContent = (flying >= 0.5 ? '~' : '') + full(done + flying);
+  $('k-tok').parentElement.title = flying >= 0.5 ? `${full(done)} tokens/s from requests that finished, and ~${full(flying)} estimated for the ${H.estimated} still answering,`
+    + ` each at its instance's rate over its last answers` + (H.unmeasured ? `; ${H.unmeasured} more answering on an instance with no answer measured yet, not counted` : '')
+    : H.unmeasured ? `${H.unmeasured} answering on an instance with no answer measured yet, not counted until they finish` : '';
   const Q = H.requests, reqTot = Array.from({length: Q.n}, (_, i) => Object.values(Q.by).reduce((s, v) => s + v[i], 0));
   $('k-req').textContent = full(reqTot.reduce((a, b) => a + b, 0));
   const np = Object.keys(Q.by).length;
