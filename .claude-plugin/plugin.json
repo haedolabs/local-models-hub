@@ -16,5 +16,6 @@
     "macos"
   ],
   "homepage": "https://github.com/haedolabs/local-models-hub",
-  "repository": "https://github.com/haedolabs/local-models-hub"
+  "repository": "https://github.com/haedolabs/local-models-hub",
+  "icon": "brand/logo-square-1024.png"
 }
