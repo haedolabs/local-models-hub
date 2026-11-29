@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The agent engine (localmodels/agent.py) with a scripted model, no request sent anywhere: tries again when the model is
 down, gives up on a genuine error, asks once more for an answer that lists nothing, keeps thinking off for the schema step,
-grows the room for an answer cut off, keeps labels distinct, and never lets one job take the batch down.
+grows the room for an answer cut off (and starts the next job of its kind with it), keeps labels distinct, and never lets one
+job take the batch down.
 `localmodels check` runs it; so can you: python3 tests/test_agent.py
 """
 import email.message, io, json, os, shutil, sys, tempfile, time, urllib.error
@@ -165,6 +166,27 @@ def run(box):
     r = agent.run_job(dict(label='k', prompt='x', max_tokens=1000), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
     t('a final answer cut off at max tokens is asked once more with twice the room, not rerun', r['ok'] and r['answer'] == 'the whole answer'
       and s.calls[1]['body']['max_tokens'] == 2000 and r['usage'].get('cut') == 1 and len(s.calls) == 2, (r.get('answer'), [c['body']['max_tokens'] for c in s.calls]))
+    caps = lambda s: [c['body']['max_tokens'] for c in s.calls]
+    s = Script([dict(content='', finish='length', reasoning=1499), dict(content='first, whole')]); agent.post = s
+    r1 = agent.run_job(dict(label='r1', prompt='x', max_tokens=1500), 'm-room', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    s2 = Script([dict(content='second')]); agent.post = s2
+    r2 = agent.run_job(dict(label='r2', prompt='y', max_tokens=1500), 'm-room', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('once a step is cut off at its max_tokens, the next job of its kind starts with twice the room: no prompt is answered twice',
+      r1['ok'] and r2['ok'] and caps(s2) == [3000] and r2['usage'].get('room') == 3000 and not r2['usage'].get('cut'), (caps(s), caps(s2), r2['usage'].get('room')))
+    s3 = Script([dict(content='', finish='length')]); agent.post = s3
+    r3 = agent.run_job(dict(label='r3', prompt='z', max_tokens=1500), 'm-room', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('a step that starts with that room and is cut off again is not grown further: twice its cap at most, as before',
+      caps(s3) == [3000] and r3.get('cut') is True, caps(s3))
+    s4, s5 = Script([dict(content='other cap')]), Script([dict(content='other model')])
+    agent.post = s4; agent.run_job(dict(label='r4', prompt='x', max_tokens=1200), 'm-room', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    agent.post = s5; agent.run_job(dict(label='r5', prompt='x', max_tokens=1500), 'm-other', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('a job of another kind (another max_tokens, another model) keeps its own cap', caps(s4) == [1200] and caps(s5) == [1500], (caps(s4), caps(s5)))
+    s6 = Script([dict(content='found'), dict(content='{"items": ["cu', finish='length'), dict(content='{"items": ["whole"]}')]); agent.post = s6
+    agent.run_job(dict(label='r6', prompt='list', schema=SCHEMA, max_tokens=900), 'm-room', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    s7 = Script([dict(content='found'), dict(content='{"items": ["next"]}')]); agent.post = s7
+    r7 = agent.run_job(dict(label='r7', prompt='list', schema=SCHEMA, max_tokens=900), 'm-room', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('the same for the answer as JSON: the next job of its kind writes it with the room the last one needed, its conversation at its own cap',
+      caps(s6) == [900, 900, 1800] and r7['result'] == {'items': ['next']} and caps(s7) == [900, 1800], (caps(s6), caps(s7)))
     s = Script([dict(content='found'), http_error(400, 'Context length exceeded: the prompt is too long'), http_error(400, 'Context length exceeded')]); agent.post = s
     r = agent.run_job(dict(label='l', prompt='list', schema=SCHEMA), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
     t('a schema step that fails on the context ends the job with the diagnosis, no silent rerun', not r['ok'] and 'outgrew' in (r.get('error') or '') and len(s.calls) == 3, (r.get('error'), len(s.calls)))

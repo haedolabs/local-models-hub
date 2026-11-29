@@ -20,8 +20,13 @@ empty at temperature 0.7, 17 of 32 at 0.3), while without the format 2 of 32 wer
 can never be empty says "nonempty": true and gets minItems: 1 on its lists from the first ask (0 of 32 empty, full
 answers). A request that fails because the model is down or LM Studio is not answering is tried again with growing pauses
 for up to "wait_down" seconds in all, so a crash in the night costs a job minutes, not its result.
+A step cut off at max_tokens (finish_reason "length") is asked once more, from the start, with twice the room: nothing of
+the first answer can be kept, so its tokens are spent for nothing. The process remembers it, and the steps of the same kind
+that follow (same model, max_tokens, thinking, schema and tools) start with twice the room, never more. Measured on a batch
+of support checks at max_tokens 2,500 with thinking on: 9 of its first 12 items were cut off at 2,499 tokens and asked
+again, 39% of the tokens it was given.
 """
-import concurrent.futures as cf, fnmatch, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.error
+import concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.error
 
 from . import llmshare, sessions
 
@@ -367,6 +372,21 @@ def step_words(fn, a):
     return f"using {fn}"
 
 
+# ---------------------------------------------------------------- the room a step needs
+_room, _room_lock = {}, threading.Lock()          # a kind of step -> the max_tokens such steps start with, in this process
+
+
+def room(kind, n):
+    """The max_tokens a step of this kind starts with: its job's own n, or twice n once a step of its kind in this process
+    was cut off at n (module docstring)."""
+    with _room_lock: return _room.get(kind, n)
+
+
+def roomier(kind, n):
+    """A step of this kind was cut off at its job's max_tokens n: the ones that follow start with twice n."""
+    with _room_lock: _room[kind] = max(_room.get(kind, n), 2 * n)
+
+
 # ---------------------------------------------------------------- one agent
 class Deferred(Exception):
     """The durable runner should keep this item pending until the service can take it."""
@@ -398,6 +418,11 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
     ctx = context or context_of(model) or 32768
     cpt = [CHARS_PER_TOKEN]
     cap = lambda: int(ctx * cpt[0] * CONTEXT_SHARE)
+    n_out = int(job.get('max_tokens') or 4000)
+    shape = (hashlib.sha256(json.dumps(job.get('schema'), sort_keys=True, default=str).encode()).hexdigest()[:16] if job.get('schema') is not None else None,
+             tuple(sorted(t['function']['name'] for t in tools)))
+    kind_of = lambda where, think: (model, where, n_out, bool(think), shape)     # a kind of step: room() and roomier()
+    turn_kind = kind_of('turn', job.get('think') is not False)
 
     def ask(body, think=None):
         req = dict(model=model, **SAMPLING)
@@ -434,11 +459,13 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
         for turns in range(1, int(job.get('max_turns') or 16) + 1):
             usage['trimmed'] += trim(msgs, cap())
             step(f'thinking (step {turns})')
-            body = dict(messages=msgs, max_tokens=int(job.get('max_tokens') or 4000))
+            start = room(turn_kind, n_out)                   # its own cap, or twice it once a step of its kind was cut off
+            if start != n_out: usage['room'] = start
+            body = dict(messages=msgs, max_tokens=start)
             if tools: body['tools'] = tools
             m = ask(body)
-            if m.get('_finish') == 'length' and not m.get('tool_calls') and not usage.get('cut'):   # cut off: once more, with room
-                usage['cut'] = 1; body['max_tokens'] = body['max_tokens'] * 2; m = ask(body)
+            if m.get('_finish') == 'length' and not m.get('tool_calls') and start == n_out and not usage.get('cut'):   # cut off: once more, with room,
+                roomier(turn_kind, n_out); usage['cut'] = 1; body['max_tokens'] = 2 * n_out; m = ask(body)        # and the next of its kind starts there
             if m.get('_finish') == 'length' and not m.get('tool_calls'): out['cut'] = True
             tcs = m.get('tool_calls') or []
             if not tcs and tools:                            # a call written as text (Llama 3.x in LM Studio's MLX engine)
@@ -467,9 +494,11 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
         else:
             msgs.append({'role': 'user', 'content': 'That was the last tool turn. Give your final answer now, from what you found.'})
             usage['trimmed'] += trim(msgs, cap())
-            m = ask(dict(messages=msgs, max_tokens=int(job.get('max_tokens') or 4000)))
-            if m.get('_finish') == 'length' and not usage.get('cut'):
-                usage['cut'] = 1; m = ask(dict(messages=msgs, max_tokens=2 * int(job.get('max_tokens') or 4000)))
+            start = room(turn_kind, n_out)
+            if start != n_out: usage['room'] = start
+            m = ask(dict(messages=msgs, max_tokens=start))
+            if m.get('_finish') == 'length' and start == n_out and not usage.get('cut'):
+                roomier(turn_kind, n_out); usage['cut'] = 1; m = ask(dict(messages=msgs, max_tokens=2 * n_out))
             final = answer(m)
             msgs.append({'role': 'assistant', 'content': final})
         missing = object()                                 # JSON null is a result; a parse failure is not
@@ -479,7 +508,10 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
             ask_json = msgs + [{'role': 'user', 'content': 'Now give that answer as one JSON object matching this schema, '
                                 'and nothing else:\n' + json.dumps(job['schema'])}]
             think = True if job.get('think_schema') else False          # measured: a strict schema with thinking on answers empty
-            tokens, empties, grown, modes = int(job.get('max_tokens') or 4000), 0, False, ['schema', 'plain']
+            answer_kind = kind_of('answer', think)
+            tokens, empties, modes = room(answer_kind, n_out), 0, ['schema', 'plain']
+            grown = tokens != n_out                                      # it starts with the room the last of its kind needed
+            if grown: usage['answer_room'] = tokens
             schema = nonempty(job['schema']) if job.get('nonempty') and isinstance(job['schema'], dict) else job['schema']
             last_err, strict, kept = None, True, missing
             usage['trimmed'] += trim(ask_json, cap())
@@ -498,8 +530,9 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                 kind = schema.get('type') if isinstance(schema, dict) else None
                 obj = json_from(m.get('content'), kind, missing)              # LM Studio may put it in either
                 if obj is missing: obj = json_from(m.get('reasoning_content'), kind, missing)
-                if obj is missing and m.get('_finish') == 'length' and not grown:             # cut off: once more with room
-                    grown, tokens = True, tokens * 2; usage['cut'] = usage.get('cut', 0) + 1; continue
+                if obj is missing and m.get('_finish') == 'length' and not grown:             # cut off: once more with room,
+                    roomier(answer_kind, n_out)                                               # and the next of its kind starts there
+                    grown, tokens = True, 2 * n_out; usage['cut'] = usage.get('cut', 0) + 1; continue
                 if obj is not missing and valid(obj, schema):
                     if empty(obj) and empties < int(job.get('retry_empty', 1)):
                         empties += 1; usage['empty'] += 1; kept, strict = obj, False         # once more without the grammar: that answer stands
