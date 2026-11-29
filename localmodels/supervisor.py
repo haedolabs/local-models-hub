@@ -5,7 +5,8 @@ It binds 127.0.0.1:PORT and [::1]:PORT once (no port-sharing option) and passes 
 (worker.py). A deploy starts a new worker beside the serving one; the new one warms up and tests itself, the supervisor
 says go, both accept for a moment (they share the admission queue, the slots and the peer slots), then the old one is
 told to drain: it stops accepting and finishes every connection it accepted, with no deadline. A new release is on
-probation for 10 minutes; one that fails goes back to the last good release. A worker that dies is replaced at once.
+probation for 10 minutes; one that fails goes back to the last good release, and one that passes is the last good release
+and leaves the bad list (deployed with --force after a mark that was wrong). A worker that dies is replaced at once.
 
 A new worker that fails before go has its release marked bad, unless it ran out of time while this Mac's CPU was
 saturated (SATURATED or more busy over the wait): its time limits (READY_MAX, ACCEPT_MAX, and the worker's own self-test)
@@ -794,8 +795,12 @@ class Supervisor:
                 _error('probation', words=f"release {prob['release']}: three internal errors; back to {self.state.get('last_good')}")
                 self.state.setdefault('bad', []).append(prob['release']); self.state['probation'] = None
                 if self.state.get('last_good'): self.handoff(self.state['last_good'], why='rollback', force=True)
-            elif t > prob['until']:
-                self.state['last_good'], self.state['probation'] = prob['release'], None; self.save()
+            elif t > prob['until']:                          # served its whole probation: good, whatever marked it bad before
+                self.state['last_good'], self.state['probation'] = prob['release'], None
+                if prob['release'] in (self.state.get('bad') or []):
+                    self.state['bad'] = [x for x in self.state['bad'] if x != prob['release']]
+                    log(f"release {prob['release']} passed its probation: no longer marked bad")
+                self.save()
         if self.deploy: self.advance()
         live = [w for w in self.workers.values() if w.role in ('serving', 'warming')]
         if not self.serving() and not self.deploy and t >= self.replace_at and not self.state.get('failopen'):

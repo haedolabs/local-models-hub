@@ -186,6 +186,18 @@ def unresponsive_worker_unit():
         t('the unresponsive worker is killed after that deadline even while still marked serving', kill.call_args.args == (w.pid, signal.SIGKILL), kill.call_args)
 
 
+def probation_unit():
+    """A release marked bad that then serves through its whole probation (deployed with --force after a mark that was
+    wrong: a self-test that timed out on a saturated CPU marked a good release bad) is good: it becomes the last good
+    release and leaves the bad list, so a rollback or a replacement may choose it again."""
+    s = SUP.Supervisor()
+    s.replace_at = time.time() + 3600                          # this tick starts no replacement
+    s.state.update(bad=['r-marked-wrongly', 'r-really-bad', 'r-marked-wrongly'], probation=dict(release='r-marked-wrongly', until=time.time() - 1, pid=987655))
+    with patch.object(s, 'save'): s.tick()
+    t('a release marked bad that passes its probation is the last good one and leaves the bad list; the others stay',
+      s.state.get('last_good') == 'r-marked-wrongly' and s.state.get('bad') == ['r-really-bad'] and s.state.get('probation') is None, s.state)
+
+
 def ipv6_adoption_unit():
     """An IPv6 address held by a worker being adopted is a retryable state, not an immediate recorded gateway error."""
     s = SUP.Supervisor()
@@ -221,6 +233,7 @@ def saturated_install_unit():
 def run(procs):
     SUP.SHARED, SUP.RUN = STATE, os.path.join(STATE, 'run')
     unresponsive_worker_unit()
+    probation_unit()
     ipv6_adoption_unit()
     saturated_install_unit()
     up = H.http.server.ThreadingHTTPServer(('127.0.0.1', 0), H.Fake); threading.Thread(target=up.serve_forever, daemon=True).start()
