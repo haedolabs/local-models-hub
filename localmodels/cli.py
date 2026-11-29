@@ -728,6 +728,17 @@ def _loaded(label=LABEL):
     return _launchctl('print', f'gui/{os.getuid()}/{label}').returncode == 0
 
 
+def _bootout(label=None, wait=30):
+    """launchctl bootout, then the wait until launchd has let the job go: bootout returns while the job is still exiting
+    (launchd gives it its ExitTimeOut, 20 s by default, before SIGKILL), and until it has gone a bootstrap of the same label
+    fails with "Bootstrap failed: 5: Input/output error". -> bootout's result."""
+    label = label or LABEL
+    r = _launchctl('bootout', f'gui/{os.getuid()}/{label}')
+    end = time.time() + wait
+    while _loaded(label) and time.time() < end: time.sleep(0.1)
+    return r
+
+
 def quiet(wait=90, still=3, slots=False):
     """Wait for a moment with no request passing through the door (for `still` seconds in a row), so a restart cuts
     nobody off; slots: no slot held by any process either (the migration). -> whether it came within `wait` seconds."""
@@ -1324,7 +1335,7 @@ def door(verb, a=()):
         with llmshare.swapping(wait=120) as got:
             if not got: print('a swap or a reload is under way: gateway left running; retry in a moment'); return 3
             if verb == 'stop' or sup:                        # restart --cold: a new run (load_at_start applies)
-                r = _launchctl('bootout', f'{uid}/{LABEL}') if _loaded() else None
+                r = _bootout() if _loaded() else None
                 n = sweep_workers()                          # an adopted worker is not launchd's child
                 if verb == 'stop':
                     print(('gateway stopped until the next login (localmodels start)' if r is None or r.returncode == 0 else r.stderr.strip()) + (f'; {n} workers ended' if n else ''))

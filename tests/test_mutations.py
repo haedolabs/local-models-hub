@@ -114,9 +114,10 @@ def run(box):
          patch.object(deploy, 'link_hub'), patch.object(deploy, '_detach_marker'), \
          patch.object(deploy, '_new_supervisor', side_effect=[None, restored]) as new_supervisor:
         code, words = deploy.upgrade(caller, release, lambda _: None)
-    t('a failed upgrade explicitly restarts and verifies the old supervisor, not merely the hub symlink',
-      code == 1 and 'restored' in words and new_supervisor.call_args_list[-1].args[:2] == (100, 'old-supervisor')
-      and [c.args[0] for c in caller._launchctl.call_args_list] == ['bootout', 'bootstrap'], (code, words, caller._launchctl.call_args_list))
+    swap = [c[0] if c[0] == '_bootout' else f'{c[0]} {c[1][0]}' for c in caller.method_calls if c[0] in ('_bootout', '_launchctl')]
+    t('a failed upgrade explicitly restarts and verifies the old supervisor, not merely the hub symlink (a bootout that '
+      'waits until launchd has let the job go, then a bootstrap)', code == 1 and 'restored' in words
+      and new_supervisor.call_args_list[-1].args[:2] == (100, 'old-supervisor') and swap == ['_bootout', '_launchctl bootstrap'], (code, words, swap))
 
 
 def main():

@@ -8,8 +8,9 @@ install builds releases/<D> (cli.build_release: an immutable copy, named by its 
              moment (no request in flight, no slot held), under the swap lock: install binds the port itself the moment
              the old gateway goes (retried every 5 ms), converts SHARED/hub to a symlink, bootstraps the supervisor and
              hands it the listening sockets ('hold'), so connections wait in the backlog rather than being refused.
-  plist      the LaunchAgent changed: a detach marker, bootout (the supervisor exits, its workers keep serving),
-             bootstrap; the new supervisor adopts the workers; then the deploy below.
+  plist      the LaunchAgent changed: a detach marker, bootout (the supervisor exits, its workers keep serving), the wait
+             until launchd has let the old supervisor go (cli._bootout: until then a bootstrap of the label fails with
+             "Input/output error"), bootstrap; the new supervisor adopts the workers; then the deploy below.
   upgrade    D's supervisor differs from the running one: `gateway --check` from D, then the 'upgrade' op (the supervisor
              points SHARED/hub at D and exits; launchd starts D's, which adopts the workers); then the deploy below.
   none       the serving worker already runs D: nothing to deploy.
@@ -226,11 +227,11 @@ def replist(cli, d, say):
     _detach_marker(True)
     try:
         write_plist(cli._plist(), cli.PLIST)
-        cli._launchctl('bootout', f'{uid}/{cli.LABEL}')
+        cli._bootout()
         r = cli._launchctl('bootstrap', uid, cli.PLIST)
         if _new_supervisor(old.get('pid')): return 0, 'the LaunchAgent replaced; the new supervisor adopted the workers'
         if was is not None: open(cli.PLIST, 'wb').write(was)        # revert: the old bytes, bootstrapped
-        cli._launchctl('bootout', f'{uid}/{cli.LABEL}'); cli._launchctl('bootstrap', uid, cli.PLIST)
+        cli._bootout(); cli._launchctl('bootstrap', uid, cli.PLIST)
         return 1, f"the new LaunchAgent started no supervisor ({(r.stderr or '').strip() or 'see gateway.log'}): the old one restored"
     finally: _detach_marker(False)
 
@@ -251,7 +252,7 @@ def upgrade(cli, d, say):
     uid = f'gui/{os.getuid()}'
     _detach_marker(True)
     try:
-        cli._launchctl('bootout', f'{uid}/{cli.LABEL}')
+        cli._bootout()
         link_hub(was)
         cli._launchctl('bootstrap', uid, cli.PLIST)
     except Exception as e:
@@ -347,7 +348,7 @@ def _switch(cli, d, uid, name, was, say):
     holder, legacy, ok = Holder(llmshare.HUB_PORT), None, False
     try:
         holder.start()                                           # (c) retries bind until the old gateway lets go
-        cli._launchctl('bootout', f'{uid}/{cli.LABEL}')          # (d)
+        cli._bootout()          # (d)
         if not holder.held(15): raise RuntimeError(f'port {llmshare.HUB_PORT} was not free 15 s after the bootout')
         legacy = link_hub(d)                                     # (e)
         write_plist(cli._plist(), cli.PLIST)                     # (f)
@@ -365,7 +366,7 @@ def _switch(cli, d, uid, name, was, say):
         return 0, f"migrated: gen {h.get('gen')} (pid {h.get('pid')}, release {name}) serving; {holder.window()}" + (f'; the old copy kept as {legacy}' if legacy else '')
     except Exception as e:                                       # the revert: the old gateway as it was
         errors.record('install: migration', e)
-        cli._launchctl('bootout', f'{uid}/{cli.LABEL}')
+        cli._bootout()
         try: unlink_hub(legacy)
         except OSError as e2: _say(say, f'could not restore SHARED/hub: {e2}')
         if was is not None: open(cli.PLIST, 'wb').write(was)

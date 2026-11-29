@@ -37,11 +37,17 @@ def t(name, good, note=''):
 
 class Launchd:
     """launchctl for one job, played in the test: print, bootstrap (the plist's program and environment), bootout (SIGTERM
-    to the job, or its whole process group without AbandonProcessGroup), and KeepAlive (an exited job is started again)."""
+    to the job, or its whole process group without AbandonProcessGroup), and KeepAlive (an exited job is started again).
+    As this Mac's launchd does, bootout returns while the job is still exiting: until it has gone, print still finds the
+    job and a bootstrap of the label fails with "Bootstrap failed: 5: Input/output error"."""
     def __init__(self, extra, log):
         self.extra, self.log, self.job, self.plist, self.loaded, self.calls, self.fail = extra, log, None, None, False, [], False
+        self.exiting = None                                    # the job a bootout signalled, until it has exited
         self.lock = threading.Lock(); self.stop = threading.Event()
         threading.Thread(target=self.keepalive, daemon=True).start()
+
+    def _gone(self):
+        return not self.exiting or self.exiting.poll() is not None
 
     def _start(self):
         p = self.plist
@@ -52,28 +58,31 @@ class Launchd:
         self.calls.append(args[0])
         rc, err = 0, ''
         with self.lock:
-            if args[0] == 'print': rc = 0 if self.loaded else 113
+            if args[0] == 'print': rc = 0 if self.loaded or not self._gone() else 113
             elif args[0] == 'bootstrap':
                 if self.loaded: rc, err = 5, 'already loaded'
-                elif self.fail: rc, err = 5, 'Bootstrap failed: 5: Input/output error'
+                elif self.fail or not self._gone(): rc, err = 5, 'Bootstrap failed: 5: Input/output error'
                 else: self.plist = plistlib.load(open(args[2], 'rb')); self.loaded = True; self._start()
             elif args[0] == 'bootout':
                 if not self.loaded: rc, err = 3, 'No such process'
-                else: self.loaded = False; self._end()
+                else: self.loaded = False; self._end(wait=False)
             elif args[0] == 'kickstart':
                 if '-k' in args and self.job: self._end()
                 if not self.job or self.job.poll() is not None: self._start()
         return subprocess.CompletedProcess(args, rc, '', err)
 
-    def _end(self):
+    def _end(self, wait=True):
         j = self.job
         if not j or j.poll() is not None: return
         try:
             if self.plist.get('AbandonProcessGroup'): j.send_signal(signal.SIGTERM)
             else: os.killpg(j.pid, signal.SIGTERM)
         except OSError: pass
-        try: j.wait(10)
-        except subprocess.TimeoutExpired: j.kill(); j.wait()
+        def reap():                                            # launchd's ExitTimeOut, then SIGKILL
+            try: j.wait(10)
+            except subprocess.TimeoutExpired: j.kill(); j.wait()
+        if wait: reap()
+        else: self.exiting = j; threading.Thread(target=reap, daemon=True).start()
 
     def keepalive(self):
         while not self.stop.is_set():
@@ -303,9 +312,9 @@ def run(procs):
         t('after FAILOPEN_AFTER with no worker: listeners close, so llmshare.post clients fall back to LM Studio', fo and refused, (fo, tail()))
         os.remove(hub); os.symlink(os.path.relpath(r4, STATE), hub)
         s_ = json.load(open(sj)); s_['current'] = os.path.basename(r4); json.dump(s_, open(sj, 'w'))
-        ld('bootout', 'gui/0/x'); ld('bootstrap', 'gui/0', cli.PLIST); procs.append(ld.job)
+        cli._bootout(); ld('bootstrap', 'gui/0', cli.PLIST); procs.append(ld.job)
         t('a good release again: the supervisor binds and serves', H.wait_for(lambda: H.health(PORT).get('code') == os.path.basename(r4), 30), tail())
-        ld('bootout', 'gui/0/x')
+        cli._bootout()
         want[0] = None
 
         print('the one-time migration from a gateway that predates releases')
@@ -377,7 +386,7 @@ def migration(ld, logf, procs, tail):
     t('at most 3 connects refused through the switch (install held the port)', ref['refused'] <= 3, ref['refused'])
 
     print('the migration\'s revert: a bootstrap that starts nothing')
-    ld('bootout', 'gui/0/x')
+    cli._bootout()
     os.remove(hub); os.rename(os.path.join(STATE, 'releases', legacies[0]), hub)
     for x in ('run',): shutil.rmtree(os.path.join(STATE, x), ignore_errors=True)
     with open(cli.PLIST, 'wb') as f: plistlib.dump(old, f)
