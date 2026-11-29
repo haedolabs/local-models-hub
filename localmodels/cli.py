@@ -93,7 +93,7 @@
   localmodels help | -h | --help anywhere: this text. An option a verb does not take, or a value it cannot use, runs
                                  nothing (exit 2); --name=value is read as --name value, --dry-run as --dry
 """
-import contextlib, errno, glob, json, os, plistlib, re, shlex, shutil, subprocess, sys, time, urllib.request
+import contextlib, errno, glob, json, os, plistlib, re, shlex, shutil, signal, subprocess, sys, time, urllib.request
 
 from . import HOME, NAME, VERSION, llmshare
 
@@ -1359,6 +1359,21 @@ def door(verb, a=()):
 
 
 # ---------------------------------------------------------------- the self-test
+def _suite(argv, timeout=300):
+    """One sandbox suite, run in a process group of its own: past its timeout the whole group is killed, so the gateways
+    and helpers it started end with it (subprocess.run's timeout kills the suite alone, and they lived on as orphans).
+    -> a CompletedProcess; raises subprocess.TimeoutExpired."""
+    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try: out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass                                  # not recorded: the group has already gone
+        try: p.communicate(timeout=10)
+        except subprocess.TimeoutExpired: pass                # not recorded: a process outside the group holds its output open
+        raise
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
 def run_tests(quiet=False):
     """The sandbox tests (no model touched): -> [(name, ok, last line or the failures)]."""
     out = []
@@ -1367,7 +1382,7 @@ def run_tests(quiet=False):
         if not os.path.exists(path):                          # a listed suite that is gone fails the gate; a copy with no tests/ has none to run
             if os.path.isdir(os.path.join(HOME, 'tests')): out.append((name, False, 'listed in cli.TESTS but missing from tests/'))
             continue
-        try: p = subprocess.run([PY, path], capture_output=True, text=True, timeout=300)
+        try: p = _suite([PY, path])
         except subprocess.SubprocessError as e: out.append((name, False, str(e))); continue
         fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
         last = (p.stdout.strip().split('\n') or [''])[-1]
@@ -1380,7 +1395,7 @@ def run_tests(quiet=False):
         for name in (n for n in TESTS if n in ('test_batches.py', 'test_handoff.py', 'test_supervisor.py')) if ok39 else ():
             path = os.path.join(HOME, 'tests', name)
             if not os.path.exists(path): continue
-            try: p = subprocess.run([old, path], capture_output=True, text=True, timeout=300)
+            try: p = _suite([old, path])
             except subprocess.SubprocessError as e: out.append((name[:-3] + ' under 3.9.py', False, str(e))); continue
             fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
             last = (p.stdout.strip().split('\n') or [''])[-1]

@@ -5,7 +5,9 @@ install, nothing to deploy, a deploy, a LaunchAgent change and a supervisor upgr
 on both addresses; a release on probation that dies (back to the last good one), a wedged worker (handed off), a draining
 worker killed (only its own connections), a shared-state protocol change (no overlap, nothing refused), fail-open; then
 the one-time migration from a gateway that predates releases (the last release before them, from git), and its revert.
-Nothing real is loaded, and nothing touches this Mac's launchd. `localmodels check` runs it; so can you: python3 tests/test_supervisor.py
+Nothing real is loaded, and nothing touches this Mac's launchd. A watcher in a session of its own (reaper) ends every
+process a run started and removes its folder once the run has gone, killed partway included (cut_short). `localmodels
+check` runs it; so can you: python3 tests/test_supervisor.py
 """
 import errno, json, os, plistlib, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from unittest.mock import patch
@@ -100,7 +102,30 @@ def sup_pid():
     return (deploy.supervisor_state() or {}).get('pid')
 
 
+REAPER = '''
+import os, shutil, signal, subprocess, sys, time
+parent, box = int(sys.argv[1]), sys.argv[2]
+while os.getppid() == parent: time.sleep(0.5)
+out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout
+for pid, _, command in (line.strip().partition(' ') for line in out.splitlines()):
+    if pid.isdigit() and int(pid) != os.getpid() and box in command:
+        try: os.kill(int(pid), signal.SIGKILL)
+        except OSError: pass
+shutil.rmtree(box, ignore_errors=True)
+'''
+
+
+def reaper():
+    """A watcher in a session of its own, which outlives this run: once the run has gone, however it ended (localmodels
+    check kills a suite past its timeout with SIGKILL, which skips main's finally), it kills every process whose command
+    line names BOX (the supervisors the fake launchd starts in sessions of their own, and their workers) and removes BOX."""
+    subprocess.Popen([sys.executable, '-c', REAPER, str(os.getpid()), BOX], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def main():
+    if os.environ.get('CUT_SHORT'): print(BOX, flush=True)        # for cut_short(), the run that watches this one
+    reaper()
     procs = []
     try: run(procs)
     finally:
@@ -112,8 +137,34 @@ def main():
             except OSError: pass
         if os.environ.get('KEEP_LOG'): shutil.copy(os.path.join(BOX, 'gateway.log'), os.environ['KEEP_LOG'])
         shutil.rmtree(BOX, ignore_errors=True)
+    if not os.environ.get('CUT_SHORT'): cut_short()
     print(f'{sum(ok)} of {len(ok)} ok')
     return 0 if all(ok) else 1
+
+
+def _from(box):
+    """The processes whose command line names this folder: [(pid, command)]."""
+    out = subprocess.run(['ps', '-axo', 'pid=,command='], capture_output=True, text=True).stdout
+    return [(int(p), c) for p, _, c in (line.strip().partition(' ') for line in out.splitlines()) if p.isdigit() and box and box in c]
+
+
+def cut_short():
+    """A run killed partway, as localmodels check kills a suite past its timeout (SIGKILL, so no finally runs), leaves no
+    process started from its folder, and not the folder: the fake launchd starts each supervisor in a session of its own,
+    so nothing else ends them."""
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__)], env=dict(os.environ, CUT_SHORT='1'),
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    box = (p.stdout.readline() or '').strip()
+    try: p.wait(180)
+    except subprocess.TimeoutExpired: p.kill(); p.wait()
+    gone = H.wait_for(lambda: not _from(box) and not os.path.exists(box), 20)
+    left = _from(box)
+    t('a run killed partway leaves no process started from its folder, and no folder', box and p.returncode == -signal.SIGKILL
+      and gone, (box, p.returncode, left[:3], os.path.exists(box)))
+    for pid, _ in left:                                       # this check never leaves them either
+        try: os.kill(pid, signal.SIGKILL)
+        except OSError: pass
+    if box: shutil.rmtree(box, ignore_errors=True)
 
 
 def unresponsive_worker_unit():
@@ -188,6 +239,7 @@ def run(procs):
         t('the plist makes the supervisor an Interactive job: with no ProcessType launchd throttles it to priority 20, and '
           'the workers and an LM Studio server it starts inherit that', kind == 'Interactive', kind)
         procs.append(ld.job)
+        if os.environ.get('CUT_SHORT'): os.kill(os.getpid(), signal.SIGKILL)   # cut_short(): killed with a supervisor serving
 
         print('install: nothing to deploy')
         ld.calls.clear()

@@ -373,6 +373,31 @@ def test_name_tool(box):
         else: os.environ['PWD'] = was
 
 
+def test_suite_timeout(box):
+    """A suite past its timeout ends with every process it started: subprocess.run's timeout kills the suite alone, and the
+    gateways a suite starts lived on after it as orphans."""
+    import subprocess
+    from localmodels import cli
+    pidfile = os.path.join(box, 'child.pid')
+    script = ('import subprocess, sys, time\n'
+              'c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+              f'open({pidfile!r}, "w").write(str(c.pid))\n'
+              'time.sleep(120)\n')
+    run, timed_out = getattr(cli, '_suite', None), False
+    if run:
+        try: run([sys.executable, '-c', script], timeout=3)
+        except subprocess.TimeoutExpired: timed_out = True
+    pid = int(open(pidfile).read()) if os.path.exists(pidfile) else None
+
+    def alive():
+        try: os.kill(pid, 0); return True
+        except OSError: return False
+    gone = bool(pid) and _sandbox.until(lambda: not alive(), 5)
+    t('a suite past its timeout is stopped with the processes it started (cli._suite: a process group of its own)',
+      bool(run) and timed_out and gone, (bool(run), timed_out, pid))
+    if pid and alive(): os.kill(pid, 9)
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-codetest-')
     try:
@@ -431,6 +456,8 @@ def main():
         test_agent_roots(box)
         print('requests to this Mac never go through a proxy')
         test_no_proxy(box)
+        print('localmodels check stops a suite past its timeout with what it started')
+        test_suite_timeout(box)
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')
