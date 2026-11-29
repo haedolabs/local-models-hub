@@ -820,7 +820,7 @@ function renderAlerts() {
     const left = d.state === 'left down';
     out.push(el('div', {class: 'alert ' + (left ? 'critical' : 'warning'), role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'),
       el('span', {}, el('b', {}, `${d.family} crashed at ${clock(d.crashed)}`), ' ', el('span', {class: 'ink2'}, `(${d.which}). `),
-        left ? el('span', {}, `Left unloaded: ${d.why}. Load manually: `, el('code', {}, `localmodels use ${d.family}`), '; the instance manager retries hourly.')
+        left ? el('span', {}, `Left unloaded: ${d.why}. Load manually: `, el('code', {}, `localmodels use ${d.family}`), '; the instance manager retries hourly, and at once after a reboot or a change to its load settings.')
              : el('span', {}, d.state === 'waiting for room' ? `Reload pending: insufficient memory${d.why ? ' (' + d.why + ')' : ''}; requests for it are held.`
                                                               : 'Reloading; remaining replicas keep serving, requests for it are held.'))));
   }

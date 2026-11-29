@@ -201,6 +201,46 @@ def run(box):
     llmshare.settings, models.gpu, free[0] = shared, real_gpu, 100.0
     crashes.swapped(B); crashes.watch([row(B), row(C2)]); hour_passes()
 
+    print('the keeper on a dedicated Mac: a reboot, or new load settings for the family, reset crash recovery (a family left down loads at once)')
+    real_boot, listing, boot = getattr(crashes, 'booted', None), llmshare.loaded, {'v': dict(id='boot-1', at=time.time() - 86400)}
+    crashes.booted = lambda: dict(boot['v'])
+    solo = {B: dict(key=B, copies=1, context=65536, parallel=4, recycle=False, load_at_start=True)}   # the M4 Pro peer's family on 29 Nov
+    llmshare.settings, models.gpu = (lambda: dict(families=solo, batch_at_once=4, headroom_gb=4)), (lambda: dict(limit_gb=40.0, set=True, total_gb=48.0, boot=True))
+    llmshare.loaded = lambda fresh=False, force=False: [dict(row(i), context=c, parallel=p) for i, c, p in done]   # listed as loaded
+    def crashed():                                           # LM Studio's crash lines, stamped 3 s back: the next listing postdates them
+        time.sleep(1.1)
+        open(log, 'a').write(f'[{stamp(-3)}][DEBUG] Fatal Python error: Segmentation fault\n[{stamp(-3)}][ERROR][{B}] Error: Channel Error\n'
+                             '- Caused By: Error: The model has crashed without additional information. (Exit code: null)\n')
+        done.clear(); return models.keep()
+    def loop():                                              # 3 reloads within the hour, then a crash: crash recovery stops
+        with crashes._state() as st: st['reloads'] = {B: [time.time() - 900, time.time() - 600, time.time() - 300]}
+        crashed(); models.keep()
+        return crashes._read(fresh=True).get('down', {}).get(B) or {}
+    with crashes._state() as st: st['down'], st['reloads'] = {}, {}
+    models.reset_start(); done[:] = [(B, 65536, 4)]; models.keep()   # loaded at start in this boot
+    d = loop()
+    t('a crash after 3 reloads within the hour: left down, and no later pass in that boot loads it before the hourly retry',
+      d.get('state') == 'left down' and not done and crashes.left_down(B), (d, done))
+    boot['v'] = dict(id='boot-2', at=time.time()); models.reset_start()   # the Mac restarted (a new gateway run at login); keeper.json kept
+    w = models.keep()
+    t('after a reboot: loaded at once, with its settings, no operator needed', done == [(B, 65536, 4)] and not crashes.down(), (done, w, crashes.down()))
+    rec = [r for r in crashes.records(1) if r.get('event') == 'reset']
+    t('...recorded with why, and the reloads counted before the boot are gone', rec and 'rebooted' in (rec[-1].get('why') or '')
+      and len(crashes._read(fresh=True).get('reloads', {}).get(B) or []) == 1, (rec[-1:], crashes._read(fresh=True).get('reloads')))
+    t('...and localmodels crashes says why it came back', '(crash recovery reset: host rebooted at' in crashes.history(1)[0]['then'], crashes.history(1)[0]['then'])
+    d = loop()
+    t('within the new boot a crash loop is capped as before: left down, the hourly retry holds', d.get('state') == 'left down' and not done, (d, done))
+    solo[B] = dict(solo[B], context=32768, parallel=2)       # the operator halves context and slots, as on the M4 Pro
+    w = models.keep()
+    rec = [r for r in crashes.records(1) if r.get('event') == 'reset']
+    t('new load settings for the family: loaded at once, with them', done == [(B, 32768, 2)] and not crashes.down(), (done, w, crashes.down()))
+    t('...recorded with what changed', rec and 'context 65,536 → 32,768' in (rec[-1].get('why') or '') and 'parallel 4 → 2' in rec[-1]['why'], rec[-1:])
+    crashed()
+    t('...and its reload count starts again: the next crash is reloaded, not left down', done == [(B, 32768, 2)] and not crashes.down(), (done, crashes.down()))
+    llmshare.settings, models.gpu, llmshare.loaded, crashes.booted = shared, real_gpu, listing, real_boot
+    done[:] = [(B, 65536, 4)]; models.reset_start()
+    crashes.swapped(B); crashes.watch([row(B), row(C2)]); hour_passes()
+
     open(log, 'a').write(UNLOAD.replace('2026-11-06 00:27:57', stamp(700)).replace(f'model: {B}', f'model: {C2}').replace(f'[{B}]', f'[{C2}]'))
     t('copy 2 unloaded by hand: left alone', crashes.watch([row(B)]) == [] and not crashes._read(fresh=True).get('down'))
     open(log, 'a').write(f'[{stamp(800)}][DEBUG] Fatal Python error: Segmentation fault\n')

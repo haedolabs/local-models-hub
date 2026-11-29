@@ -6,7 +6,8 @@ all than one copy of eight (GUIDE.md, "Where to send requests"). So:
   keep()   whenever a family's first copy is loaded, its other copies are loaded too, with the same context and slots
            and no time limit. The door runs it at its start and every 20 s. Nothing is loaded from nothing (a Mac with no
            model loaded stays free), except a model that crashed: LM Studio does not reload one, so the keeper does
-           (crashes.py: at most 3 times an hour). A copy whose engine stalled is taken out of routing and reloaded
+           (crashes.py: at most 3 times an hour, counted anew after a reboot or a change to the family's load settings,
+           which also end a give-up: crashes.reset_changed). A copy whose engine stalled is taken out of routing and reloaded
            (watchdog.py). A copy is recycled before the work at which the engine has crashed (recycle.py). Nothing is
            unloaded for being idle.
   keep()   an embedding family ("kind": "embedding", keep_embedding) is the exception to "nothing from nothing": it is small
@@ -35,7 +36,9 @@ it: at most 3 tries, 30 s apart, then it says how to load it by hand. Once loade
 is not loaded at start again until the door starts again. While the login loader from before the hub is installed
 (com.local-models.load-at-login), the keeper leaves loading to it; `localmodels install` retires that loader once a
 family is loaded at start, so one loader runs, never two. On a dedicated Mac no load waits for free memory (room_for):
-at start, after a crash, or a missing replica, it waits only for the GPU's wired limit.
+at start, after a crash, or a missing replica, it waits only for the GPU's wired limit. A family that crash recovery
+left down before a reboot (or before its load settings changed) does not wait for the hourly retry: it is reset and
+loaded at once (crashes.reset_changed), with its settings as they are now.
 """
 import json, os, re, subprocess, sys, time, urllib.error, urllib.request
 
@@ -397,6 +400,9 @@ def keep():
         rows = llmshare.loaded(fresh=True)
         if llmshare.read_ok(): maint.freeze(llmshare.family(r['id']) for r in rows)
         return did + ['maintenance: instance manager paused (no loads, reloads, recycles or server starts)']
+    try: did += crashes.reset_changed(fams)                 # a reboot or new load settings: the reload count and a give-up end, so a
+                                                             # family left down loads at once (before the listing, which may not answer yet)
+    except Exception as e: did.append(f'crash recovery reset failed: {type(e).__name__}: {e}'); errors.record('instance manager: crash recovery reset', e)
     began = time.time()
     rows = llmshare.loaded(fresh=True)
     if not llmshare.read_ok():                              # the listing failed or is unsure: nothing to decide on, except

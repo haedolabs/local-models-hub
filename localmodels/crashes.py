@@ -23,6 +23,10 @@ in the log counts as crashed when it is a family in models.json; otherwise it is
                 copy that crashes again after that, or that cannot be loaded again within an hour, leaves its family down
                 for a person (localmodels use <model>), the dash says so, and the keeper tries once more every hour; the
                 other copies keep answering meanwhile. A swap (localmodels use) ends the wait: the person chose.
+  reset_changed()  the cap and the give-up hold for one boot of the host and one set of load settings for the family:
+                a reboot, or a change of the family's key, copies, context or slots, drops the reloads counted before it
+                and resets a family down since then to "loading again", so it is loaded at once (a dedicated Mac's family
+                at its start); recorded as a reset, with why.
   reloading()   while a crashed model is being loaded again, the door holds requests that only it could answer (up to
                 10 minutes) instead of passing on LM Studio's "no model loaded"; down_copies() names the copies to route
                 around while the others answer.
@@ -32,9 +36,10 @@ in the log counts as crashed when it is a family in models.json; otherwise it is
 
 Kept in ~/Library/Application Support/LocalModels/: crashes.jsonl (time, model, LM Studio's own error words, what the
 keeper did, and every recycle; never content) and keeper.json (what the keeper last saw loaded and since when, how far it
-has read LM Studio's log, any model that is down after a crash, the recycle in progress).
+has read LM Studio's log, any model that is down after a crash, the recycle in progress, the boot and the load settings
+its reload counts belong to).
 """
-import contextlib, fcntl, glob, json, os, re, threading, time
+import contextlib, fcntl, glob, json, os, re, subprocess, threading, time
 
 from . import llmshare
 
@@ -337,6 +342,70 @@ def watch(rows, listed_at=None, busy=None, now=None):
         return jobs
 
 
+_BOOT = {}                                               # this host's boot, read once a process (a boot outlives every process)
+SETTINGS = ('key', 'copies', 'context', 'parallel')     # the load settings a family's reloads are counted under
+
+
+def booted():
+    """This host's boot: {id: its boot session (kern.bootsessionuuid), at: when it booted (kern.boottime)}; {} while
+    sysctl cannot say (then nothing is reset for a boot, and the next look asks again)."""
+    if not _BOOT:
+        try:
+            out = subprocess.run(['sysctl', '-n', 'kern.bootsessionuuid', 'kern.boottime'], capture_output=True, text=True, timeout=10).stdout.splitlines()
+            m = re.search(r'\bsec = (\d+)', out[1]) if len(out) > 1 else None
+            if out and out[0].strip() and m: _BOOT.update(id=out[0].strip(), at=float(m.group(1)))
+        except (OSError, subprocess.SubprocessError): pass
+    return dict(_BOOT)
+
+
+def load_settings(base, f):
+    """A family's load settings as its loads use them: [key, copies, context, slots] (a chat family's context and slots
+    default to 32,768 and 4, an embedding family's to LM Studio's own)."""
+    emb = f.get('kind') == 'embedding'
+    return [f.get('key') or base, int(f.get('copies') or 1), f.get('context') if emb else int(f.get('context') or 32768),
+            f.get('parallel') if emb else int(f.get('parallel') or 4)]
+
+
+def _changes(was, now):
+    """What changed between two load settings, in words: 'context 65,536 → 32,768, parallel 4 → 2'."""
+    v = lambda x: 'default' if x is None else f'{x:,}' if isinstance(x, int) else str(x)
+    return ', '.join(f'{k} {v(a)} → {v(b)}' for k, a, b in zip(SETTINGS, was, now) if a != b)
+
+
+def reset_changed(fams=None, now=None):
+    """The reloads crash recovery counts toward its cap, and a give-up (left down), were measured under one boot of the
+    host and one set of load settings for the family; when either changes, they no longer hold. A new boot (keeper.json's
+    boot session is not this host's) drops every reload counted before it and resets each family down since before it;
+    a change of a family's load settings (load_settings) drops that family's reloads and resets it if it is down. Reset:
+    back to 'loading again' with an hour of its own and no pause, so the keeper loads it at once (on a dedicated Mac, at
+    its start: keep() skips load_at_start for a family down), recorded as event 'reset' with why. Within one boot and one
+    set of settings the cap and the hourly retry hold. The keeper calls it before each look (models.keep). -> words."""
+    now = now or time.time()
+    fams = (llmshare.settings().get('families') or {}) if fams is None else fams
+    boot, sig = booted(), {b: load_settings(b, f) for b, f in fams.items() if isinstance(f, dict)}
+    st = _read(fresh=True)
+    if (not boot or st.get('boot') == boot['id']) and (st.get('load_settings') or {}) == sig: return []   # nothing new: no write
+    did = []
+    with _state() as st:
+        was = st.get('load_settings') or {}
+        new_boot = bool(boot) and st.get('boot') != boot['id']
+        changed = {b: _changes(was[b], s) for b, s in sig.items() if isinstance(was.get(b), list) and len(was[b]) == len(s) and was[b] != s}
+        reloads = st.get('reloads') or {}
+        if new_boot: reloads = {i: [t for t in ts if t >= boot['at']] for i, ts in reloads.items()}
+        st['reloads'] = {i: ts for i, ts in reloads.items() if ts and llmshare.family(i) not in changed}
+        for base, d in (st.get('down') or {}).items():
+            why = (f'load settings changed: {changed[base]}' if base in changed else
+                   f"host rebooted at {time.strftime('%H:%M', time.localtime(boot['at']))}" if new_boot and (d.get('crashed') or 0) < boot['at'] else None)
+            if not why: continue
+            _record(dict(event='reset', family=base, why=why, was=d.get('state')))
+            d.update(state='loading again', why=f'crash recovery reset: {why}', fails=0, clock=now)
+            for k in ('since', 'retry_at', 'next_try'): d.pop(k, None)
+            did.append(f'{base}: crash recovery reset ({why}); reloading')
+        if boot: st['boot'] = boot['id']
+        st['load_settings'] = sig
+    return did
+
+
 def stale_down(listed_at):
     """Whether a model went down after the listing taken at listed_at began: the keeper then lists again before deciding."""
     return any(d.get('state') in ('loading again', 'waiting for room') and listed_at <= d.get('crashed', 0) + 2 and not d.get('gone')
@@ -577,7 +646,8 @@ LABEL = {'left down': 'left unloaded', 'loading again': 'reloading', 'waiting fo
 
 
 def _state_words(base, state, why):
-    if state == 'left down': return f'left unloaded: {why}. Reload manually: localmodels use {base} (the instance manager retries hourly)'
+    if state == 'left down': return (f'left unloaded: {why}. Reload manually: localmodels use {base} (the instance manager retries hourly, '
+                                     'and at once after a reboot or a change to its load settings)')
     if state == 'waiting for room': return 'reload pending: insufficient memory' + (f' ({why})' if why else '')
     if state == 'loading again': return 'reloading; requests only it can serve are held' + (f' ({why})' if why else '')
     if state == 'cancelled': return f'reload cancelled: {why}'
@@ -587,7 +657,8 @@ def _state_words(base, state, why):
 def history(days=7):
     """The crashes of the last days, newest first, a model's copies that crashed together as one: [{at, family, models,
     which, error, cause, found, served, failed (requests that got an error), back, by, seconds, state, why, then (words),
-    stall}]. An instance the watchdog found stalled (event 'stall') is one too, with stall=True."""
+    stall[, reset: why crash recovery was reset (reset_changed)]}]. An instance the watchdog found stalled (event 'stall')
+    is one too, with stall=True."""
     out = []
     for r in records(days):
         fam, ev = r.get('family') or llmshare.family(r.get('model')), r.get('event')
@@ -607,6 +678,7 @@ def history(days=7):
         if not x: continue
         if ev in ('loaded again', 'back'): x.update(back=r['at'], by=r.get('by'), seconds=r.get('seconds'), state=None, why=None)
         elif ev in ('left down', 'cancelled'): x.update(state=ev, why=r.get('why'))
+        elif ev == 'reset': x.update(state='loading again', why=f"crash recovery reset: {r.get('why')}", reset=r.get('why'))
     bad = [q for q in llmshare.requests_log(days * 24 + 1) if (q.get('status') or 0) >= 400]
     st = _read(fresh=True)
     now, st_stalled = st.get('down') or {}, st.get('stalled') or {}
@@ -618,7 +690,8 @@ def history(days=7):
         if d and not x['back'] and x['state'] != 'cancelled' and not x['stall'] and abs((d.get('crashed') or 0) - x['at']) < 120: x['state'], x['why'] = d.get('state'), d.get('why')
         if x['back']:
             x['then'] = (f"reloaded by the instance manager after {_dur(x['back'] - x['at'])}" if x['by'] == 'the hub' else
-                         f"back after {_dur(x['back'] - x['at'])}, loaded " + ('outside the gateway' if x['by'] == 'someone else' else f"by {x['by']}"))
+                         f"back after {_dur(x['back'] - x['at'])}, loaded " + ('outside the gateway' if x['by'] == 'someone else' else f"by {x['by']}")) \
+                + (f" (crash recovery reset: {x['reset']})" if x.get('reset') else '')
         elif x['stall']: x['then'] = 'out of routing, its requests resent; reload pending' if set(x['models']) & set(st_stalled) else 'not reloaded by the hub (gone or loaded outside it)'
         else: x['then'] = _state_words(x['family'], x['state'], x['why']) or 'not reloaded yet'
     return list(reversed(out))
