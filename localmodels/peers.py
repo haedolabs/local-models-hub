@@ -53,6 +53,8 @@ ON = ' on '                    # a copy on a peer is "<family> on <peer>": model
 POLL, BACKOFF_MAX, REFUSED_AGAIN, ROUTE_EVERY, WRITE_EVERY = 2.0, 10.0, 300.0, 300.0, 10.0   # a peer is only ever on a direct link: a look at one that is away costs a connect timeout at most
 STRIKES, STRIKE_WINDOW = 3, 60   # requests a peer failed though its look was fine, within this many seconds: it is backed off
 PEER_WAIT = 5                  # seconds a peer's door may keep this Mac's request waiting for a slot before it answers 503
+BUSY_TRIES = 12                # switched off to peers only: the refusals for want of a slot or room in time (PEER_WAIT each) a
+                               # request rides out on a peer still up, back in the queue each time, before it is answered 503
 EMBED_RETRY = 60               # seconds between requests for the same missing embeddings on a peer
 EMBED_ROUTE = '/hub/peer/ensure-embeddings'
 CONNECT = 3                    # seconds to connect to a peer
@@ -791,15 +793,24 @@ class Link:
             if r['id'] == b or b not in self.mine: self.mine[b] = fingerprint(r)
 
     # ---- the door's queue asks these
-    def replicas(self, model, skip=()):
+    def replicas(self, model, skip=(), full=False):
         """The copies on peers a request for this family may go to now (each peer is one copy, with the slots it has
-        free for this Mac): peers up, the family matched, not skipped for this request."""
+        free for this Mac): peers up, the family matched, not skipped for this request. full: also those with no slot
+        free for this Mac now (switched off to peers only, a request waits for one there as it would for a slot here)."""
         fam = llmshare.family(model)
         self.follow()
         if not self.peers or fam not in (llmshare.settings().get('families') or {}): return []
         with self.lock:
             return [cid(fam, n) for n in self.order if n in self.peers and n not in skip and self.peers[n].state == 'up'
-                    and self.peers[n].match.get(fam, (False,))[0] and self.peers[n].cap.get(fam, 0) > 0]
+                    and self.peers[n].match.get(fam, (False,))[0] and (full or self.peers[n].cap.get(fam, 0) > 0)]
+
+    def up(self, c):
+        """Whether the peer of a copy is up at the last look (a request it refused for want of a slot or room leaves it up)."""
+        _, name = split(c)
+        self.follow()
+        with self.lock:
+            p = self.peers.get(name)
+            return bool(p and p.state == 'up')
 
     def batch_fingerprint(self, copy):
         family, name = split(copy)

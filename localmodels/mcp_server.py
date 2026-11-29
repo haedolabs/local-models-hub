@@ -104,7 +104,7 @@ def status():
         from . import errors; errors.record('mcp status: recycle view', e, source='mcp')
     from . import maint
     mt = maint.view()
-    if mt: out['maintenance'] = mt['words'] + ('. Requests go to the peers only (at_once counts their slots), 503 with Retry-After when none can take one.' if mt.get('peers') else
+    if mt: out['maintenance'] = mt['words'] + ('. Requests go to the peers only (at_once counts their slots); a full peer is waited for, and 503 with Retry-After comes only when no peer can serve the model.' if mt.get('peers') else
                                                '. Requests now get 503 with Retry-After (at_once 0).' if mt['phase'] == 'on' else '. Do not start a batch that would run past it.')
     try:
         from . import crashes

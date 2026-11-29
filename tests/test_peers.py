@@ -1009,6 +1009,43 @@ def test_two_doors(box):
           code == 200 and all(v_[0] == 200 for v_ in out.values()) and not A.seen and sorted(s_[1] for s_ in B.seen) == ['q1', 'q2', 'q3'],
           (code, {k: v_[0] for k, v_ in out.items()}, A.seen, B.seen))
         t("at_once: the peer's 2 slots alone, this Mac's 2 not counted", llmshare.at_once(F) == 2 and llmshare.at_once() == 2, (llmshare.at_once(F), llmshare.at_once()))
+        L.poll(force=True); plan(A); plan(B)
+        gate, got = threading.Event(), {}
+        B.gates['z1'] = B.gates['z2'] = gate                    # both of the peer's slots taken by work that never passed this Mac's door
+        direct = [threading.Thread(target=lambda tg=tg: link('/v1/chat/completions', method='POST', body=dict(model=F, messages=[], tag=tg))) for tg in ('z1', 'z2')]
+        for th in direct: th.start()
+        full = reached((B,), 'z1') and reached((B,), 'z2')
+        try:
+            asker = threading.Thread(target=lambda: got.__setitem__('q9', ask('q9'))); asker.start()
+            time.sleep(6)                                       # this Mac's last look said 2 free; the peer keeps it PEER_WAIT, then answers 503
+            early = dict(got)
+            gate.set()
+            for th in direct: th.join(20)
+            L.poll(force=True)                                  # the poller's next look: its slots free again
+            asker.join(30)
+        finally: B.gates.pop('z1', None); B.gates.pop('z2', None); gate.set()
+        last = (logged(llmshare.REQUESTS) or [{}])[-1]
+        t('peers only, the peer up but full when the request reached it: the request waits in the queue for its next look and is answered, no 503',
+          full and not early and got.get('q9', (0,))[0] == 200 and [s_[1] for s_ in B.seen].count('q9') == 1 and 'requeued for peer peer' in (last.get('note') or ''),
+          (full, {k: v_[0] for k, v_ in early.items()}, got.get('q9', (0,))[0], [s_[1] for s_ in B.seen], last.get('note')))
+        plan(A); plan(B); gate, got = threading.Event(), {}
+        B.gates['z3'] = B.gates['z4'] = gate
+        direct = [threading.Thread(target=lambda tg=tg: link('/v1/chat/completions', method='POST', body=dict(model=F, messages=[], tag=tg))) for tg in ('z3', 'z4')]
+        for th in direct: th.start()
+        full = reached((B,), 'z3') and reached((B,), 'z4')
+        L.poll(force=True)                                      # this Mac's view now: the peer up, no slot free for it
+        try:
+            asker = threading.Thread(target=lambda: got.__setitem__('q10', ask('q10'))); asker.start()
+            time.sleep(1.5); waited_ = 'q10' not in got         # a full peer: it waits, as for a slot here
+            t_down = time.time(); L._down(L.peers['peer'], 'link lost (test)')
+            asker.join(10); seconds_ = time.time() - t_down
+        finally:
+            gate.set(); B.gates.pop('z3', None); B.gates.pop('z4', None)
+            for th in direct: th.join(20)
+            L.poll(force=True)
+        t('peers only, a request waiting on a full peer that goes down is answered 503 at once, not at its timeout',
+          full and waited_ and got.get('q10', (0,))[0] == 503 and seconds_ < 3 and 'q10' not in [s_[1] for s_ in B.seen],
+          (full, waited_, got.get('q10', (0,))[0], round(seconds_, 1)))
         from localmodels import batches
         fingerprint = batches.pin(peers.fingerprint(rows[0]))
         def pinned(allowed, value=fingerprint):

@@ -425,6 +425,11 @@ class NoBatchReplica(Exception):
     """The last permitted copy disappeared before admission could take its slot."""
 
 
+class NoPeer(Exception):
+    """Switched off to peers only, and no peer is left that could serve the request while it waited (down, maintenance,
+    the family gone): it is answered 503 now, as on arrival, not when its slot wait runs out."""
+
+
 class Door(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
     server_version = f'localmodels-hub/{VERSION}'
@@ -684,7 +689,8 @@ class Door(http.server.BaseHTTPRequestHandler):
         copy, affinity.py) first. A request that names one copy goes to that copy, or to its siblings when that copy is
         down, draining or stalled. [] when nothing can answer: the door then holds, or answers 503, never forwards the
         bare id. A request that came over the link is answered here only (no chains of Macs). Switched off to peers only:
-        the peers' copies alone. self._shifted: whether the CPU shift put peers first in the last order built."""
+        the peers' copies alone, a full one included (waited for as a slot here is). self._shifted: whether the CPU shift
+        put peers first in the last order built."""
         if maint.peers_only(): out = []
         else:
             away = crashes.down_copies(model) | recycle.draining() | crashes.stalled_copies(model)
@@ -701,7 +707,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             out = [c for c in out if c in ids and llmshare.read_ok()]
         there = []
         if not self._link and (llmshare.family(model) == model or not out):
-            there = peers.LINK.replicas(model, skip)
+            there = peers.LINK.replicas(model, skip, full=maint.peers_only())    # peers only: a full peer is waited for, as a slot here
             if self._batch_pin:
                 there = [c for c in there if peers.split(c)[1] in self._batch_peers
                          and batches.pin(peers.LINK.batch_fingerprint(c)) == self._batch_pin]
@@ -794,6 +800,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             def eligible():                                # the slot order, the conversation's own copy first (routing.order)
                 candidates = self._candidates(model, skip, kind, affinity.preferred(akey))
                 if self._batch_pin and not candidates: raise NoBatchReplica
+                if not candidates and maint.peers_only(): raise NoPeer   # a full peer is waited for; none at all is a 503 now
                 return candidates
 
             base = llmshare.family(model)
@@ -806,7 +813,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                 code, _ = self._send(503, dict(error=f'{base} unavailable: crash recovery stopped after repeated failures; the instance manager retries hourly, or load it now: localmodels use {base}'), retry_after=600)
                 note = 'unloaded after crashes'
             else:
-                attempt, skip, cuts = 1, set(), 0              # skip: the peers this request could not be sent to; cuts: resent after a stall
+                attempt, skip, cuts, busy = 1, set(), 0, 0     # skip: the peers this request could not be sent to; cuts: resent after a stall;
+                                                               # busy: refusals by a peer still up, switched off to peers only
                 while True:
                     tries += 1
                     held += self._hold(model, rec, mark, t0, until)
@@ -814,7 +822,9 @@ class Door(http.server.BaseHTTPRequestHandler):
                         code, note = 499, ('client closed the connection while queued' if tries == 1 else f'client closed the connection while held for a resend (after: {note})'); break
                     if not self._candidates(model, skip):  # the hold ran out, or no copy is loaded and none is on the way
                         if self._batch_pin: raise NoBatchReplica
-                        why = (f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})' if maint.peers_only() else
+                        why = (f'local models switched off here (peers only) and the peer refused it {busy} times for want of a slot or room ({peer_states()})'
+                               if maint.peers_only() and busy >= peers.BUSY_TRIES else
+                               f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})' if maint.peers_only() else
                                f'{base} is still reloading after a crash' if crashes.reloading(model) else
                                f'{base} is being recycled' if recycle.draining() else
                                f'{base}: its instance stalled and is being reloaded' if crashes.stalled_copies(model) else f'no instance of {base} is loaded (localmodels use {base})')
@@ -849,7 +859,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                         if code == 200: affinity.remember(akey, chosen)
                         note = getattr(self, '_note', None) or note; break
                     if peer and not self._sent and code != 499 and len(skip) < 16:   # the peer could not take it, and nothing reached
-                        skip.add(peer); note = f'requeued locally: {why}'             # the program: back in the queue, here or another peer
+                        if maint.peers_only() and peers.LINK.up(chosen) and busy < peers.BUSY_TRIES:   # the program. Peers only, and it is still
+                            busy += 1; note = f'requeued for peer {peer}: {why}'      # up: it was full (no slot or room in time), so back in the
+                            continue                                                  # queue for it, after the look its refusal asked for
+                        skip.add(peer); note = f'requeued locally: {why}'             # back in the queue, here or another peer
                         continue
                     if stalled and not self._sent and code != 499 and cuts < CUTS:   # the instance stalled (watchdog.py) and nothing reached the
                         cuts += 1; note = f'resent: {why}'                           # program: back in the queue at once; the stalled instance is
@@ -868,6 +881,10 @@ class Door(http.server.BaseHTTPRequestHandler):
         except NoBatchReplica:
             code, note = 503, 'no permitted replica of the pinned model is available'
             self._send(code, dict(error=note), retry_after=5)
+        except NoPeer:
+            waited = max(0.0, time.time() - t0 - held)
+            code, note = 503, f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})'
+            self._send(code, dict(error=f'{note}; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER)
         except ConnectionAbortedError as e:
             code, note, waited = 499, str(e), max(0.0, time.time() - t0 - held)
         except TimeoutError as e:
