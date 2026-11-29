@@ -195,10 +195,34 @@ def ipv6_adoption_unit():
           s.bind_listeners() and s.v6_error and s.v6_retry_at and not recorded.called, s.v6_error)
 
 
+def saturated_install_unit():
+    """install's handoff: a deploy this Mac's saturated CPU kept from finishing (the supervisor's answer starts 'busy:' and
+    carries `saturated`; nothing was marked bad) is tried again while --wait allows; once it runs out, install says busy
+    (exit 3, nothing changed) and how to keep trying."""
+    calls, answers = [], []
+    busy = dict(done=True, ok=False, saturated=0.99,
+                words="busy: this Mac's CPU was 99% busy: gen 8: self-test: GET /hub/snapshot answered nothing within 120 s; nothing marked bad, the serving worker is untouched")
+
+    def call(op, **kw):
+        calls.append(op)
+        return answers.pop(0) if answers else dict(done=True, ok=True, words='gen 9 (pid 1, release x) serving after 3.0 s')
+    with patch.object(cli, 'supervisor_call', call), patch.object(deploy, 'serving', lambda *a, **k: dict(gen='9')), \
+            patch.object(deploy, 'RETRY_SATURATED', 0.05, create=True):
+        answers[:] = [dict(busy)]
+        code, words = deploy.handoff(cli, os.path.join(STATE, 'releases', 'x'), 5, False, None)
+        t('a deploy the saturated CPU kept from finishing is tried again within --wait, and then serves', code == 0 and calls == ['deploy', 'deploy'],
+          (code, words, calls))
+        calls.clear(); answers[:] = [dict(busy) for _ in range(500)]
+        code, words = deploy.handoff(cli, os.path.join(STATE, 'releases', 'x'), 0.3, False, None)
+        t('...until --wait runs out: busy (exit 3), nothing changed, and the words say how to keep trying', code == 3 and len(calls) >= 2
+          and str(words).startswith('busy') and '--wait' in str(words), (code, words, len(calls)))
+
+
 def run(procs):
     SUP.SHARED, SUP.RUN = STATE, os.path.join(STATE, 'run')
     unresponsive_worker_unit()
     ipv6_adoption_unit()
+    saturated_install_unit()
     up = H.http.server.ThreadingHTTPServer(('127.0.0.1', 0), H.Fake); threading.Thread(target=up.serve_forever, daemon=True).start()
     ps = os.path.join(BOX, 'ps.json')
     json.dump([dict(identifier=i, modelKey=H.F, status='idle', sizeBytes=2**30, contextLength=65536, parallel=4, type='llm') for i in (H.F, H.F + ':2')], open(ps, 'w'))
@@ -291,6 +315,13 @@ def run(procs):
         code, words = install()
         t("a release whose supervisor fails its check: refused, the supervisor and the workers untouched", code == 1 and 'checks' in words
           and sup_pid() == p0 and H.health(PORT).get('code') == os.path.basename(r4), (code, words))
+        r5c = build_from(r4, 'r5c', H.changes(lambda d: open(os.path.join(d, 'localmodels', 'supervisor.py'), 'a').write('\n# another supervisor\n'),
+                                              H.self_test_limit(1), H.slow_snapshot(60), H.saturated))
+        want[0] = r5c
+        p0 = sup_pid()
+        code, words = install(wait=0)
+        t("an upgrade whose worker check cannot finish on a saturated CPU: busy (exit 3), the CPU named, nothing changed",
+          code == 3 and 'CPU' in str(words) and sup_pid() == p0 and H.health(PORT).get('code') == os.path.basename(r4), (code, words))
 
         print('probation: a new release that dies goes back to the last good one')
         t('release 4 passed its probation: the last good one', H.wait_for(lambda: status().get('last_good') == os.path.basename(r4), TIMINGS['PROBATION'] + 10))

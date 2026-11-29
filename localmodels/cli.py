@@ -73,7 +73,9 @@
                                  set the hub up on this Mac; run it again after changing the hub's code: it builds a
                                  release (releases/<digest>) and hands off to a new gateway worker, nothing refused or
                                  cut. A gateway from before releases is migrated once, at a moment with no request in
-                                 flight (1.5 minutes unless --wait says longer). --force: a release marked bad.
+                                 flight (1.5 minutes unless --wait says longer). On a saturated CPU its time limits
+                                 stretch, and a step the CPU kept from finishing is tried again while --wait allows
+                                 (nothing marked bad). --force: a release marked bad.
                                  --plugin: installed as a Claude Code plugin, which brings the tools. --dry: the path it
                                  would take, nothing written. --no-claude: no MCP registration, no signpost line
   localmodels uninstall          undo install
@@ -1331,9 +1333,10 @@ def door(verb, a=()):
     if verb == 'start' and _loaded() and llmshare.hub_up(fresh=True): print(f'gateway already listening on {llmshare.HUB}'); return 0
     sup = llmshare.supervisor()
     if verb in ('restart', 'rollback') and sup and '--cold' not in a:   # a handoff: no quiet gate, nothing refused or cut
-        r = supervisor_call(verb, say=lambda w: print('  ' + w))
+        from . import deploy, routing                             # its warm-up may take STRETCH times longer on a saturated CPU
+        r = supervisor_call(verb, timeout=deploy.READY_MAX * routing.STRETCH + 120, say=lambda w: print('  ' + w))
         print((r or {}).get('words') or (r or {}).get('why') or 'no answer from the supervisor')
-        return 0 if r and r.get('ok') else 1
+        return 0 if r and r.get('ok') else 3 if r and r.get('saturated') is not None else 1
     if verb == 'rollback': print('rollback needs the supervisor (an install with releases)'); return 1
     if verb in ('stop', 'restart') and _loaded() and '--now' not in a and not quiet():
         print(f'gateway busy ({len(llmshare.inflight())} requests in flight for 90 s): left running; retry when idle, or --now')
@@ -1362,15 +1365,21 @@ def door(verb, a=()):
 def _suite(argv, timeout=300):
     """One sandbox suite, run in a process group of its own: past its timeout the whole group is killed, so the gateways
     and helpers it started end with it (subprocess.run's timeout kills the suite alone, and they lived on as orphans).
-    -> a CompletedProcess; raises subprocess.TimeoutExpired."""
+    The timeout runs STRETCH times longer while this Mac's CPU is saturated (routing.Patience): with every core held by
+    another program's work, the supervisor suite took 523 s against its 300. -> a CompletedProcess; raises
+    subprocess.TimeoutExpired."""
+    from . import routing
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try: out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try: os.killpg(p.pid, signal.SIGKILL)
-        except OSError: pass                                  # not recorded: the group has already gone
-        try: p.communicate(timeout=10)
-        except subprocess.TimeoutExpired: pass                # not recorded: a process outside the group holds its output open
-        raise
+    patience = routing.Patience(timeout)
+    while True:
+        try: out, err = p.communicate(timeout=1); break
+        except subprocess.TimeoutExpired:
+            if not patience.over(): continue
+            try: os.killpg(p.pid, signal.SIGKILL)
+            except OSError: pass                              # not recorded: the group has already gone
+            try: p.communicate(timeout=10)
+            except subprocess.TimeoutExpired: pass            # not recorded: a process outside the group holds its output open
+            raise subprocess.TimeoutExpired(argv, round(patience.waited()))
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 

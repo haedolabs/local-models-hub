@@ -7,6 +7,12 @@ says go, both accept for a moment (they share the admission queue, the slots and
 told to drain: it stops accepting and finishes every connection it accepted, with no deadline. A new release is on
 probation for 10 minutes; one that fails goes back to the last good release. A worker that dies is replaced at once.
 
+A new worker that fails before go has its release marked bad, unless it ran out of time while this Mac's CPU was
+saturated (SATURATED or more busy over the wait): its time limits (READY_MAX, ACCEPT_MAX, and the worker's own self-test)
+then run STRETCH times longer, and a time-out on a saturated CPU proves nothing about the release: the deploy is answered
+'busy:' with `saturated` (the busy fraction), nothing is marked bad, and install tries again (deploy.handoff). The CPU
+reading is routing.ticks', copied here (cpu_ticks).
+
 Standard library only, and nothing else from this package: a broken release can never break the supervisor. It never
 handles HTTP, never reads the model settings and never talks to LM Studio. Its own errors go to errors.jsonl
 (source 'supervisor'). One thread: a selectors loop over the control socket, its connections and a signal pipe.
@@ -14,13 +20,15 @@ handles HTTP, never reads the model settings and never talks to LM Studio. Its o
   localmodels gateway            the supervisor (what launchd runs)
   localmodels gateway --check    import and validate a release's supervisor (exit 0 or 1)
 """
-import errno, fcntl, glob, hashlib, json, os, selectors, signal, socket, struct, subprocess, sys, tempfile, time, traceback
+import ctypes, ctypes.util, errno, fcntl, glob, hashlib, json, os, selectors, signal, socket, struct, subprocess, sys, tempfile, time, traceback
 
 CHANNEL = 1                       # the control channel's protocol (worker.CHANNEL)
 STATE_PROTOCOL_KEY = 'state_protocol'
 SOAK = 2.0                        # seconds the new and the old worker both accept before the old one drains
-READY_MAX = 120                   # seconds a new worker may take to warm up
-ACCEPT_MAX = 10                   # seconds from go to 'accepting'
+READY_MAX = 120                   # seconds a new worker may take to warm up (STRETCH times that while the CPU is saturated)
+ACCEPT_MAX = 10                   # seconds from go to 'accepting' (likewise)
+SATURATED = 0.9                   # this Mac's CPU busy fraction over a wait at which its limit stretches (routing.SATURATED)
+STRETCH = 6                       # how much longer the limit runs then (routing.STRETCH)
 PROBATION = 600                   # seconds a new release is watched before it is the last good one
 MAX_DRAINING = 3
 WEDGED = 60                       # seconds without a progress message
@@ -92,6 +100,38 @@ def alive(pid):
     try: os.kill(int(pid), 0); return True
     except PermissionError: return True
     except (OSError, ValueError, TypeError): return False
+
+
+_mach = {}
+
+
+def cpu_ticks():
+    """This Mac's CPU ticks since boot, summed over every core: (user, system, idle, nice), or None where mach does not
+    say. routing.ticks' reading (host_statistics, HOST_CPU_LOAD_INFO), copied: the supervisor imports nothing from the
+    package."""
+    try:
+        if 'lib' not in _mach:
+            lib = ctypes.CDLL(ctypes.util.find_library('c'))
+            lib.mach_host_self.restype = ctypes.c_uint
+            lib.host_statistics.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint)]
+            lib.host_statistics.restype = ctypes.c_int
+            _mach.update(lib=lib, host=lib.mach_host_self())
+        info, n = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+        if _mach['lib'].host_statistics(_mach['host'], 3, info, ctypes.byref(n)) != 0: return None
+        return tuple(int(x) for x in info)
+    except (OSError, AttributeError, TypeError): return None
+
+
+def out_of_time(t0, cpu0, seconds):
+    """Whether a wait that began at t0 (this Mac's CPU read then: cpu0) has run out: after `seconds` while the CPU busy
+    fraction since is below SATURATED (or unknown), after STRETCH times that while it is SATURATED or more.
+    -> (over, busy: that fraction once past `seconds` on a saturated CPU, else None)."""
+    if now() - t0 < seconds: return False, None
+    b = cpu_ticks()
+    d = [(y - x) & 0xffffffff for x, y in zip(cpu0, b)] if cpu0 and b and len(cpu0) == len(b) == 4 else []
+    busy = (d[0] + d[1] + d[3]) / sum(d) if d and sum(d) > 0 else None
+    if busy is None or busy < SATURATED: return True, None
+    return now() - t0 >= seconds * STRETCH, round(busy, 3)
 
 
 def digest(root, files):
@@ -187,6 +227,7 @@ class Worker:
         self.started, self.progress_at, self.progress, self.failed = now(), now(), {}, None
         self.go_at, self.drain_at, self.listing, self.internal0 = None, None, None, None
         self.protocol = None                 # the shared-state protocol it said in its hello (a deploy compares with it)
+        self.saturated, self.go_cpu = None, None   # its self-test ran out of time on a saturated CPU (the busy fraction); the CPU at go
 
     def view(self):
         return dict(pid=self.pid, gen=self.gen, release=os.path.basename(self.release or '') or None, role=self.role, accepting=self.accepting,
@@ -242,7 +283,8 @@ class Supervisor:
 
     def begin(self, release_dir, why, urgent=False):
         """A worker to serve when none does: the deploy steps without a client waiting (ready, go, accepting)."""
-        self.deploy = dict(release=release_dir, c=None, overlap=not urgent, started=now(), respawns=0, why=why, wait=0, worker=None, state='start', old=None)
+        self.deploy = dict(release=release_dir, c=None, overlap=not urgent, started=now(), respawns=0, why=why, wait=0, worker=None, state='start', old=None,
+                           cpu0=cpu_ticks())
         self.advance()
 
     def digest(self): return supervisor_digest(HERE)
@@ -395,7 +437,10 @@ class Supervisor:
             self.advance()
         elif op == 'failed':
             w.failed = str(m.get('why') or 'failed')[-600:]
-            log(f"gen {w.gen} (pid {w.pid}) failed: {w.failed.strip().splitlines()[-1] if w.failed.strip() else ''}")
+            s = m.get('saturated')
+            w.saturated = round(float(s), 3) if isinstance(s, (int, float)) and not isinstance(s, bool) and 0 <= s <= 1 else None
+            log(f"gen {w.gen} (pid {w.pid}) failed: {w.failed.strip().splitlines()[-1] if w.failed.strip() else ''}"
+                + (f" (this Mac's CPU {100 * w.saturated:.0f}% busy: nothing marked bad)" if w.saturated is not None else ''))
             self.advance()
         elif op == 'accepting':
             w.accepting, w.role = True, 'serving'
@@ -536,7 +581,8 @@ class Supervisor:
             return self.reply(c, False, why='upgrade-required', supervisor=info.get('supervisor'))
         cur = max(self.serving(), key=lambda x: x.gen, default=None)
         same_protocol = self.same_protocol(info, cur)
-        self.deploy = dict(release=d, c=c, overlap=overlap and same_protocol, started=now(), respawns=0, why=why, wait=wait, worker=None, state='start', old=cur)
+        self.deploy = dict(release=d, c=c, overlap=overlap and same_protocol, started=now(), respawns=0, why=why, wait=wait, worker=None, state='start', old=cur,
+                           cpu0=cpu_ticks())
         self.say(c, f"deploying {name}" + ('' if self.deploy['overlap'] else ' (no overlap: the shared state format changes)'))
         self.advance()
 
@@ -571,18 +617,23 @@ class Supervisor:
             if dp['worker'] is None: return self.finish(False, 'the worker could not be started')
             dp['state'] = 'warming'; return
         if st == 'warming':
-            if b.failed or getattr(b, 'exited', False): return self.failed(b, b.failed or 'exited while warming')
-            if now() - dp['started'] > READY_MAX: return self.failed(b, f'not ready within {READY_MAX} s', abort=True)
+            if b.failed or getattr(b, 'exited', False): return self.failed(b, b.failed or 'exited while warming', saturated=b.saturated)
+            over, busy = out_of_time(dp['started'], dp.get('cpu0'), READY_MAX)
+            if over: return self.failed(b, f'not ready within {READY_MAX * STRETCH if busy else READY_MAX} s', abort=True, saturated=busy)
+            if busy and not dp.get('stretched'):
+                dp['stretched'] = True
+                self.say(c, f"gen {b.gen} still warming after {READY_MAX} s: this Mac's CPU is {100 * busy:.0f}% busy, so it has up to {READY_MAX * STRETCH} s")
             if b.ready:
                 if sorted(b.keys) != sorted(self.listeners):        # a link listener came or went while it warmed
                     if dp['respawns'] >= 2: return self.failed(b, 'the listener set kept changing', abort=True)
                     dp['respawns'] += 1; self.abort(b)
                     dp['worker'] = self.spawn(dp['release'], why='listeners changed'); return
-                self.send(b, 'go'); b.go_at = now(); dp['state'] = 'go'; return
+                self.send(b, 'go'); b.go_at, b.go_cpu = now(), cpu_ticks(); dp['state'] = 'go'; return
         if st == 'go':
             if b.failed or getattr(b, 'exited', False): return self.failed(b, b.failed or 'exited after go')
             if b.accepting: dp['state'], dp['soak'] = 'soak', now(); return
-            if now() - b.go_at > ACCEPT_MAX: return self.failed(b, f'not accepting {ACCEPT_MAX} s after go', abort=True)
+            over, busy = out_of_time(b.go_at, b.go_cpu, ACCEPT_MAX)
+            if over: return self.failed(b, f'not accepting {ACCEPT_MAX * STRETCH if busy else ACCEPT_MAX} s after go', abort=True, saturated=busy)
         if st == 'soak':
             if getattr(b, 'exited', False): return self.failed(b, 'exited during the overlap')
             if now() - dp['soak'] < SOAK: return
@@ -600,16 +651,23 @@ class Supervisor:
             log(msg)
             self.finish(True, msg, gen=b.gen, pid=b.pid, draining=[dict(gen=w.gen, pid=w.pid) for w in olds])
 
-    def failed(self, b, why, abort=False):
+    def failed(self, b, why, abort=False, saturated=None):
+        """The deploy's new worker failed: aborted when asked, its release marked bad unless it was aborted or it ran out of
+        time on a saturated CPU (saturated: the busy fraction), which proves nothing about the release: the answer then
+        starts 'busy:' and carries `saturated`, so install tries again."""
         if abort: self.abort(b)
         name, why_ = os.path.basename(self.deploy['release']), self.deploy['why']
         if why_ in ('replace', 'start', 'fail-open retry') and not self.serving():   # nothing serves: the next try waits (BACKOFF)
             self.replace_fails += 1
             self.replace_at = now() + BACKOFF[min(self.replace_fails, len(BACKOFF) - 1)]
-        if not abort and name not in (self.state.get('bad') or []) and (why_ != 'replace' or self.replace_fails >= 3):
+        if saturated is None and not abort and name not in (self.state.get('bad') or []) and (why_ != 'replace' or self.replace_fails >= 3):
             self.state.setdefault('bad', []).append(name)
         tail = ''
         if b and b.proc is not None and b.proc.poll() is not None: tail = f' (exit status {b.proc.returncode})'
+        gen = f'gen {b.gen if b else "?"}: {why.strip().splitlines()[-1] if why.strip() else why}{tail}'
+        if saturated is not None:
+            return self.finish(False, f"busy: this Mac's CPU was {100 * saturated:.0f}% busy: {gen}; nothing marked bad, the serving worker is "
+                                      f"untouched", saturated=saturated)
         self.finish(False, f'gen {b.gen if b else "?"}: {why}{tail}; the serving worker is untouched')
 
     def finish(self, ok, words, **fields):

@@ -3,7 +3,9 @@ worker from an immutable release with LOCALMODELS_LISTEN naming the descriptors 
 
 A worker's life:
   warming    adopt the listeners, sweep what dead gateways left, import every module, read the model listing, answer its
-             own self-test on a private port; it accepts nothing yet. Then 'ready'.
+             own self-test on a private port; it accepts nothing yet. Then 'ready'. Each self-test request has SELF_TEST
+             seconds while this Mac's CPU is calm and STRETCH times that while it stays saturated (routing.Patience); one
+             that runs out on a saturated CPU proves nothing about the release, and 'failed' says so (`saturated`).
   serving    after the supervisor's 'go': serve every listener, take the singleton roles (instance manager, peer poller,
              memory sampler, link listener, batch recovery) whenever nobody holds them, report progress every 5 s.
   draining   after 'drain' (or SIGTERM): stop accepting, give the roles up between two passes, finish every connection it
@@ -17,16 +19,49 @@ supervisor went away.
 """
 import importlib, json, os, select, signal, socket, struct, sys, threading, time, traceback, urllib.request
 
-from . import HOME, VERSION, batches, errors, gateway, llmshare, maint, peers, web
+from . import HOME, VERSION, batches, errors, gateway, llmshare, maint, peers, routing, web
 
 CHANNEL = 1                       # the lifeline protocol (supervisor.CHANNEL)
 WARM_LISTING = 45                 # seconds a warming worker tries to read the model listing
-SELF_TEST = 20                    # seconds each self-test request may take
+SELF_TEST = 20                    # seconds each self-test request may take on a calm CPU (STRETCH times that on a saturated one)
 PROGRESS_EVERY = 5
 ROLE_TRY = 0.5                    # a serving worker tries to take a free role this often
 IM_HANDOVER = 30                  # seconds a draining worker waits for another to take the instance manager
 ROLES = ('instance-manager', 'peer-poller', 'memory-sampler', 'link-listener', 'batch-runner')
 LAZY = ('models', 'crashes', 'recycle', 'dash', 'peers', 'web', 'maint', 'runs', 'names', 'sessions', 'whois', 'errors')
+
+
+class SelfTestTimeout(Exception):
+    """A self-test request that answered nothing within its time. saturated: this Mac's CPU busy fraction over the wait
+    when it was SATURATED or more (the time-out then proves nothing about the release), else None."""
+    def __init__(self, path, patience):
+        self.path, self.saturated = path, patience.busy if patience.saturated else None
+        super().__init__(f'self-test: GET {path} answered nothing within {patience.waited():.0f} s'
+                         + (f' ({patience.words()})' if patience.saturated else ''))
+
+
+def fetch(req, path):
+    """One self-test request, given the patience of routing.Patience(SELF_TEST). -> (status, body); raises what the request
+    raised, or SelfTestTimeout."""
+    got, done, patience = {}, threading.Event(), routing.Patience(SELF_TEST)
+
+    def get():
+        try:
+            with urllib.request.urlopen(req, timeout=SELF_TEST * routing.STRETCH + 5) as r: got['answer'] = (r.status, r.read())
+        except Exception as e: got['error'] = e              # not recorded: raised again below, in the self-test's thread
+        finally: done.set()
+    threading.Thread(target=get, daemon=True, name=f'self-test {path}').start()
+    told = False
+    while not done.wait(0.25):
+        if patience.over(): raise SelfTestTimeout(path, patience)
+        if patience.saturated and not told:
+            print(f'worker: self-test: GET {path} still answering after {SELF_TEST} s: {patience.words()}; waiting up to '
+                  f'{SELF_TEST * routing.STRETCH} s', flush=True); told = True
+    e = got.get('error')
+    if isinstance(e, (socket.timeout, TimeoutError)) or isinstance(getattr(e, 'reason', None), (socket.timeout, TimeoutError)):
+        patience.over(); raise SelfTestTimeout(path, patience) from e   # its own socket gave up first: the same verdict
+    if e is not None: raise e
+    return got['answer']
 
 
 def peer_uid(s):
@@ -114,6 +149,7 @@ class Worker:
         self.role, self.servers, self.serving, self.role_threads, self.held = 'warming', {}, [], [], set()
         self.stop, self.flags = threading.Event(), {'drain': False}
         self.ready, self.warm_error, self.listing, self.im_released_at, self.reg = False, None, None, None, None
+        self.warm_saturated = None        # the CPU busy fraction when the warm-up ran out of time on a saturated CPU
         self.wake_r, self.wake_w = os.pipe()
         self.lost_at = None
 
@@ -157,8 +193,9 @@ class Worker:
             self.ready = True
             self.line.send('ready', keys=sorted(self.servers), listing=self.listing)   # (l)
         except Exception as e:
-            errors.record('worker: warm-up', e)
-            self.warm_error = ''.join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+            self.warm_saturated = e.saturated if isinstance(e, SelfTestTimeout) else None
+            if self.warm_saturated is None: errors.record('worker: warm-up', e)   # (on a saturated CPU: not an error of the release)
+            self.warm_error = str(e) if isinstance(e, SelfTestTimeout) else ''.join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
             try: os.write(self.wake_w, b'!')
             except OSError: pass
 
@@ -209,14 +246,15 @@ class Worker:
 
     def self_test(self):
         """The gateway answers its own endpoints on a private port before it may accept anything (never a route that could
-        start LM Studio's server)."""
+        start LM Studio's server). Each request has SELF_TEST seconds on a calm CPU, STRETCH times that while this Mac's
+        CPU stays saturated (fetch): a cold worker's /hub/snapshot took 10 s there, 1.3 s once warm."""
         srv = gateway.Server(('127.0.0.1', 0), gateway.Door)
         threading.Thread(target=srv.serve_forever, kwargs=dict(poll_interval=0.2), daemon=True, name='self-test').start()
         try:
             port = srv.server_address[1]
             for path, kind in (('/hub/health', 'json'), ('/hub/status', 'json'), ('/hub/snapshot', 'json'), ('/', 'html')):
                 req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers={'Host': f'127.0.0.1:{gateway.PORT}'})
-                with urllib.request.urlopen(req, timeout=SELF_TEST) as r: status, body = r.status, r.read()
+                status, body = fetch(req, path)
                 if status != 200: raise RuntimeError(f'self-test: GET {path} answered {status}')
                 if kind == 'json': json.loads(body)
                 elif b'<' not in body[:400]: raise RuntimeError(f'self-test: GET {path} is not a page')
@@ -240,7 +278,9 @@ class Worker:
                     out = self.handle(m)
                     if out is not None: return out
             if self.warm_error and self.role == 'warming':
-                self.line.send('failed', why=self.warm_error); print(f'worker: warm-up failed: {self.warm_error}', flush=True)
+                self.line.send('failed', why=self.warm_error, **({'saturated': self.warm_saturated} if self.warm_saturated is not None else {}))
+                print(f'worker: warm-up failed: {self.warm_error}' if self.warm_saturated is None else
+                      f'worker: warm-up stopped: {self.warm_error}; that proves nothing about this release', flush=True)
                 return self.leave(1)
             if self.flags['drain']:
                 if self.role == 'warming': print('worker: stopped while warming: exit', flush=True); return self.leave(0)
@@ -419,12 +459,16 @@ class Worker:
 
 def check():
     """`gateway --worker --check`: every module of this release imports, and the gateway answers its own endpoints on a
-    private port (the warm-up's self-test). Registers nothing, sweeps nothing, binds no shared port. -> 0 or 1."""
+    private port (the warm-up's self-test). Registers nothing, sweeps nothing, binds no shared port. -> 0, 1, or 3 when a
+    self-test request ran out of time on a saturated CPU (nothing proven either way: deploy.checks tries again)."""
     try:
         for name in LAZY: importlib.import_module(f'localmodels.{name}')
         Worker.self_test(None)
         print(f'worker check ok: {gateway.code_digest()}', flush=True)
         return 0
+    except SelfTestTimeout as e:
+        print(f"worker check {'failed' if e.saturated is None else 'inconclusive'}: {type(e).__name__}: {e}", flush=True)
+        return 1 if e.saturated is None else 3
     except Exception as e:                                   # not recorded: the check's answer is its output and exit code
         print(f'worker check failed: {type(e).__name__}: {e}', flush=True)
         return 1

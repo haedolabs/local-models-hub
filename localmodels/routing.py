@@ -25,7 +25,14 @@ The order (order(), the one place it is built; gateway.Door._candidates gives it
 Admission by context size (admission.fits, peers.Link.ctx_fits) applies to whichever copy the order offers.
 
 Each request's row in requests.jsonl keeps this Mac's CPU busy fraction over the request (`cpu`) and, when the shift put
-the peers first, `peers_first: true`."""
+the peers first, `peers_first: true`.
+
+The same reading sets the patience of a deploy (Patience): every time limit that guards install's path against a hang (a
+new worker's self-test and warm-up, a release's own checks, the waits for a new supervisor and for the new release on
+both addresses, the check's sandbox suites) runs STRETCH times longer while this Mac's CPU has been SATURATED or more busy
+over the wait, and a limit that runs out then proves nothing about the code it waited for. Measured with every core held
+by another program's work (0.6% idle): a cold worker's self-test request took more than its 20 s, the release was marked
+bad, and the same release deployed in 5.4 s once the CPU was 58% idle. models.json's "cpu_routing" does not change this."""
 import collections, ctypes, ctypes.util, time
 
 from . import llmshare
@@ -33,6 +40,8 @@ from . import llmshare
 DEFAULT = dict(above=0.9, below=0.75, seconds=5)
 WINDOW = 3.0              # seconds the busy fraction is taken over
 STALE = 15.0              # seconds after which a published reading no longer shifts anything
+SATURATED = DEFAULT['above']   # the busy fraction over a wait at which a deploy's time limits stretch (supervisor.py keeps a copy)
+STRETCH = 6               # how much longer they run then (supervisor.py keeps a copy)
 HOST_CPU_LOAD_INFO, COUNT = 3, 4
 _mach = {}
 
@@ -64,6 +73,30 @@ def busy_between(a, b):
 def since(start):
     """This Mac's CPU busy fraction from a reading of ticks() until now (a request's start to its end), or None."""
     return busy_between(start, ticks()) if start else None
+
+
+class Patience:
+    """A time limit that stretches while this Mac's CPU is saturated (the module docstring): over() once `seconds` have
+    passed and the CPU busy fraction since the start is below SATURATED (or unknown), or once STRETCH times `seconds`
+    have passed. busy: that fraction when last looked at past `seconds`; saturated: whether it was SATURATED or more, so
+    a limit that ran out says whether it proves anything."""
+    def __init__(self, seconds, stretch=STRETCH):
+        self.seconds, self.most, self.t0, self.c0, self.busy = seconds, seconds * stretch, time.time(), ticks(), None
+
+    def waited(self): return time.time() - self.t0
+
+    def over(self):
+        w = self.waited()
+        if w < self.seconds: return False
+        self.busy = since(self.c0)
+        return not self.saturated or w >= self.most
+
+    @property
+    def saturated(self): return self.busy is not None and self.busy >= SATURATED
+
+    def words(self):
+        """'this Mac's CPU 99% busy over the wait' when saturated, else ''."""
+        return f"this Mac's CPU {100 * self.busy:.0f}% busy over the wait" if self.saturated else ''
 
 
 class Meter:

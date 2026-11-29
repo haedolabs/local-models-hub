@@ -62,6 +62,43 @@ def build(state, name, change=None):
     return cli.build_release(src, state)
 
 
+def saturated(d):
+    """A change: the release reads this Mac's CPU as saturated (routing.ticks: 99 busy ticks in every 100)."""
+    open(os.path.join(d, 'localmodels', 'routing.py'), 'a').write(
+        '\n\n_fake = [0]\n\n\ndef ticks():\n    _fake[0] += 1000\n    return (99 * _fake[0], 0, _fake[0], 0)\n')
+
+
+def calm(d):
+    """A change: the release reads this Mac's CPU as calm (1 busy tick in every 100)."""
+    open(os.path.join(d, 'localmodels', 'routing.py'), 'a').write(
+        '\n\n_fake = [0]\n\n\ndef ticks():\n    _fake[0] += 1000\n    return (_fake[0], 0, 99 * _fake[0], 0)\n')
+
+
+def self_test_limit(seconds):
+    """A change: each self-test request has `seconds` on a calm CPU (SELF_TEST, 20), so a slow one shows sooner."""
+    def change(d):
+        p = os.path.join(d, 'localmodels', 'worker.py')
+        s = open(p).read()
+        if 'SELF_TEST = 20 ' not in s: raise AssertionError(f'SELF_TEST = 20 not in {p}')
+        open(p, 'w').write(s.replace('SELF_TEST = 20 ', f'SELF_TEST = {seconds} ', 1))
+    return change
+
+
+def slow_snapshot(seconds):
+    """A change: the release's /hub/snapshot (the self-test's slowest request on a cold worker) answers after `seconds`."""
+    def change(d):
+        open(os.path.join(d, 'localmodels', 'web.py'), 'a').write(
+            f'\n\n_snapshot_now = snapshot\n\n\ndef snapshot():\n    time.sleep({seconds})\n    return _snapshot_now()\n')
+    return change
+
+
+def changes(*fns):
+    """One change made of several, applied in order."""
+    def change(d):
+        for fn in fns: fn(d)
+    return change
+
+
 def call(state, op, timeout=180, **fields):
     """One operation on the supervisor's control socket. -> its final reply."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(timeout)
@@ -87,13 +124,18 @@ def health(port, host='127.0.0.1', timeout=3):
 
 
 class Hammer:
-    """Threads that open a new connection every 10 ms, on each address, and keep every failure."""
+    """Threads that open a new connection every 10 ms, on each address, and keep every failure: a connection refused, reset
+    or cut, or one answered after more than 10 s (STRETCH times that while this Mac's CPU is saturated: routing.Patience)."""
     def __init__(self, port):
         self.port, self.stop, self.errors, self.n, self.pids, self.threads = port, threading.Event(), [], 0, set(), []
 
     def run(self, host):
+        from localmodels import routing
         while not self.stop.is_set():
-            try: self.pids.add(health(self.port, host, timeout=10).get('pid')); self.n += 1
+            patience = routing.Patience(10)
+            try:
+                self.pids.add(health(self.port, host, timeout=10 * routing.STRETCH).get('pid')); self.n += 1
+                if patience.over(): self.errors.append(f'{host}: answered after {patience.waited():.0f} s with the CPU not saturated')
             except Exception as e: self.errors.append(f'{host}: {type(e).__name__}: {e}')
             time.sleep(0.01)
 
@@ -127,8 +169,11 @@ def held_stream(port, upstream):
 
 
 def wait_for(fn, seconds, every=0.1):
-    end = time.time() + seconds
-    while time.time() < end:
+    """fn's first true value within `seconds`, STRETCH times that while this Mac's CPU is saturated (routing.Patience, the
+    rule the deploys under test follow), else None."""
+    from localmodels import routing
+    patience = routing.Patience(seconds)
+    while not patience.over():
         try:
             v = fn()
             if v: return v
@@ -162,6 +207,90 @@ class FakeConn:
     def got(self):
         try: return [json.loads(l)['op'] for l in self.peer.recv(65536).decode().split('\n') if l]
         except BlockingIOError: return []
+
+    def said(self):
+        """Every message sent to a client on this connection: progress lines and the final answer."""
+        try: return [json.loads(l) for l in self.peer.recv(65536).decode().split('\n') if l]
+        except BlockingIOError: return []
+
+
+def busy_ticks(busy):
+    """CPU readings that say `busy` of every 100 ticks are busy."""
+    n = [0]
+    def ticks():
+        n[0] += 100; return (busy * n[0], 0, (100 - busy) * n[0], 0)
+    return ticks
+
+
+def unit_patience():
+    """routing.Patience, the rule every deploy time limit follows: its seconds while this Mac's CPU is calm, STRETCH times
+    that while the CPU stays saturated, its seconds when there is no CPU reading."""
+    from localmodels import routing
+    P = getattr(routing, 'Patience', None)
+    if P is None: return t('routing.Patience: a time limit that stretches while the CPU is saturated', False, 'no routing.Patience')
+    stretch = routing.STRETCH
+
+    def run(ticks, seconds=0.2):
+        real = routing.ticks; routing.ticks = ticks
+        try:
+            p, t0 = P(seconds), time.time()
+            while not p.over(): time.sleep(0.02)
+            return time.time() - t0, p
+        finally: routing.ticks = real
+    took, p = run(busy_ticks(20))
+    t('calm (20% busy): it runs out after its seconds', 0.2 <= took < 1.2 and not p.saturated, (round(took, 2), p.busy))
+    took, p = run(busy_ticks(99))
+    t('saturated (99% busy): it runs STRETCH times longer and says the CPU was saturated', 0.2 * stretch <= took < 0.2 * stretch + 1.5
+      and p.saturated and p.busy == 0.99, (round(took, 2), p.busy, stretch))
+    took, p = run(lambda: None)
+    t('no CPU reading: its seconds, as before', 0.2 <= took < 1.2 and not p.saturated, round(took, 2))
+
+
+def unit_cpu_copy():
+    """The supervisor imports nothing from the package, so it keeps its own copy of the CPU reading: the same counters, the
+    same threshold and the same stretch as routing.py."""
+    from localmodels import routing
+    a = getattr(SUP, 'cpu_ticks', lambda: None)()
+    b = routing.ticks()
+    t("the supervisor's own CPU reading is routing's: four counters that only grow, the same SATURATED and STRETCH",
+      a and b and len(a) == 4 and all(y >= x for x, y in zip(a, b)) and getattr(SUP, 'SATURATED', None) == getattr(routing, 'SATURATED', 0)
+      and getattr(SUP, 'STRETCH', None) == getattr(routing, 'STRETCH', 0), (a, b))
+
+
+def unit_warmup_limit(state):
+    """The supervisor's warm-up limit (READY_MAX) on a saturated CPU: a worker still warming past it keeps warming, up to
+    STRETCH times as long, and the client hears why; one that runs out then is answered busy, its release not marked bad
+    (a time-out on a saturated CPU proves nothing about the code). On a calm CPU, READY_MAX stands."""
+    from unittest.mock import patch
+    stretch = getattr(SUP, 'STRETCH', 6)
+    rel = os.path.join(state, 'releases', 'unit-warming')
+
+    def attempt(busy, waited):
+        s, conn = SUP.Supervisor(), FakeConn()
+        w = SUP.Worker(987001, 9, rel, None)
+        s.workers[w.pid] = w
+        ticks = busy_ticks(busy)
+        with patch.object(SUP, 'cpu_ticks', ticks, create=True):
+            s.deploy = dict(release=rel, c=conn, overlap=True, started=time.time() - waited, respawns=0, why='deploy', wait=0, worker=w,
+                            state='warming', old=None, cpu0=ticks())
+            s.advance(); s.advance()                       # two ticks: a progress line is sent once
+        said = conn.said()
+        conn.sock.close(); conn.peer.close()
+        return s, [m for m in said if m.get('progress')], next((m for m in said if m.get('done')), None)
+    s, progress, done = attempt(99, SUP.READY_MAX + 1)
+    t('past READY_MAX on a saturated CPU the new worker keeps warming, and the client is told once why',
+      s.deploy is not None and s.deploy.get('state') == 'warming' and done is None and len(progress) == 1 and 'CPU' in progress[0]['progress'],
+      (s.deploy and s.deploy.get('state'), progress, done))
+    s, progress, done = attempt(99, SUP.READY_MAX * stretch + 1)
+    t('past STRETCH times READY_MAX: answered busy (the CPU named, with the reading), the release not marked bad',
+      done and not done.get('ok') and str(done.get('words')).startswith('busy') and done.get('saturated') and 'unit-warming' not in s.state['bad']
+      and s.deploy is None, (done, s.state['bad']))
+    s, progress, done = attempt(20, SUP.READY_MAX + 1)
+    t('on a calm CPU, READY_MAX stands: not ready, not busy, not marked bad (the worker was aborted)',
+      done and not done.get('ok') and 'not ready within' in str(done.get('words')) and not done.get('saturated') and 'unit-warming' not in s.state['bad'],
+      done)
+    try: os.remove(os.path.join(state, 'run', 'supervisor.json'))
+    except OSError: pass
 
 
 def unit_restart(state, r1, r2, r3):
@@ -198,6 +327,37 @@ def unit_restart(state, r1, r2, r3):
     os.remove(os.path.join(state, 'run', 'supervisor.json'))
 
 
+def cpu_deploys(state, port):
+    """Deploys while this Mac's CPU is saturated, read through each release's own CPU readings (routing.ticks), so the
+    sandbox's real load plays no part. With every core held by another program's work, a cold worker's self-test request
+    took more than its 20 s, and the release was marked bad though nothing was wrong with it."""
+    print("deploys while this Mac's CPU is saturated (each release reads its own CPU readings)")
+    name = os.path.basename
+    # 10 s a request on a calm CPU, 60 s on a saturated one; the slow answer takes 15 s more than the request's own work (a
+    # cold /hub/snapshot took 10 s with this Mac's real CPU saturated), so it needs the stretch and fits in it
+    rs = build(state, 'r-slow-sat', changes(self_test_limit(10), slow_snapshot(15), saturated))
+    with Hammer(port) as hm:
+        r = call(state, 'deploy', release=name(rs))
+        serves = wait_for(lambda: health(port).get('code') == name(rs), 10)
+    st = call(state, 'status')
+    t('a self-test request slower than its limit on a saturated CPU: the limit stretches, and the release serves',
+      r.get('ok') and serves and name(rs) not in (st.get('bad') or []) and not hm.errors, (r, st.get('bad'), hm.errors[:3]))
+    g0 = health(port).get('gen')
+    rh = build(state, 'r-hang-sat', changes(self_test_limit(1), slow_snapshot(60), saturated))     # gives up at 6 s
+    with Hammer(port) as hm: r = call(state, 'deploy', release=name(rh))
+    st = call(state, 'status')
+    t('one that outlasts even the stretched limit on a saturated CPU: answered busy (the CPU named), the release not marked bad',
+      not r.get('ok') and str(r.get('words') or r.get('why') or '').startswith('busy') and r.get('saturated') and 'CPU' in str(r.get('words'))
+      and name(rh) not in (st.get('bad') or []), (r, st.get('bad')))
+    t('...and the serving worker untouched, nothing refused meanwhile', health(port).get('gen') == g0 and not hm.errors, (health(port).get('gen'), g0, hm.errors[:3]))
+    rc = build(state, 'r-slow-calm', changes(self_test_limit(10), slow_snapshot(15), calm))
+    with Hammer(port) as hm: r = call(state, 'deploy', release=name(rc))
+    st = call(state, 'status')
+    t('the same slow request on a calm CPU still fails its release: marked bad, the serving worker untouched',
+      not r.get('ok') and not r.get('saturated') and name(rc) in (st.get('bad') or []) and health(port).get('gen') == g0 and not hm.errors,
+      (r, st.get('bad'), hm.errors[:3]))
+
+
 def run(box, procs):
     state, port = os.path.join(box, 's'), free_port()
     os.makedirs(os.path.join(state, 'releases')); os.makedirs(os.path.join(box, 'logs'))
@@ -213,6 +373,10 @@ def run(box, procs):
     os.makedirs(os.path.join(state, 'run'), mode=0o700, exist_ok=True)
     print('what a supervisor knows after a restart (unit: no worker started)')
     unit_restart(state, r1, r2, r3)
+    print("deploy time limits on a saturated CPU (units: routing.Patience, the supervisor's copy of the CPU reading, its warm-up limit)")
+    unit_patience()
+    unit_cpu_copy()
+    unit_warmup_limit(state)
     os.symlink(os.path.relpath(r1, state), os.path.join(state, 'hub'))
     env = dict(os.environ, HOME=box, LOCALMODELS_STATE=state, LOCALMODELS_PORT=str(port), LMSTUDIO_URL=f'http://127.0.0.1:{up.server_address[1]}', LMS=lms,
                LMSTUDIO_LOGS=os.path.join(box, 'logs'), LOCALMODELS_PY=sys.executable, LOCALMODELS_NO_KEEPER='1',
@@ -236,6 +400,8 @@ def run(box, procs):
     t('status: one serving worker, the listeners, the run', st.get('ok') and [w['role'] for w in st.get('workers', [])] == ['serving'] and sorted(st.get('listeners') or {}) == ['v4', 'v6'], st)
     t('the roles are taken by the serving worker', wait_for(lambda: set(health(port).get('roles') or {}) >= {'peer-poller', 'memory-sampler', 'link-listener', 'batch-runner'}, 10),
       health(port).get('roles'))
+    if os.environ.get('ONLY_CPU'):                         # (to work on the saturated-CPU deploys alone)
+        cpu_deploys(state, port); up.shutdown(); return
 
     print('a deploy under load: a new connection every 10 ms on each address, a long stream in flight')
     with Hammer(port) as hm:
@@ -278,6 +444,8 @@ def run(box, procs):
     with Hammer(port) as hm:
         r = call(state, 'deploy', release=os.path.basename(r1))
     t('...and hands off from it to release 1, nothing refused', r.get('ok') and health(port).get('code') == os.path.basename(r1) and not hm.errors, (r, hm.errors[:3]))
+
+    cpu_deploys(state, port)
 
     print('stop')
     t0 = time.time(); sup.send_signal(signal.SIGTERM)

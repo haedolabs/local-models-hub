@@ -383,10 +383,13 @@ def test_suite_timeout(box):
               'c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
               f'open({pidfile!r}, "w").write(str(c.pid))\n'
               'time.sleep(120)\n')
+    from localmodels import routing
     run, timed_out = getattr(cli, '_suite', None), False
     if run:
+        real = routing.ticks; routing.ticks = _ticks(20)       # a calm CPU, whatever this Mac's load: the timeout stands
         try: run([sys.executable, '-c', script], timeout=3)
         except subprocess.TimeoutExpired: timed_out = True
+        finally: routing.ticks = real
     pid = int(open(pidfile).read()) if os.path.exists(pidfile) else None
 
     def alive():
@@ -396,6 +399,29 @@ def test_suite_timeout(box):
     t('a suite past its timeout is stopped with the processes it started (cli._suite: a process group of its own)',
       bool(run) and timed_out and gone, (bool(run), timed_out, pid))
     if pid and alive(): os.kill(pid, 9)
+
+
+def _ticks(busy):
+    """CPU readings that say `busy` of every 100 ticks are busy (routing.ticks' shape)."""
+    n = [0]
+    def ticks():
+        n[0] += 100; return (busy * n[0], 0, (100 - busy) * n[0], 0)
+    return ticks
+
+
+def test_suite_patience():
+    """A suite still running at its timeout while this Mac's CPU is saturated is given longer (routing.Patience, the rule
+    every deploy limit follows): with every core held by another program's work, the supervisor suite took 523 s against
+    its 300 and was killed."""
+    import subprocess
+    from localmodels import cli, routing
+    real, out = routing.ticks, None
+    routing.ticks = _ticks(99)
+    try:
+        try: out = cli._suite([sys.executable, '-c', 'import time; time.sleep(2.5); print("finished")'], timeout=1).stdout.strip()
+        except subprocess.TimeoutExpired: out = 'killed at its timeout'
+    finally: routing.ticks = real
+    t('a suite still running at its timeout on a saturated CPU is given longer, and finishes', out == 'finished', out)
 
 
 def main():
@@ -458,6 +484,7 @@ def main():
         test_no_proxy(box)
         print('localmodels check stops a suite past its timeout with what it started')
         test_suite_timeout(box)
+        test_suite_patience()
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')

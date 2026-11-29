@@ -19,15 +19,23 @@ install builds releases/<D> (cli.build_release: an immutable copy, named by its 
 
 Every path ends by checking /hub/health on 127.0.0.1 and [::1]: role serving, code D. -> (exit code, words): 0 done,
 1 failed (what was there before is serving again), 3 busy or refused (nothing changed).
+
+Every wait here runs STRETCH times longer while this Mac's CPU is saturated (routing.Patience), as the supervisor's and
+the worker's do. A step that this Mac's saturated CPU kept from finishing (a release's own check, the deploy itself:
+the supervisor's answer starts 'busy:' and carries `saturated`) marked nothing bad and changed nothing: install tries it
+again every RETRY_SATURATED seconds while --wait allows, then says busy (exit 3).
 """
 import fcntl, json, os, plistlib, socket, subprocess, threading, time, urllib.request
 
-from . import errors, llmshare
+from . import errors, llmshare, routing
 
-READY_MAX = 120          # seconds a new worker may take to serve
+READY_MAX = 120          # seconds a new worker may take to serve (each wait here: STRETCH times longer on a saturated CPU)
 UPGRADE_WAIT = 30        # seconds for launchd's new supervisor after an upgrade or a plist change
+CHECKS_MAX = 120         # seconds each of a release's own checks may take
+RETRY_SATURATED = 30     # seconds between tries of a step this Mac's saturated CPU kept from finishing, while --wait allows
 DETACH_TTL = 60          # seconds a detach marker is valid
 HOLD_EVERY = 0.005       # the migration's port holder retries its bind this often
+KEEP_TRYING = 'localmodels install --wait 480 keeps trying'
 
 
 def _say(say, words):
@@ -44,9 +52,9 @@ def health(host='127.0.0.1', timeout=3):
 
 def serving(code, wait):
     """Wait until both addresses answer from a serving worker with this code, and the supervisor has no deploy under way
-    (its overlap over). -> the health, or None."""
-    end = time.time() + wait
-    while time.time() < end:
+    (its overlap over): `wait` seconds, STRETCH times that on a saturated CPU. -> the health, or None."""
+    patience = routing.Patience(wait)
+    while not patience.over():
         a, b = health(), health('::1')
         if a and b and a.get('role') == 'serving' and a.get('code') == code and b.get('code') == code \
                 and not (supervisor_state() or {}).get('deploy'): return a
@@ -91,14 +99,38 @@ def unlink_hub(legacy):
     if legacy and os.path.isdir(legacy): os.rename(legacy, hub)
 
 
-def checks(d, py):
-    """The release's own checks, before anything switches to it. -> words of the first that failed, or None."""
+def checks(d, py, wait=0, say=None):
+    """The release's own checks, before anything switches to it. One that this Mac's saturated CPU kept from finishing
+    (the worker check's exit 3, or its time run out on a saturated CPU) is tried again every RETRY_SATURATED seconds
+    while `wait` allows. -> None when both passed, else (3 when the saturated CPU kept one from finishing, 1 when one
+    failed; its words)."""
+    end = time.time() + wait
     for args in (['gateway', '--check'], ['gateway', '--worker', '--check']):
-        try: r = subprocess.run([py, os.path.join(d, 'bin', 'localmodels'), *args], capture_output=True, text=True, timeout=120,
-                                env=dict(os.environ, LOCALMODELS_PORT=str(llmshare.HUB_PORT)))
-        except (OSError, subprocess.SubprocessError) as e: return f"{' '.join(args)}: {e}"
-        if r.returncode: return f"{' '.join(args)}: {(r.stdout + r.stderr).strip()[-400:]}"
+        while True:
+            code, words = _check(d, py, args)
+            if not code: break
+            if code == 3 and end - time.time() > RETRY_SATURATED:
+                _say(say, f"{' '.join(args)}: {words}; trying again in {RETRY_SATURATED:g} s")
+                time.sleep(RETRY_SATURATED); continue
+            return code, f"{' '.join(args)}: {words}"
     return None
+
+
+def _check(d, py, args):
+    """One of a release's checks, in a process of its own, given CHECKS_MAX seconds (routing.Patience). -> (0, ''),
+    (1, why) or (3, why) when this Mac's saturated CPU kept it from finishing."""
+    try: p = subprocess.Popen([py, os.path.join(d, 'bin', 'localmodels'), *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              env=dict(os.environ, LOCALMODELS_PORT=str(llmshare.HUB_PORT)))
+    except OSError as e: return 1, str(e)
+    patience = routing.Patience(CHECKS_MAX)
+    while True:
+        try: out = p.communicate(timeout=0.5)[0]; break
+        except subprocess.TimeoutExpired:
+            if not patience.over(): continue
+            p.kill(); p.communicate()
+            return (3 if patience.saturated else 1), f'no answer within {patience.waited():.0f} s' + (f' ({patience.words()})' if patience.saturated else '')
+    if not p.returncode: return 0, ''
+    return (3 if p.returncode == 3 and '--worker' in args else 1), out.strip()[-400:]
 
 
 def write_plist(plist, path):
@@ -163,7 +195,7 @@ def install_gateway(cli, wait=90, force=False, dry=False, say=None):
             if code: return code, w
             if (health() or {}).get('code') == os.path.basename(d): return 0, w
         if path == 'upgrade' or (path == 'plist' and choose(cli, d)[0] == 'upgrade'):
-            code, w = upgrade(cli, d, say)
+            code, w = upgrade(cli, d, say, wait)
             if code: return code, w
         return handoff(cli, d, wait, force, say)
     finally:
@@ -184,13 +216,22 @@ def fresh(cli, d, say):
 
 
 def handoff(cli, d, wait, force, say):
-    name = os.path.basename(d)
-    end = time.time() + 30
-    while True:                                              # a deploy of its own under way (a replacement, a start): wait for it
-        r = cli.supervisor_call('deploy', timeout=max(300, wait + READY_MAX + 60), say=say, release=name, force=force, wait=wait)
+    """The supervisor's 'deploy', then /hub/health on both addresses. Asked again for 30 s while a deploy of its own is
+    under way (a replacement, a start), and every RETRY_SATURATED seconds while `wait` allows when this Mac's saturated
+    CPU kept the deploy from finishing (its answer's `saturated`: nothing marked bad, the serving worker untouched)."""
+    name, t0 = os.path.basename(d), time.time()
+    while True:
+        r = cli.supervisor_call('deploy', timeout=max(300, wait + READY_MAX * routing.STRETCH + 120), say=say, release=name, force=force, wait=wait)
         if r is None: return 1, 'no answer from the supervisor (localmodels check)'
-        if r.get('ok') or not str(r.get('why') or '').startswith('busy: gen') or 'warming' not in str(r.get('why')) or time.time() > end: break
-        time.sleep(0.5)
+        if r.get('ok'): break
+        if str(r.get('why') or '').startswith('busy: gen') and 'warming' in str(r.get('why')) and time.time() - t0 < 30:
+            time.sleep(0.5); continue
+        if r.get('saturated') is not None:
+            words = str(r.get('words') or r.get('why') or 'busy')
+            if t0 + wait - time.time() <= RETRY_SATURATED: return 3, f'{words}; nothing changed ({KEEP_TRYING})'
+            _say(say, f'{words}; trying again in {RETRY_SATURATED:g} s')
+            time.sleep(RETRY_SATURATED); continue
+        break
     if not r.get('ok'):
         why = r.get('why') or r.get('words') or 'refused'
         return (3 if str(why).startswith('busy') or 'marked bad' in str(why) or 'quiet' in str(why) else 1), why
@@ -208,9 +249,10 @@ def _detach_marker(on):
 
 
 def _new_supervisor(old_pid, digest=None, wait=UPGRADE_WAIT):
-    """Wait for a live supervisor other than old_pid (with this digest, when given) that has adopted a serving worker."""
-    end = time.time() + wait
-    while time.time() < end:
+    """Wait for a live supervisor other than old_pid (with this digest, when given) that has adopted a serving worker:
+    `wait` seconds, STRETCH times that on a saturated CPU."""
+    patience = routing.Patience(wait)
+    while not patience.over():
         st = supervisor_state()
         if st and st.get('pid') != old_pid and (digest is None or st.get('digest') == digest) \
                 and any(w.get('role') == 'serving' for w in st.get('workers') or []): return st
@@ -236,10 +278,16 @@ def replist(cli, d, say):
     finally: _detach_marker(False)
 
 
-def upgrade(cli, d, say):
+def checked(name, bad):
+    """install's words for a release whose own checks did not pass (checks()). -> (exit code, words)."""
+    if bad[0] == 3: return 3, f"busy: release {name} could not finish its checks on this Mac's saturated CPU ({bad[1]}): nothing changed ({KEEP_TRYING})"
+    return 1, f'release {name} failed its checks ({bad[1]}): nothing changed'
+
+
+def upgrade(cli, d, say, wait=0):
     """10.1: the supervisor hands over to the release's own."""
-    bad = checks(d, cli.PY)
-    if bad: return 1, f'release {os.path.basename(d)} failed its checks ({bad}): nothing changed'
+    bad = checks(d, cli.PY, wait, say)
+    if bad: return checked(os.path.basename(d), bad)
     old = supervisor_state() or {}
     was = os.path.realpath(hub_path())
     want = json.load(open(os.path.join(d, 'RELEASE.json'))).get('supervisor')
@@ -330,8 +378,8 @@ def migrate(cli, d, wait, say):
     """13: from a gateway that predates releases, once. Staged first (nothing stopped); then at a quiet moment the old
     gateway is booted out while install holds the port, and the new supervisor is handed the listeners."""
     uid, name = f'gui/{os.getuid()}', os.path.basename(d)
-    bad = checks(d, cli.PY)
-    if bad: return 1, f'release {name} failed its checks ({bad}): nothing changed'
+    bad = checks(d, cli.PY, wait, say)
+    if bad: return checked(name, bad)
     try: was = open(cli.PLIST, 'rb').read()
     except OSError: was = None
     end = time.time() + wait
