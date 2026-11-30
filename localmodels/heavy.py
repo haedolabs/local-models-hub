@@ -1,0 +1,238 @@
+"""The heavy-run queue: one CPU-heavy job at a time on this Mac (a test suite, an app build, a run of checks), across
+every project, in the order they came.
+
+Two heavy runs side by side keep every core busy at a load of several times their number, where each takes two to nine
+times as long, timed tests fail, and a local engine beside them answers at a fraction of its speed (an engine's work
+is on the GPU, but each token needs CPU time on schedule: GUIDE.md, Load-aware routing). One after another is faster
+for both, and the local models keep their speed.
+
+    localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   wait for the turn, run COMMAND, give the turn back
+    localmodels heavy hold --for PID [--name WHAT]                 wait for the turn and hold it for PID (a shell script's
+                                                                   $$) until PID ends or gives it back; at once if PID holds it
+    localmodels heavy release --for PID                            give PID's turn back
+    localmodels heavy                                              who holds the turn, since when, and who waits
+
+The turn is a folder, heavy/lock in the state folder, with the holder's pid: a turn whose holder is gone is taken back.
+Waiters take a ticket in heavy/queue (the waiting process's pid) and go first come, first served. COMMAND runs at nice
+10 or more by default (--nice 0 keeps its priority) and gets HEAVY_HELD=1: a heavy run inside it runs at once, as does
+any run with HEAVY=off.
+"""
+import json, os, signal, subprocess, sys, time
+
+from . import llmshare
+
+
+def _dir(): return os.path.join(llmshare.SHARED, 'heavy')
+def _lock(): return os.path.join(_dir(), 'lock')
+def _queue(): return os.path.join(_dir(), 'queue')
+
+
+def _alive(pid):
+    try: os.kill(int(pid), 0); return True
+    except (ValueError, TypeError, ProcessLookupError): return False
+    except PermissionError: return True
+
+
+def _read(path):
+    try:
+        with open(path) as f: return f.read().strip()
+    except OSError: return ''
+
+
+def _rm_lock():
+    lock = _lock()
+    for n in ('pid', 'what', 'project'):
+        try: os.unlink(os.path.join(lock, n))
+        except FileNotFoundError: pass
+    try: os.rmdir(lock)
+    except OSError: pass
+
+
+def holder():
+    """The holder's pid as a string, '' when the turn is free. A turn whose holder is gone is taken back."""
+    lock = _lock()
+    if not os.path.isdir(lock): return ''
+    pid = _read(os.path.join(lock, 'pid'))
+    if pid and _alive(pid): return pid
+    try: young = time.time() - os.stat(lock).st_mtime < 10
+    except OSError: return ''
+    if not pid and young: return 'starting'              # taken a moment ago, its pid not written yet
+    _rm_lock()
+    return ''
+
+
+def _tickets():
+    """The living tickets, oldest first, as (path, pid, came); a ticket whose waiter is gone is removed."""
+    q, out = _queue(), []
+    try: names = sorted(os.listdir(q))
+    except FileNotFoundError: return out
+    for n in names:
+        came, _, pid = n.rpartition('.')
+        if _alive(pid): out.append((os.path.join(q, n), pid, float(came or 0)))
+        else:
+            try: os.unlink(os.path.join(q, n))
+            except FileNotFoundError: pass
+    return out
+
+
+def _clock(s): return f'{int(s) // 60}:{int(s) % 60:02d}'
+
+
+def _project(): return os.path.basename(os.getcwd()) or '/'
+
+
+def take(what, for_pid, project=None, say=None):
+    """Wait for the turn and take it for for_pid (a pid); at once when for_pid holds it. Returns the seconds waited."""
+    say = say or (lambda s: print(s, file=sys.stderr, flush=True))
+    if holder() == str(for_pid): return 0.0
+    os.makedirs(_queue(), exist_ok=True)
+    ticket = os.path.join(_queue(), f'{time.time():.3f}.{os.getpid()}')
+    with open(ticket, 'w') as f: json.dump(dict(what=what, project=project or _project()), f)
+    began, said = time.time(), None
+    try:
+        while True:
+            h = holder()
+            if not h:
+                t = _tickets()
+                if not t or t[0][0] == ticket:
+                    try: os.mkdir(_lock())
+                    except FileExistsError: pass
+                    else:
+                        for n, v in (('pid', for_pid), ('what', what), ('project', project or _project())):
+                            with open(os.path.join(_lock(), n), 'w') as f: f.write(str(v))
+                        break
+            waited = time.time() - began
+            if said is None or waited - said >= 300:
+                said = waited
+                v = view(raw=True)
+                say(f"heavy: waiting for the turn: {v['what'] if v else 'another run'}"
+                    + (f" (process {v['pid']}, for {_clock(v['seconds'])})" if v else ''))
+            time.sleep(1)
+    finally:
+        try: os.unlink(ticket)
+        except FileNotFoundError: pass
+    waited = time.time() - began
+    if waited >= 2: say(f'heavy: the turn is this run\'s, after {_clock(waited)}')
+    return waited
+
+
+def release(for_pid):
+    """Give for_pid's turn back. True when it held it."""
+    if _read(os.path.join(_lock(), 'pid')) != str(for_pid): return False
+    _rm_lock()
+    return True
+
+
+def _shown(project, what, raw):
+    """A run's project and label as the screens show them (names.py: display names, private projects, screenshot mode)."""
+    if raw or not project: return project, what
+    from . import names
+    return names.project(project), names.label(project, what) or 'a heavy run'
+
+
+def _ticket(path):
+    try:
+        with open(path) as f: d = json.load(f)
+        return d.get('what') or 'a run', d.get('project') or ''
+    except (OSError, ValueError, AttributeError): return 'a run', ''
+
+
+def waiting(raw=False):
+    """The waiters, oldest first: what, project, seconds."""
+    out = []
+    for p, _, came in _tickets():
+        what, project = _ticket(p)
+        project, what = _shown(project, what, raw)
+        out.append(dict(what=what, project=project, seconds=round(time.time() - came)))
+    return out
+
+
+def view(raw=False):
+    """The turn: None when free, else pid, what, project, seconds, and the waiters; as the screens show them unless raw."""
+    h = holder()
+    if not h: return None
+    lock = _lock()
+    try: since = os.stat(lock).st_mtime
+    except OSError: return None
+    project, what = _shown(_read(os.path.join(lock, 'project')), _read(os.path.join(lock, 'what')) or 'a run', raw)
+    return dict(pid=h, what=what, project=project, seconds=round(time.time() - since), waiting=waiting(raw))
+
+
+def words(v=None):
+    """One line for the status screens, or '' when nothing holds the turn and nothing waits."""
+    v = v if v is not None else view()
+    if not v:
+        w = waiting()
+        return f"heavy runs: none now, {len(w)} waiting" if w else ''
+    who = v['what'] + (f" ({v['project']})" if v.get('project') else '')
+    n = len(v['waiting'])
+    return f"heavy runs: {who} for {_clock(v['seconds'])}" + (f", {n} waiting (next: {v['waiting'][0]['what']})" if n else '')
+
+
+def _bypass(): return os.environ.get('HEAVY') == 'off' or bool(os.environ.get('HEAVY_HELD'))
+
+
+def run(cmd, name=None, nice=10):
+    """Run cmd in its turn; its exit status. HEAVY_HELD or HEAVY=off run it at once."""
+    if _bypass(): os.execvp(cmd[0], cmd)
+    what = name or ' '.join([os.path.basename(cmd[0])] + cmd[1:3])
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+    me, child = os.getpid(), None
+    try:
+        try: take(what, me)
+        except KeyboardInterrupt: return 130
+        def lower():
+            try: os.setpriority(os.PRIO_PROCESS, 0, max(nice, os.getpriority(os.PRIO_PROCESS, 0)))
+            except OSError: pass
+        child = subprocess.Popen(cmd, env={**os.environ, 'HEAVY_HELD': '1'}, preexec_fn=lower if nice else None)
+        while True:
+            try: return child.wait()
+            except KeyboardInterrupt: child.send_signal(signal.SIGINT)
+    finally:
+        if child and child.poll() is None:
+            child.terminate()
+            try: child.wait(10)
+            except subprocess.TimeoutExpired: child.kill()
+        release(me)
+
+
+USAGE = ('localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ... | heavy hold --for PID [--name WHAT] | '
+         'heavy release --for PID | heavy')
+
+
+def cmd(a):
+    """localmodels heavy ...: the command's entry (a is the words after 'heavy')."""
+    def opt(flag, default=None):
+        if flag in a[:stop]:
+            i = a.index(flag)
+            if i + 1 < len(a): return a[i + 1]
+        return default
+    stop = a.index('--') if '--' in a else len(a)
+    verb = a[0] if a and a[0] in ('run', 'hold', 'release', 'status') else 'status' if not a else ''
+    if verb == 'status':
+        v = view(raw=True)
+        if not v:
+            w = waiting(raw=True)
+            print('heavy: the turn is free' + (f', {len(w)} waiting' if w else ''))
+            return 0
+        print(f"heavy: held by process {v['pid']} for {_clock(v['seconds'])}: {v['what']}" + (f" (in {v['project']})" if v['project'] else ''))
+        for w in v['waiting']: print(f"  waiting {_clock(w['seconds'])}: {w['what']}")
+        return 0
+    if verb == 'run':
+        command = a[stop + 1:]
+        try: nice = int(opt('--nice', '10'))
+        except ValueError: nice = -1
+        if not command or nice < 0: print(USAGE, file=sys.stderr); return 2
+        return run(command, name=opt('--name'), nice=nice)
+    if verb in ('hold', 'release'):
+        pid = opt('--for')
+        if not (pid or '').isdigit(): print(USAGE, file=sys.stderr); return 2
+        if verb == 'release': return 0 if release(pid) else 1
+        if _bypass(): return 0
+        if not _alive(pid): print(f'heavy: no process {pid}', file=sys.stderr); return 1
+        try: take(opt('--name') or f'process {pid}', pid)
+        except KeyboardInterrupt: return 130
+        return 0
+    print(USAGE, file=sys.stderr)
+    return 2

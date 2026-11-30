@@ -30,6 +30,13 @@
                                  503 "run paused" with Retry-After; the hub's agents wait as long as the pause lasts).
                                  No arguments: the pauses in force. The dashboard's Runs panel has the same buttons
   localmodels resume <project> [<run>]   resume it; a project resumes every run of it
+  localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy job at a time on
+                                 this Mac (a test suite, an app build, a run of checks), first come, first served; COMMAND
+                                 runs in its turn at nice 10 or more (--nice 0 keeps its priority), with HEAVY_HELD=1 (a
+                                 heavy run inside it runs at once; so does any with HEAVY=off)
+  localmodels heavy hold --for PID [--name WHAT] | heavy release --for PID   the turn for a shell script's $$: held until
+                                 PID ends or releases it; at once when PID holds it already
+  localmodels heavy              who holds the turn, for how long, and who waits
   localmodels app install | uninstall   the menu-bar app: built here from app/ with the Command Line Tools' swiftc, signed
                                  ad hoc, in ~/Applications (state icon, on/off per host, two notifications, and a section
                                  for each extension)
@@ -126,7 +133,7 @@ _HOME_SHOWN = '~' + HOME[len(os.path.expanduser('~')):] if HOME.startswith(os.pa
 SIGNPOST = (f"Local models on this Mac (LM Studio) are shared through the local-models hub: its rules live in {_HOME_SHOWN}/GUIDE.md "
             f"(or the local-models tools' guide). Send requests to {llmshare.HUB}/v1, never directly to LM Studio's port 1234. "
             "<!-- local-models hub signpost -->")
-TESTS = ('test_crashes.py', 'test_rules.py', 'test_mutations.py', 'test_gateway.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
+TESTS = ('test_crashes.py', 'test_rules.py', 'test_mutations.py', 'test_gateway.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
 
 
 def ago(t): return time.strftime('%H:%M', time.localtime(t))
@@ -231,6 +238,11 @@ def status():
                   + ' (admission by context size)')
     except Exception as e: print(f'  (could not read the context in flight: {e})')   # not recorded: shown to the person running the command
     for line in crash_lines(): print(line)
+    try:
+        from . import heavy
+        hw = heavy.words()
+        if hw: print(hw)
+    except Exception as e: print(f'  (could not read the heavy-run queue: {e})')   # not recorded: shown to the person running the command
     print('clients:' if users else 'clients: none')
     for r in users:
         b = r.get('batch') or {}
@@ -2121,6 +2133,9 @@ def checked_args(verb, a):
 
 
 def main(argv):
+    if argv[:1] == ['heavy']:                            # before the flag rewriting: COMMAND's own flags pass untouched
+        from . import heavy
+        return heavy.cmd(argv[1:])
     a = []
     for x in argv:                                       # --flag=value is --flag value; --dry-run is --dry
         if x.startswith('--') and '=' in x: a += x.split('=', 1)

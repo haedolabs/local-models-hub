@@ -115,6 +115,12 @@ def status():
     from . import names, runs
     ps = runs.pauses()
     if ps: out['paused'] = [f"{names.pause_words(p)}: its requests wait at the gateway until resumed (localmodels resume); the hub's agents wait it out" for p in ps]
+    try:
+        from . import heavy
+        hw = heavy.words()
+        if hw: out['heavy'] = hw + ' (localmodels heavy run -- COMMAND takes a turn; a heavy job started beside it slows both)'
+    except Exception as e:
+        from . import errors; errors.record('mcp status: heavy runs', e, source='mcp')
     if llmshare.settings_error(): out['settings_error'] = llmshare.settings_error()
     if s['door'].get('write_problem'): out['records_not_written'] = s['door']['write_problem']
     from . import cli

@@ -189,6 +189,11 @@ def _snapshot():
     out['about'] = _cached('about', 3600, about)
     try: out['paused'] = pauses_view(marks)      # pauses in force (runs.pause), each with its requests held and those still finishing
     except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
+    try:                                          # the heavy-run queue (heavy.py): who holds the turn and who waits
+        from . import heavy
+        hv, hw = heavy.view(), heavy.waiting()
+        out['heavy'] = hv or (dict(pid=None, waiting=hw) if hw else None)
+    except Exception as e: out['heavy'] = None; errors.record('snapshot: heavy runs', e)
     try: out['maintenance'] = maint.view()
     except Exception as e: out['maintenance'] = None; errors.record('snapshot: maintenance', e)
     try: out['switching'] = maint.switching()
