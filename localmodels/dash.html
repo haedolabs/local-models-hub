@@ -149,7 +149,7 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .spark-cell { grid-column: 1 / -1; }
 .spark { display: block; width: 100%; height: 20px; margin-top: 2px; }
 .others { display: flex; flex-direction: column; gap: 1px; padding-top: 5px; }
-.others .oth { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.others .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* room for a button's outline */
 .others .oth b { color: var(--ink); font-weight: 500; }
 @media (max-width: 1100px) { .runrow { grid-template-columns: 1fr; } }
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
@@ -366,7 +366,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
     <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
       <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
-    <article class="card"><h2>Coding sessions</h2><div class="hint" id="session-counts">Claude Code and OpenCode · last 3 h, newest first</div><div class="body" id="sessions"></div></article>
+    <article class="card"><h2>Sessions and clients</h2><div class="hint" id="session-counts">programs using the models with no run, then Claude Code and OpenCode sessions · last 3 h</div><div class="body" id="sessions"></div></article>
   </section>
 
   <footer><span id="foot-left"><span id="clock" class="muted"></span><button class="btn" id="theme" title="Light, dark or the Mac's setting">theme: auto</button><select id="accent" title="The dashboard's color: Haedo Labs™ Sapphire, the Mac's system accent (System Settings > Appearance), or a color of your own" aria-label="Color"><option value="sapphire">color: Haedo Labs™ Sapphire</option><option value="system">color: system accent</option><option value="own">color: your own</option></select><input type="color" id="accent-own" value="#0f52ba" title="Your own color" aria-label="Your own color" hidden></span><span id="about"></span></footer>
@@ -429,7 +429,8 @@ function left(s) { return span(s) + ' left'; }
 function axisMax(v) { if (!(v > 0)) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p; return 10 * p; }   // a chart's top: little room wasted
 function niceMax(v) { if (!(v > 0)) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p; return 10 * p; }
 function ticks(max, n = 4) { const s = niceMax(max / n); const out = []; for (let v = 0; v <= max + 1e-9; v += s) out.push(+v.toFixed(6)); return out; }
-function kindWords(k) { return k || 'other'; }
+const KIND_WORDS = {ask: 'local agent (ask)'};   // a kind whose name alone does not say what it is
+function kindWords(k) { return KIND_WORDS[k] || k || 'other'; }
 function merge(c) { if (c) Object.assign(COLORS, c); }
 function rowsThatFit(box, rowPx = 25, headPx = 26) { return Math.max(2, Math.floor((box.clientHeight - headPx - 4) / rowPx)); }
 function tableIn(box, head, rows, more) {
@@ -1099,8 +1100,9 @@ function pauseButton(key, paused, what) {   // pause or resume a run (or a proje
   if (p && !busy) delete pend['pause:' + key];
   const b = el('button', {class: 'btn act pz' + (busy ? ' busy' : ''), 'data-pause': key, 'data-want': busy ? p.want : want,
     title: paused ? `Resume this ${what} (POST /hub/resume): its requests held at the gateway go back into the queue`
+      : what === 'project' ? 'Pause every request of this project at the gateway (POST /hub/pause), its runs included: those answering now finish, nothing is cut; the rest wait out of the queue until resumed'
       : `Pause this ${what} at the gateway (POST /hub/pause): its requests answering now finish, nothing is cut; the rest wait out of the queue until resumed`},
-    busy ? (p.want === 'pause' ? 'pausing' : 'resuming') : want);
+    busy ? (p.want === 'pause' ? 'pausing' : 'resuming') : paused ? 'resume' : what === 'project' ? 'pause project' : 'pause');
   if (busy) b.disabled = true;
   return b;
 }
@@ -1167,42 +1169,55 @@ function steady(box, key) {        // hold a box's height across refreshes: it g
   box.style.minHeight = h.px + 'px';
 }
 
-function renderRuns() {            // every program using the models: a block per run, then the clients with no run and submitted batches, a line each
+function keepButtons(box, draw) {  // redraw a box, keeping each pause button that is the same before and after: the same node stays,
+  const sig = x => [x.dataset.pause, x.dataset.want, x.className, x.disabled].join('|');   // so a press that spans a redraw is still one click
+  const old = new Map([...box.querySelectorAll('button[data-pause]')].map(x => [sig(x), x]));
+  draw();
+  for (const x of box.querySelectorAll('button[data-pause]')) { const keep = old.get(sig(x)); if (keep && keep !== x) { x.replaceWith(keep); old.delete(sig(x)); } }
+}
+
+function renderRuns() {            // the runs: a block each, then submitted batches and pauses with no request now, a line each
   const box = $('runs'), us = S.users || [], subs = S.batches || [];
   const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
   const runs = us.filter(u => u.batch && u.batch.total).sort((a, b) => end(b) - end(a)), rest = us.filter(u => !(u.batch && u.batch.total));
   const out = runs.map(runBlock);
-  const line = (u) => el('div', {class: 'oth', title: [u.title, u.step].filter(Boolean).join(' · ')},
-    pauseButton(u.pause_key, u.paused, 'project'), ' ',
-    el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('b', {}, u.project), ' · ', u.paused ? el('span', {class: 'ptag'}, 'paused') : '',
-    [kindWords(u.kind), u.app !== u.project ? u.app : '', u.answering ? `${u.answering} active` : '', u.waiting ? `${u.waiting} queued` : '',
-     u.direct ? `${u.direct} connected straight to LM Studio (bypasses the gateway)` : '', !u.answering && !u.waiting && !u.direct ? 'idle (lease held)' : '',
-     u.step ? `step: ${u.step}` : '', u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : ''].filter(Boolean).join(' · '));
   const keys = new Set(us.flatMap(u => [u.pause_key, u.paused && u.paused.key]).filter(Boolean));
   const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
-  if (rest.length || subs.length || idle.length) out.push(el('div', {class: 'others'}, ...rest.map(line),
+  if (subs.length || idle.length) out.push(el('div', {class: 'others'},
     ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
       el('b', {}, p.project), p.run ? ` · ${p.run}` : ' · every request', ` · since ${clock(p.at)} · no request of it now`)),
     ...subs.map(b => el('div', {class: 'oth'}, el('b', {}, b.project), ` · submitted batch · ${b.state} · ${b.done} of ${b.total} done`
       + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : '')))));
-  if (!out.length) out.push(el('div', {class: 'empty'}, 'No program is using the models.'));
-  const sig = x => [x.dataset.pause, x.dataset.want, x.className, x.disabled].join('|');   // a button the redraw would replace:
-  const old = new Map([...box.querySelectorAll('button[data-pause]')].map(x => [sig(x), x]));   // the same node stays, so a press
-  for (const o of out) for (const x of o.querySelectorAll ? o.querySelectorAll('button[data-pause]') : []) {   // that spans a redraw is
-    const keep = old.get(sig(x)); if (keep) { x.replaceWith(keep); old.delete(sig(x)); } }                    // still one click
-  box.replaceChildren(...out);
+  if (!out.length) out.push(el('div', {class: 'empty'}, 'No run is going on.'));
+  keepButtons(box, () => box.replaceChildren(...out));
   steady($('runs-card'), 'runs');
-  $('runs-hint').textContent = runs.length ? `who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate`
-    + (rest.length ? ` · ${rest.length} other client${rest.length === 1 ? '' : 's'}` : '') : 'programs using the models now (and for 2 min after)';
+  $('runs-hint').textContent = (runs.length ? 'who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate'
+    : 'work a program names as a run (X-Run): its progress, finish and pace') + (rest.length ? ` · programs with no run: Sessions and clients, below` : '');
 }
 
-function renderSessions() {
-  const box = $('sessions'), cs = S.sessions || S.claude || [];
+function clientRow(u) {            // a program using the models with no run: what it is, from where, what it is doing; pausable while it has work
+  const active = u.answering || u.waiting || u.held;
+  const program = u.app && u.app !== u.project ? `program: ${u.app}${typeof u.pid === 'number' ? ` (pid ${u.pid})` : ''}` : '';
+  const from = u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : '';
+  const doing = u.answering ? `${u.answering} active` : u.waiting ? `${u.waiting} queued` : u.held ? `${u.held} held` : u.direct ? `${u.direct} direct` : '';   // the now column: one figure
+  const also = [u.answering && u.waiting ? `${u.waiting} queued` : '', (u.answering || u.waiting) && u.held ? `${u.held} held` : ''].filter(Boolean);   // the rest, below
+  return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : ''].filter(Boolean).join(' · ')},
+    el('td', {}, u.app || 'a program'),
+    el('td', {title: u.project}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
+    el('td', {}, kindWords(u.kind), ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, 'project')] : []),
+      el('div', {class: 'muted'}, [from, ...also, u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
+    el('td', {}, u.paused ? el('span', {class: 'ptag'}, 'paused') : active ? el('span', {class: 'badge live'}, doing)
+      : u.direct ? el('span', {class: 'badge warn', title: 'connected straight to LM Studio: it bypasses the gateway'}, doing) : el('span', {class: 'muted'}, 'idle')));
+}
+
+function renderSessions() {          // the programs using the models with no run (clientRow), then the coding sessions
+  const box = $('sessions'), cs = S.sessions || S.claude || [], busy = u => !!(u.paused || u.answering || u.waiting || u.held || u.direct);
+  const clients = (S.users || []).filter(u => !(u.batch && u.batch.total)).sort((a, b) => busy(b) - busy(a));   // the busy ones first: they are what fits
   const open = cs.filter(c => c.source === 'OpenCode').length;
-  $('session-counts').textContent = `Claude Code: ${cs.length - open} · OpenCode: ${open} · last 3 h, newest first`;
-  if (!cs.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No recent coding sessions.')); return; }
-  const head = ['client', 'project', 'session', 'now'].map(h => el('th', {}, h));
-  const rows = cs.map(c => {
+  $('session-counts').textContent = `${clients.length} program${clients.length === 1 ? '' : 's'} with no run · Claude Code: ${cs.length - open} · OpenCode: ${open} · last 3 h`;
+  if (!cs.length && !clients.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No program with no run, and no recent coding session.')); return; }
+  const head = ['client', 'project', 'session / kind', 'now'].map(h => el('th', {}, h));
+  const rows = [...clients.map(clientRow), ...cs.map(c => {
     const bits = [];
     if (c.uses) bits.push('using a local model');
     if (c.subagents) bits.push(`${c.subagents} subagent${c.subagents === 1 ? '' : 's'}`);
@@ -1212,8 +1227,8 @@ function renderSessions() {
       el('td', {title: c.project}, c.project),
       el('td', {title: c.title}, c.title, bits.length ? el('div', {class: 'muted'}, bits.join(' · ')) : ''),
       el('td', {}, c.working ? el('span', {class: 'badge live'}, 'working') : el('span', {class: 'muted'}, `idle ${ago(c.last)}`)));
-  });
-  tableIn(box, head, rows);
+  })];
+  keepButtons($('sessions'), () => tableIn(box, head, rows));
 }
 
 function renderRecent() {
@@ -1499,7 +1514,7 @@ $('peer-power').addEventListener('click', ev => {          // a peer's local mod
     {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(Object.assign({peer: name}, body))}));
 });
 $('alerts-more').addEventListener('click', () => { $('alerts').classList.toggle('open'); guard('alerts', renderAlerts); });
-$('runs').addEventListener('click', async ev => {            // pause or resume a run, or a whole project (runs.py)
+async function pauseClick(ev) {                             // pause or resume a run, or a whole project (runs.py)
   const b = ev.target.closest('button[data-pause]'); if (!b || b.disabled) return;
   const key = b.dataset.pause, want = b.dataset.want;
   pend['pause:' + key] = {want, at: Date.now()}; b.disabled = true; b.classList.add('busy'); b.textContent = want === 'pause' ? 'pausing' : 'resuming';
@@ -1510,7 +1525,8 @@ $('runs').addEventListener('click', async ev => {            // pause or resume 
   if (r && r.ok) say('pause:' + key, want === 'pause' ? `paused: ${j.words || 'request accepted'}` : (j.note || 'resumed: its requests go back into the queue'), j.note ? 'fail' : 'done', 8000);
   else { delete pend['pause:' + key]; say('pause:' + key, `nothing ${want === 'pause' ? 'paused' : 'resumed'}: ` + (j.error || (r ? 'HTTP ' + r.status : 'the gateway did not answer')), 'fail', 20000); }
   tickNow();
-});
+}
+for (const id of ['runs', 'sessions']) $(id).addEventListener('click', pauseClick);
 $('theme').addEventListener('click', () => {
   const cur = document.documentElement.getAttribute('data-theme') || 'auto', next = THEMES[(THEMES.indexOf(cur) + 1) % 3];
   applyTheme(next); try { localStorage.setItem('lm-theme', next); } catch (e) {}
