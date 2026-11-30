@@ -28,7 +28,7 @@ again, 39% of the tokens it was given.
 """
 import concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.error
 
-from . import llmshare, sessions
+from . import llmshare, runs, sessions
 
 RESULT_CAP, HISTORY_CAP = 8000, 80000                 # characters: one tool result, the whole conversation (~20k tokens)
 GREP_TIMEOUT = 20                                      # hard wall clock, enforced by a killable child process
@@ -82,6 +82,11 @@ def err_text(e):
         try: e._text = e.read().decode('utf-8', 'replace')[:400]
         except Exception: e._text = ''                   # not recorded: an error body that cannot be read is just empty
     return e._text
+
+
+def paused_run(e):
+    """Whether the hub answered that this request's run is paused (runs.pause): 503 starting "run paused"."""
+    return isinstance(e, urllib.error.HTTPError) and e.code == 503 and runs.PAUSED in err_text(e)
 
 
 def transient(e):
@@ -437,11 +442,13 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
             except Deferred: raise
             except Exception as e:                       # not recorded: a failed request is retried or raised to the job, whose log holds it
                 again, pause, _ = transient(e)
-                if not again or time.time() - t_first >= wait_down: raise
+                held = paused_run(e)                     # its run paused at the hub: it waits as long as the pause lasts
+                if held: t_first = time.time()
+                if not again or (not held and time.time() - t_first >= wait_down): raise   # after a pause, wait_down starts afresh
                 pause = pause or RETRY_WAITS[min(k, len(RETRY_WAITS) - 1)]; k += 1
                 usage['retries'] += 1
                 status = f'HTTP {e.code}' if isinstance(e, urllib.error.HTTPError) else 'connection failed'
-                step(f'{status}: retry {k} in {pause} s')
+                step(f'run paused at the hub: asking again in {pause} s' if held else f'{status}: retry {k} in {pause} s')
                 time.sleep(pause)
         u = r.get('usage') or {}
         usage['prompt'] += u.get('prompt_tokens') or 0; usage['completion'] += u.get('completion_tokens') or 0

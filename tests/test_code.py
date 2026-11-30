@@ -455,8 +455,27 @@ def main():
           and "'started'" in page and "stat('items / hour'" in page and "stat('time / item'" in page and "stat('requests / item'" in page
           and "stat('tokens / item'" in page and "stat('answering on'" in page and "stat('failed'" in page and 'function paceSpark(s)' in page
           and "phaseBar(b, 'segbar')" in page and 'id="users"' not in page and 'id="run-tile"' not in page)
-        t('the instances and three charts share a row, the charts a quarter of the width each; recent requests, requests by project and sessions below',
-          '.row.a { grid-template-columns: minmax(0, 4fr) repeat(3, minmax(0, 3fr)); }' in page and '<section class="row c">' not in page)
+        head = page[page.find('<header>'):page.find('</header>')]
+        t("no row of its own for the alerts: they sit in the header's second row, between the window and the actions, the banner with them",
+          'class="hrow two"' in head and 'id="alerts"' in head and 'id="banner"' in head and head.find('id="range"') < head.find('id="alerts"') < head.find('id="power"')
+          and '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 2fr) minmax(0, 3fr) auto;' in page)
+        t("the Runs panel's title and hint share a line, and a run's figures take five columns, so its block is no taller than who sent it",
+          '<div class="card-head inline" id="runs-head">' in page and '.rstats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));' in page)
+        kp = page[page.find('<section class="kpis">'):page.find('</section>', page.find('<section class="kpis">'))]
+        t("a tile is two lines: its label, then its value with its detail beside it (the memory meter a hairline along its foot, the SoC chip beside both)",
+          kp.count('class="vrow"') == 6 and '<div class="foot" id="k-ans-f">' in kp and kp.find('id="k-ans"') < kp.find('id="k-ans-f"') < kp.find('Queued')
+          and 'class="meter edge"' in kp and kp.find('class="pkg"') < kp.find('SoC load'))
+        t('the charts row is the shorter one: the tables below get the height (more recent requests and sessions in view), with or without peers',
+          '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 2fr) minmax(0, 3fr) auto;' in page and '.wrap.peers {' not in page)
+        ra, rb = page.find('<section class="row a">'), page.find('<section class="row b">')
+        t('the four charts share the shorter row, a quarter of the width each; the lists below: the instances, recent requests, sessions',
+          '.row.a { grid-template-columns: repeat(4, minmax(0, 1fr)); }' in page and '<section class="row c">' not in page
+          and ra < page.find('<h2>Requests by project</h2>') < rb < page.find('id="models"') < page.find('<h2>Recent requests</h2>'))
+        t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a pause with no request now from its own line): '
+          'POST /hub/pause or /hub/resume with the opaque key, the button busy until the snapshot shows the change, the run marked paused with its requests finishing and held',
+          'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and 'JSON.stringify({key})' in page
+          and "pauseButton(u.pause_key, u.paused, 'run')" in page and "pauseButton(u.pause_key, u.paused, 'project')" in page and '(S.paused || [])' in page
+          and "el('span', {class: 'ptag'}, 'paused')" in page and 'held at the gateway' in page and "'runrow paused'" in page)
         t("each phase leads with its state in words (now, next, later, done), in a run's block",
           "const STATE = {running: 'now', waiting: 'next', later: 'later', done: 'done'}" in page and "el('i', {class: 'state'}, STATE[s])" in page
           and 'function phaseStates(ps)' in page and "tag('later'," in page and 'phaseWords(b)' in page)

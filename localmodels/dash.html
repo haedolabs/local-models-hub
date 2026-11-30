@@ -54,15 +54,19 @@ html { background: var(--plane); } body { background: transparent; }   /* the gr
 body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: var(--pcb);   /* a circuit board in the color (pcb.svg, */
   background: var(--brand); -webkit-mask: url("/pcb.svg") 0 0 / 640px repeat; mask: url("/pcb.svg") 0 0 / 640px repeat; }   /* tools/pcb.py, as a mask: one tile, no seam), faint */
 body { font: 13px/1.4 "Libre Franklin", system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; overflow: hidden; }
-.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto auto minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; padding: 10px 16px 8px; }
+.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 2fr) minmax(0, 3fr) auto; gap: 10px; padding: 10px 16px 8px; }
 @media (max-height: 700px), (max-width: 1100px) { body { overflow: auto; } .wrap { height: auto; grid-template-rows: none; } .card { min-height: 220px; } }
 @media (max-width: 700px) {
-  header { grid-template-columns: 1fr; } .h-status, .h-actions { justify-content: flex-start; }
+  .hrow.one, .hrow.two { grid-template-columns: 1fr; } .h-status, .h-actions { justify-content: flex-start; }
   .kpis { flex-wrap: wrap; } .kpis > .card { flex: 1 1 45%; }
   .row.a, .row.b, .row.c { grid-template-columns: 1fr; }
   .card .body { overflow: auto; } .wrap { padding: 8px; }
 }
-header { display: grid; grid-template-columns: minmax(0, auto) minmax(50%, 1fr); align-items: center; gap: 6px 20px; }   /* name | status, then view | actions: the status keeps half the row, the subtitle gives way first */
+header { display: flex; flex-direction: column; gap: 6px; }
+.hrow.one { display: grid; grid-template-columns: minmax(0, 1fr) minmax(50%, max-content); align-items: center; gap: 6px 20px; }   /* name | status: the status takes what its chips need (at least half the row), the subtitle gives way first */
+.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; }   /* view | alerts | actions: the alerts take the space between, no row of their own */
+.h-alerts { min-width: 0; } .h-alerts .alert, .h-alerts #banner { padding: 3px 12px; } .h-alerts .alert { margin-bottom: 4px; align-items: center; }
+.h-alerts .alert .ico { margin-top: 0; }
 .h-status, .h-actions, .h-view { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink-2); }
 .h-status, .h-actions { justify-content: flex-end; }
 .h-status { min-width: 0; } .h-status .chip { max-width: 100%; min-width: 0; }   /* a long status ends in an ellipsis, its whole text the tooltip */
@@ -107,16 +111,21 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .act-say .fading { opacity: 0; transition: opacity .8s; }
 @media (prefers-reduced-motion: reduce) { .btn.busy::after, .act-say .busy i { animation: none; } .act-say .fading { transition: none; } }
 #alerts:empty { display: none; }
-.kpis { display: flex; gap: 10px; }
-.kpis > .card { flex: 1 1 0; min-width: 0; }
-.kpis > .soc { flex-grow: 1.35; }            /* a chip and three lines: room for "m4pro GPU 100% CPU 100%" beside the chip at 1512 px */
+.kpis { display: flex; gap: 8px; }
+.kpis > .card { flex: 1 1 auto; min-width: 0; }   /* each tile as wide as its two lines need, the rest shared */
+.kpis > .soc { flex: 1 1 330px; }            /* the chip, then "GPU 100%  CPU 100%  m4pro GPU 100% CPU 100%": its size container gives it no content width, so a basis */
 /* Runs: a block per run (who sent it | its progress by phase | its work lately), the other clients on a line each */
-.runs { padding-bottom: 8px; }
+.runs { padding-bottom: 6px; }
+.card-head.inline > div { display: flex; align-items: baseline; gap: 12px; } .card-head.inline .hint { margin: 0 0 2px; min-width: 0; }   /* a wide card: its title and hint on one line */
 .runs .body { overflow: hidden; }
-.runrow { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(0, 4fr) minmax(0, 3.9fr); gap: 2px 22px; padding: 6px 0 4px; }
+.runrow { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 3.3fr) minmax(0, 4.8fr); gap: 2px 20px; padding: 4px 0 3px; }
 .runrow + .runrow, .runrow + .others { border-top: 1px solid var(--ring); }
 .rwho { min-width: 0; line-height: 1.45; }
-.rwho .rname { font-size: 15px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rwho .rname { font-size: 15px; color: var(--ink); display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rwho .rname .rn { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.btn.pz { flex: none; font-size: 11px; padding: 0 7px; line-height: 17px; }   /* pause / resume: an action, sized to the name beside it */
+.runrow.paused .rprog .segbar, .runrow.paused .spark { opacity: .45; }   /* a paused run: its progress dimmed, its words say so */
+.ptag { font: 500 10px/1 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .14em; color: var(--ink); box-shadow: 0 0 0 1px var(--pin); border-radius: 3px; padding: 2px 5px; margin-right: 7px; vertical-align: 1px; }
 .rwho .rname .dot { margin-right: 7px; }
 .rsub { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rsub .k, .stat .k { color: var(--muted); font: 500 10px/1.4 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .14em; margin-right: 6px; }
@@ -127,8 +136,9 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .rwhen { font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 1px 0 3px; }
 .rwhen .ink2 { color: var(--ink-2); }
 .rprog .phwords { font-size: 11.5px; }
-.rstats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px 16px; align-content: start; min-width: 0; }
+.rstats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px 12px; align-content: start; min-width: 0; }
 .stat { display: flex; flex-direction: column; min-width: 0; padding-left: 8px; box-shadow: inset 1px 0 0 var(--ring); }
+.stat .k { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .stat.wide { grid-column: span 2; }
 .stat .v { font-size: 13.5px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; line-height: 1.35; }
 .stat .v small { font-size: 11px; color: var(--ink-2); margin-left: 3px; }
 .spark-cell { grid-column: 1 / -1; }
@@ -140,9 +150,9 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
 .soc .socbody { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .soc .socnums { min-width: 0; flex: 1; }
-@container soc (max-width: 175px) { .soc .pkg { width: 40px; height: 40px; padding: 4px; } .soc .die { padding: 2px; gap: 2px; } }
+@container soc (max-width: 175px) { .soc .pkg { width: 34px; height: 34px; padding: 3px; } .soc .die { padding: 2px; gap: 2px; } }
 @container soc (max-width: 157px) { .soc .pkg { display: none; } }
-.pkg { flex: none; width: 56px; height: 56px; padding: 5px; border-radius: 3px;   /* the chip: fine pins on four sides, the die inside, in sapphire */
+.pkg { flex: none; width: 40px; height: 40px; padding: 4px; border-radius: 3px;   /* the chip: fine pins on four sides, the die inside, in sapphire */
   background:
     repeating-linear-gradient(90deg, var(--pin) 0 2px, transparent 2px 5px) top / 100% 3px no-repeat,
     repeating-linear-gradient(90deg, var(--pin) 0 2px, transparent 2px 5px) bottom / 100% 3px no-repeat,
@@ -159,8 +169,8 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 @keyframes breathe { 50% { filter: brightness(1.16); } }
 @media (prefers-reduced-motion: reduce) { .cores.gpu.busy i { animation: none; } }
 .row { display: grid; gap: 10px; min-height: 0; }
-.row.a { grid-template-columns: minmax(0, 4fr) repeat(3, minmax(0, 3fr)); }     /* the instances, then three charts side by side */
-.row.b { grid-template-columns: minmax(0, 5fr) minmax(0, 3fr) minmax(0, 4fr); }
+.row.a { grid-template-columns: repeat(4, minmax(0, 1fr)); }     /* the four charts side by side, in the shorter row */
+.row.b { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr) minmax(0, 4fr); }   /* the lists in the taller row: the instances, recent requests, sessions */
 .card { background: var(--surface); border-radius: 4px; box-shadow: 0 0 0 1px var(--ring); padding: 10px 14px 10px; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
 .card h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; margin: 0; flex: none;
            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* small tracked capitals */
@@ -169,12 +179,15 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .card-head > div { min-width: 0; flex: 1 1 auto; }                   /* the title and hint give way; the table button stays */
 .card-head > .btn { flex: none; }
 .card .body { flex: 1 1 auto; min-height: 0; overflow: hidden; }
-.tile { padding: 8px 12px; }
+.tile { padding: 6px 12px; }
 .tile .label { color: var(--muted); font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; white-space: nowrap; }
-.tile .value { font-size: 22px; font-weight: 400; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* one line, always */
+.tile .value { font-size: 20px; font-weight: 400; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* one line, always */
 .tile .minor { color: var(--ink-2); font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile .value small { font-size: 12px; font-weight: 400; color: var(--ink-2); margin-left: 4px; }
 .tile .foot { color: var(--muted); font-size: 11px; min-height: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .vrow { display: flex; align-items: baseline; gap: 8px; min-width: 0; }   /* a tile is two lines: its label, then its value with its detail beside it */
+.tile .vrow .value { flex: none; max-width: 100%; } .tile .vrow .minor { flex: none; } .tile .vrow .foot { flex: 1 1 auto; min-width: 0; min-height: 0; }
+.tile .meter.edge { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; margin: 0; border-radius: 0; }   /* memory: a hairline along the tile's foot */
 .meter { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 6px; }
 .meter > div { height: 100%; border-radius: 3px; background: var(--s1); }
 .legend { display: flex; flex-wrap: wrap; gap: 3px 12px; color: var(--ink-2); font-size: 11px; margin: 0 0 4px; flex: none; }
@@ -205,7 +218,6 @@ svg text { font: 11px "Libre Franklin", system-ui, -apple-system, "Segoe UI", sa
 #models-body.cols { column-count: 2; column-gap: 24px; }        /* more models still: one-line models in two columns */
 #models-body.cols .fam { break-inside: avoid; }
 .copy .nm { color: var(--ink-2); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@media (min-height: 701px) and (min-width: 1101px) { .wrap.peers { grid-template-rows: auto auto auto auto minmax(0, 1.3fr) minmax(0, 1fr) auto; } }
 .slots { display: flex; align-items: flex-end; gap: calc(3px * var(--mk, 1)); min-width: 0; }   /* the modules share the row's free width */
 #models-body.compact .slots { display: inline-flex; }
 #models-body.compact .slot { flex: none; width: calc(30px * var(--mk, 1)); }
@@ -315,43 +327,40 @@ footer b { color: var(--ink-2); font-weight: 500; }
 <body>
 <div class="wrap">
   <header>
-    <div class="title"><h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="7 -69 1491 72" role="img" aria-label="__HUB_NAME__"><title>__HUB_NAME__</title><path class="a" fill="currentColor" d="M90.5 -15.2L35.4 -15.2L35.4 -66.8L8.4 -66.8L8.4 0L90.5 0ZM146.9 -67.9C123.6 -67.9 102.9 -58.5 102.9 -33.4C102.9 -8.3 123.6 1.1 146.9 1.1C170.2 1.1 189.8 -8.3 189.8 -33.4C189.8 -58.5 170.2 -67.9 146.9 -67.9ZM146.9 -14.3C136.9 -14.3 131.7 -19.7 131.7 -30.4L131.7 -36.4C131.7 -47.1 136.9 -52.5 146.9 -52.5C157 -52.5 162.2 -47 162.2 -36.4L162.2 -30.4C162.2 -19.8 157 -14.3 146.9 -14.3ZM234.7 -33.4C234.7 -46.4 241.3 -52.7 253.3 -52.7C263.5 -52.7 271.6 -49.3 277.1 -45L289 -61.2C280.8 -65.7 266.8 -67.9 251 -67.9C224.7 -67.9 206 -55.3 206 -33.4C206 -11.8 224.3 1.1 250 1.1C265.8 1.1 281.9 -1.1 290.1 -5.6L278.2 -21.8C272.7 -17.5 263.2 -14.1 253 -14.1C241.3 -14.1 234.7 -20.1 234.7 -33.4ZM325.3 0L328.6 -7.6L356 -7.6L359.2 0L386 0L357.6 -66.8L330.6 -66.8L300.9 0ZM342.4 -39.4L342.8 -39.4L349.9 -22.4L335 -22.4ZM482.5 -15.2L427.4 -15.2L427.4 -66.8L400.4 -66.8L400.4 0L482.5 0ZM609.7 -66.8L594.4 -36.2L579.3 -66.8L536.5 -66.8L536.5 0L559 0L559 -47.4L583.5 0L600.5 0L623.7 -46.7L623.7 0L650.7 0L650.7 -66.8ZM713.1 -67.9C689.8 -67.9 669.1 -58.5 669.1 -33.4C669.1 -8.3 689.8 1.1 713.1 1.1C736.4 1.1 756 -8.3 756 -33.4C756 -58.5 736.4 -67.9 713.1 -67.9ZM713.1 -14.3C703.1 -14.3 697.9 -19.7 697.9 -30.4L697.9 -36.4C697.9 -47.1 703.1 -52.5 713.1 -52.5C723.2 -52.5 728.4 -47 728.4 -36.4L728.4 -30.4C728.4 -19.8 723.2 -14.3 713.1 -14.3ZM821.3 0C841.6 0 858.6 -13.6 858.6 -33.4C858.6 -53.2 841.9 -66.8 821.6 -66.8L774.5 -66.8L774.5 0ZM815.2 -51.6C823.8 -51.6 829.9 -44 829.9 -33.4C829.9 -22.8 823.8 -15.2 815.6 -15.2L801.5 -15.2L801.5 -51.6ZM959.1 -15.2L904 -15.2L904 -26.3L943.5 -26.3L943.5 -41.3L904 -41.3L904 -51.6L958.4 -51.6L958.4 -66.8L877 -66.8L877 0L959.1 0ZM1058.6 -15.2L1003.5 -15.2L1003.5 -66.8L976.5 -66.8L976.5 0L1058.6 0ZM1075.6 -45.4C1075.6 -31.3 1087.1 -24 1109.5 -24L1120.7 -24C1125.6 -24 1127.7 -21.9 1127.7 -19.4C1127.7 -16.3 1125.5 -14.6 1119.2 -14.6L1109.6 -14.6C1097.5 -14.6 1089.1 -17 1082.2 -21.4L1072.7 -5.3C1083.9 -1.1 1095.8 1 1107.2 1L1122.8 1C1143.6 1 1153.4 -9.4 1153.4 -22.1C1153.4 -34.8 1144.7 -44 1127.6 -44L1107 -44C1102.8 -44 1100.5 -45.3 1100.5 -48.1C1100.5 -51 1102.8 -52.3 1107.6 -52.3L1116.7 -52.3C1126 -52.3 1134.4 -50.8 1141.4 -47.8L1148.9 -62.3C1142.9 -65.5 1130.9 -67.8 1119.4 -67.8L1104.7 -67.8C1086.8 -67.8 1075.6 -58.5 1075.6 -45.4Z"/><path class="h" fill="#0f52ba" style="fill: var(--brand)" d="M1208.5 -66.8L1208.5 0L1235.5 0L1235.5 -26.3L1265.1 -26.3L1265.1 0L1292.1 0L1292.1 -66.8L1265.1 -66.8L1265.1 -41.3L1235.5 -41.3L1235.5 -66.8ZM1310.6 -33.4C1310.6 -7.2 1330.6 1.1 1352.7 1.1C1374.8 1.1 1393.7 -7.2 1393.7 -33.4L1393.7 -66.8L1367.9 -66.8L1367.9 -30.4C1367.9 -19.8 1362.8 -14.3 1352.7 -14.3C1342.7 -14.3 1337.6 -19.7 1337.6 -30.4L1337.6 -66.8L1310.6 -66.8ZM1496.3 -16.9C1496.3 -24.8 1490.2 -31.2 1478.7 -33.4L1478.7 -33.8C1489 -36 1493.8 -42.8 1493.8 -49.9C1493.8 -61.8 1482.5 -66.8 1464.5 -66.8L1412.2 -66.8L1412.2 0L1467 0C1485.5 0 1496.3 -5.2 1496.3 -16.9ZM1465.1 -46.5C1465.1 -43.6 1462.9 -41.3 1458.2 -41.3L1439.2 -41.3L1439.2 -51.6L1457.8 -51.6C1463 -51.6 1465.1 -49.4 1465.1 -46.5ZM1467.6 -20.8C1467.6 -17.9 1465.5 -15.2 1460.3 -15.2L1439.2 -15.2L1439.2 -26.3L1460.4 -26.3C1465.5 -26.3 1467.6 -23.5 1467.6 -20.8Z"/></svg></h1><span class="sub">LM Studio gateway: clients, instances, slots and peers on this Mac</span></div>
-    <div class="h-status"><span class="chip" id="chip-door"><i></i><span>gateway</span></span><span class="chip" id="chip-lm"><i></i><span>LM Studio</span></span><span class="chip" id="chip-peers" style="display:none"><i></i><span></span></span><span class="chip" id="chip-maint" style="display:none"><i></i><span></span></span><span id="ext-chips" style="display:contents"></span></div>
-    <div class="h-view"><span>Window:</span>
+    <div class="hrow one"><div class="title"><h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="7 -69 1491 72" role="img" aria-label="__HUB_NAME__"><title>__HUB_NAME__</title><path class="a" fill="currentColor" d="M90.5 -15.2L35.4 -15.2L35.4 -66.8L8.4 -66.8L8.4 0L90.5 0ZM146.9 -67.9C123.6 -67.9 102.9 -58.5 102.9 -33.4C102.9 -8.3 123.6 1.1 146.9 1.1C170.2 1.1 189.8 -8.3 189.8 -33.4C189.8 -58.5 170.2 -67.9 146.9 -67.9ZM146.9 -14.3C136.9 -14.3 131.7 -19.7 131.7 -30.4L131.7 -36.4C131.7 -47.1 136.9 -52.5 146.9 -52.5C157 -52.5 162.2 -47 162.2 -36.4L162.2 -30.4C162.2 -19.8 157 -14.3 146.9 -14.3ZM234.7 -33.4C234.7 -46.4 241.3 -52.7 253.3 -52.7C263.5 -52.7 271.6 -49.3 277.1 -45L289 -61.2C280.8 -65.7 266.8 -67.9 251 -67.9C224.7 -67.9 206 -55.3 206 -33.4C206 -11.8 224.3 1.1 250 1.1C265.8 1.1 281.9 -1.1 290.1 -5.6L278.2 -21.8C272.7 -17.5 263.2 -14.1 253 -14.1C241.3 -14.1 234.7 -20.1 234.7 -33.4ZM325.3 0L328.6 -7.6L356 -7.6L359.2 0L386 0L357.6 -66.8L330.6 -66.8L300.9 0ZM342.4 -39.4L342.8 -39.4L349.9 -22.4L335 -22.4ZM482.5 -15.2L427.4 -15.2L427.4 -66.8L400.4 -66.8L400.4 0L482.5 0ZM609.7 -66.8L594.4 -36.2L579.3 -66.8L536.5 -66.8L536.5 0L559 0L559 -47.4L583.5 0L600.5 0L623.7 -46.7L623.7 0L650.7 0L650.7 -66.8ZM713.1 -67.9C689.8 -67.9 669.1 -58.5 669.1 -33.4C669.1 -8.3 689.8 1.1 713.1 1.1C736.4 1.1 756 -8.3 756 -33.4C756 -58.5 736.4 -67.9 713.1 -67.9ZM713.1 -14.3C703.1 -14.3 697.9 -19.7 697.9 -30.4L697.9 -36.4C697.9 -47.1 703.1 -52.5 713.1 -52.5C723.2 -52.5 728.4 -47 728.4 -36.4L728.4 -30.4C728.4 -19.8 723.2 -14.3 713.1 -14.3ZM821.3 0C841.6 0 858.6 -13.6 858.6 -33.4C858.6 -53.2 841.9 -66.8 821.6 -66.8L774.5 -66.8L774.5 0ZM815.2 -51.6C823.8 -51.6 829.9 -44 829.9 -33.4C829.9 -22.8 823.8 -15.2 815.6 -15.2L801.5 -15.2L801.5 -51.6ZM959.1 -15.2L904 -15.2L904 -26.3L943.5 -26.3L943.5 -41.3L904 -41.3L904 -51.6L958.4 -51.6L958.4 -66.8L877 -66.8L877 0L959.1 0ZM1058.6 -15.2L1003.5 -15.2L1003.5 -66.8L976.5 -66.8L976.5 0L1058.6 0ZM1075.6 -45.4C1075.6 -31.3 1087.1 -24 1109.5 -24L1120.7 -24C1125.6 -24 1127.7 -21.9 1127.7 -19.4C1127.7 -16.3 1125.5 -14.6 1119.2 -14.6L1109.6 -14.6C1097.5 -14.6 1089.1 -17 1082.2 -21.4L1072.7 -5.3C1083.9 -1.1 1095.8 1 1107.2 1L1122.8 1C1143.6 1 1153.4 -9.4 1153.4 -22.1C1153.4 -34.8 1144.7 -44 1127.6 -44L1107 -44C1102.8 -44 1100.5 -45.3 1100.5 -48.1C1100.5 -51 1102.8 -52.3 1107.6 -52.3L1116.7 -52.3C1126 -52.3 1134.4 -50.8 1141.4 -47.8L1148.9 -62.3C1142.9 -65.5 1130.9 -67.8 1119.4 -67.8L1104.7 -67.8C1086.8 -67.8 1075.6 -58.5 1075.6 -45.4Z"/><path class="h" fill="#0f52ba" style="fill: var(--brand)" d="M1208.5 -66.8L1208.5 0L1235.5 0L1235.5 -26.3L1265.1 -26.3L1265.1 0L1292.1 0L1292.1 -66.8L1265.1 -66.8L1265.1 -41.3L1235.5 -41.3L1235.5 -66.8ZM1310.6 -33.4C1310.6 -7.2 1330.6 1.1 1352.7 1.1C1374.8 1.1 1393.7 -7.2 1393.7 -33.4L1393.7 -66.8L1367.9 -66.8L1367.9 -30.4C1367.9 -19.8 1362.8 -14.3 1352.7 -14.3C1342.7 -14.3 1337.6 -19.7 1337.6 -30.4L1337.6 -66.8L1310.6 -66.8ZM1496.3 -16.9C1496.3 -24.8 1490.2 -31.2 1478.7 -33.4L1478.7 -33.8C1489 -36 1493.8 -42.8 1493.8 -49.9C1493.8 -61.8 1482.5 -66.8 1464.5 -66.8L1412.2 -66.8L1412.2 0L1467 0C1485.5 0 1496.3 -5.2 1496.3 -16.9ZM1465.1 -46.5C1465.1 -43.6 1462.9 -41.3 1458.2 -41.3L1439.2 -41.3L1439.2 -51.6L1457.8 -51.6C1463 -51.6 1465.1 -49.4 1465.1 -46.5ZM1467.6 -20.8C1467.6 -17.9 1465.5 -15.2 1460.3 -15.2L1439.2 -15.2L1439.2 -26.3L1460.4 -26.3C1465.5 -26.3 1467.6 -23.5 1467.6 -20.8Z"/></svg></h1><span class="sub">LM Studio gateway: clients, instances, slots and peers on this Mac</span></div>
+    <div class="h-status"><span class="chip" id="chip-door"><i></i><span>gateway</span></span><span class="chip" id="chip-lm"><i></i><span>LM Studio</span></span><span class="chip" id="chip-peers" style="display:none"><i></i><span></span></span><span class="chip" id="chip-maint" style="display:none"><i></i><span></span></span><span id="ext-chips" style="display:contents"></span></div></div>
+    <div class="hrow two"><div class="h-view"><span>Window:</span>
       <div class="seg" id="range"><button data-m="15">15 min</button><button data-m="60" aria-pressed="true">hour</button><button data-m="360">6 h</button><button data-m="1440">24 h</button></div></div>
-    <div class="h-actions"><span class="act-say" id="act-say" role="status" aria-live="polite"></span><button class="btn" id="poll-now" style="display:none" title="Poll every peer now (POST /hub/link): a peer back on its link shows at once">poll now</button><button class="btn act" id="power" style="display:none"></button><button class="btn act" id="peers-only" style="display:none" title="Switch this Mac's local models off and send every request to the peers (POST /hub/off {&quot;peers&quot;: true}): its instances are unloaded once the requests on them finish, nothing is cut, and a request no peer can take gets 503 until turned on">peers only</button><span id="peer-power" style="display:contents"></span></div>
+    <div class="h-alerts"><div id="banner"><b>Gateway unreachable.</b> <span class="ink2">Start it with <code>localmodels start</code>; this page reconnects automatically.</span></div><div id="alerts"></div></div>
+    <div class="h-actions"><span class="act-say" id="act-say" role="status" aria-live="polite"></span><button class="btn" id="poll-now" style="display:none" title="Poll every peer now (POST /hub/link): a peer back on its link shows at once">poll now</button><button class="btn act" id="power" style="display:none"></button><button class="btn act" id="peers-only" style="display:none" title="Switch this Mac's local models off and send every request to the peers (POST /hub/off {&quot;peers&quot;: true}): its instances are unloaded once the requests on them finish, nothing is cut, and a request no peer can take gets 503 until turned on">peers only</button><span id="peer-power" style="display:contents"></span></div></div>
   </header>
-  <div>
-    <div id="banner"><b>Gateway unreachable.</b> <span class="ink2">Start it with <code>localmodels start</code>; this page reconnects automatically.</span></div>
-    <div id="alerts"></div>
-  </div>
 
   <section class="kpis">
-    <div class="card tile"><div class="label">Active requests</div><div class="value" id="k-ans">–</div><div class="foot" id="k-ans-f"></div></div>
-    <div class="card tile"><div class="label">Queued</div><div class="value" id="k-wait">–</div><div class="foot" id="k-wait-f"></div></div>
-    <div class="card tile"><div class="label">Throughput</div><div class="value" id="k-tok">–</div><div class="foot" id="k-tok-f">tokens/s, last minute</div></div>
-    <div class="card tile"><div class="label">Requests</div><div class="value" id="k-req">–</div><div class="foot" id="k-req-f"></div></div>
-    <div class="card tile"><div class="label">Memory used</div><div class="value" id="k-mem">–</div><div class="meter"><div id="k-mem-m" style="width:0"></div></div><div class="foot" id="k-mem-f" style="margin-top:4px"></div></div>
-    <div class="card tile soc" id="soc-tile"><div class="label">SoC load</div><div class="socbody"><div class="pkg"><div class="die"><div class="cores cpu" id="k-soc-cpu"></div><div class="cores gpu" id="k-soc-gpu"></div></div></div><div class="socnums"><div class="value" id="k-soc">–</div><div class="minor" id="k-soc-c"></div><div class="foot" id="k-soc-f"></div></div></div></div>
+    <div class="card tile"><div class="label">Active requests</div><div class="vrow"><div class="value" id="k-ans">–</div><div class="foot" id="k-ans-f"></div></div></div>
+    <div class="card tile"><div class="label">Queued</div><div class="vrow"><div class="value" id="k-wait">–</div><div class="foot" id="k-wait-f"></div></div></div>
+    <div class="card tile"><div class="label">Throughput</div><div class="vrow"><div class="value" id="k-tok">–</div><div class="foot" id="k-tok-f">tokens/s, last minute</div></div></div>
+    <div class="card tile"><div class="label">Requests</div><div class="vrow"><div class="value" id="k-req">–</div><div class="foot" id="k-req-f"></div></div></div>
+    <div class="card tile"><div class="label">Memory used</div><div class="vrow"><div class="value" id="k-mem">–</div><div class="foot" id="k-mem-f"></div></div><div class="meter edge"><div id="k-mem-m" style="width:0"></div></div></div>
+    <div class="card tile soc" id="soc-tile"><div class="socbody"><div class="pkg"><div class="die"><div class="cores cpu" id="k-soc-cpu"></div><div class="cores gpu" id="k-soc-gpu"></div></div></div><div class="socnums"><div class="label">SoC load</div><div class="vrow"><div class="value" id="k-soc">–</div><div class="minor" id="k-soc-c"></div><div class="foot" id="k-soc-f"></div></div></div></div></div>
   </section>
 
-  <section class="card runs" id="runs-card"><div class="card-head"><div><h2>Runs</h2><div class="hint" id="runs-hint">programs using the models now</div></div></div>
+  <section class="card runs" id="runs-card"><div class="card-head inline" id="runs-head"><div><h2>Runs</h2><div class="hint" id="runs-hint">programs using the models now</div></div></div>
     <div class="body" id="runs"></div></section>
 
   <section class="row a">
-    <article class="card" id="models"><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
     <article class="card"><div class="card-head"><div><h2>Concurrent requests</h2><div class="hint" id="ans-hint">by project; dashed line: slots across loaded instances; right edge: now</div></div><button class="btn" data-table="ans">table</button></div>
       <div class="legend" id="ans-legend"></div><div class="chart" id="ans"></div></article>
     <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering (estimated)</div></div><button class="btn" data-table="tok">table</button></div>
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
     <article class="card"><div class="card-head"><div><h2>Memory used</h2><div class="hint" id="mem-hint">sampled every 15 s</div></div><button class="btn" data-table="mem">table</button></div>
       <div class="legend" id="mem-legend"></div><div class="chart" id="mem"></div></article>
+    <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
+      <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
   </section>
 
   <section class="row b">
+    <article class="card" id="models"><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
     <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
-    <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
-      <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
     <article class="card"><h2>Coding sessions</h2><div class="hint" id="session-counts">Claude Code and OpenCode · last 3 h, newest first</div><div class="body" id="sessions"></div></article>
   </section>
 
@@ -1065,8 +1074,24 @@ function dayClock(t) {              // a time behind: the clock today, else its 
   return d.toDateString() === new Date().toDateString() ? clock(t) : d.toLocaleDateString([], {weekday: 'short'}) + ' ' + clock(t);
 }
 
-function stat(k, v, title, small) {  // one figure of a run's work: a tracked label over its value
-  return el('div', {class: 'stat', title: title || ''}, el('span', {class: 'k'}, k), el('span', {class: 'v'}, v, small ? el('small', {}, small) : ''));
+function stat(k, v, title, small, wide) {  // one figure of a run's work: a tracked label over its value; a wide one takes two columns
+  return el('div', {class: wide ? 'stat wide' : 'stat', title: title || ''}, el('span', {class: 'k'}, k), el('span', {class: 'v'}, v, small ? el('small', {}, small) : ''));
+}
+
+const el2 = (words, n) => n ? words : '';   // words only when the count is not zero
+
+function pauseButton(key, paused, what) {   // pause or resume a run (or a project) at the gateway; busy until the snapshot shows it
+  if (paused && paused.key) key = paused.key;             // resume the pause that holds it: the run's own, or its project's
+  if (!key) return '';
+  const p = pend['pause:' + key], want = paused ? 'resume' : 'pause';
+  const busy = p && (p.want === 'pause') !== !!paused && Date.now() - p.at < SEEN_WITHIN;
+  if (p && !busy) delete pend['pause:' + key];
+  const b = el('button', {class: 'btn act pz' + (busy ? ' busy' : ''), 'data-pause': key, 'data-want': busy ? p.want : want,
+    title: paused ? `Resume this ${what} (POST /hub/resume): its requests held at the gateway go back into the queue`
+      : `Pause this ${what} at the gateway (POST /hub/pause): its requests answering now finish, nothing is cut; the rest wait out of the queue until resumed`},
+    busy ? (p.want === 'pause' ? 'pausing' : 'resuming') : want);
+  if (busy) b.disabled = true;
+  return b;
 }
 
 function runBlock(u) {             // a run: who sent it | how far it is, by phase, and when it is done | its work over the last hour
@@ -1076,7 +1101,7 @@ function runBlock(u) {             // a run: who sent it | how far it is, by pha
   const per = (v, f) => v == null ? '–' : f(v), agents = b.now || [];
   const where = Object.entries(s.where || {}).map(([h, n]) => `${h} ${n}`).join(' · ');
   const who = el('div', {class: 'rwho'},
-    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
+    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn'}, u.project), pauseButton(u.pause_key, u.paused, 'run')),
     el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`),
     el('div', {class: 'rsub', title: typeof u.pid === 'number' ? `process ${u.pid}` : ''}, el('span', {class: 'k'}, 'sent by'),
       (u.app || 'a program') + (typeof u.pid === 'number' ? ` · pid ${u.pid}` : '')),
@@ -1086,7 +1111,9 @@ function runBlock(u) {             // a run: who sent it | how far it is, by pha
     phaseBar(b, 'segbar'),
     el('div', {class: 'rnums'}, el('span', {class: 'big'}, b.done.toLocaleString()), `of ${b.total.toLocaleString()} items · ${pct}%`
       + ((b.phases || []).length > 1 ? ` · ${b.phases.length} phases` : '')),
-    el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`
+    u.paused ? el('div', {class: 'rwhen', title: u.paused.why || ''}, el('span', {class: 'ptag'}, 'paused'), `since ${clock(u.paused.at)}`
+      + (u.paused.scope === 'project' ? ' (the whole project)' : '') + el2(` · ${u.answering} finishing`, u.answering) + el2(` · ${u.held} held at the gateway`, u.held))
+    : el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`
       + (total ? ` · ~${span(total)} in all` : ''))) : when, clashBadge(fin)),
     phaseWords(b) || '');
   const stats = el('div', {class: 'rstats'},
@@ -1098,12 +1125,12 @@ function runBlock(u) {             // a run: who sent it | how far it is, by pha
     stat('per request', per(s.median_s, span), `median time an answered request took from its slot to its end, over ${lately}; queued before it: ${span(s.median_wait || 0)}`,
       s.median_wait >= 1 ? `+ ${span(s.median_wait)} queued` : ''),
     stat('in flight', `${s.answering || 0}`, 'its requests answering now, and those in the admission queue', s.queued ? `+ ${s.queued} queued` : ''),
-    stat('answering on', where || '–', 'its requests answering now, by Mac'),
+    stat('answering on', where || '–', 'its requests answering now, by Mac', '', true),
     stat('failed', `${s.failed || 0}`, `requests refused or failed (HTTP 4xx, 5xx) in ${lately}; a client that left is not counted`,
       s.failed ? Object.entries(s.failed_by || {}).map(([c, n]) => `${n}× ${c}`).join(', ') : ''));
   if (agents.length) stats.append(stat('agents', `${agents.length}`, agents.map(j => `${j.job}${j.step ? ' · ' + j.step : ''}`).join('\n'), 'at work'));
   if ((s.pace || []).some(v => v > 0)) stats.append(paceSpark(s));
-  return el('div', {class: 'runrow'}, who, prog, stats);
+  return el('div', {class: u.paused ? 'runrow paused' : 'runrow'}, who, prog, stats);
 }
 
 function paceSpark(s) {            // the items a run finished in each twelfth of the last hour, as bars, the newest at the right (still under way)
@@ -1122,14 +1149,23 @@ function renderRuns() {            // every program using the models: a block pe
   const runs = us.filter(u => u.batch && u.batch.total).sort((a, b) => end(b) - end(a)), rest = us.filter(u => !(u.batch && u.batch.total));
   const out = runs.map(runBlock);
   const line = (u) => el('div', {class: 'oth', title: [u.title, u.step].filter(Boolean).join(' · ')},
-    el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('b', {}, u.project), ' · ',
+    pauseButton(u.pause_key, u.paused, 'project'), ' ',
+    el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('b', {}, u.project), ' · ', u.paused ? el('span', {class: 'ptag'}, 'paused') : '',
     [kindWords(u.kind), u.app !== u.project ? u.app : '', u.answering ? `${u.answering} active` : '', u.waiting ? `${u.waiting} queued` : '',
      u.direct ? `${u.direct} connected straight to LM Studio (bypasses the gateway)` : '', !u.answering && !u.waiting && !u.direct ? 'idle (lease held)' : '',
      u.step ? `step: ${u.step}` : '', u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : ''].filter(Boolean).join(' · '));
-  if (rest.length || subs.length) out.push(el('div', {class: 'others'}, ...rest.map(line),
+  const keys = new Set(us.flatMap(u => [u.pause_key, u.paused && u.paused.key]).filter(Boolean));
+  const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
+  if (rest.length || subs.length || idle.length) out.push(el('div', {class: 'others'}, ...rest.map(line),
+    ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
+      el('b', {}, p.project), p.run ? ` · ${p.run}` : ' · every request', ` · since ${clock(p.at)} · no request of it now`)),
     ...subs.map(b => el('div', {class: 'oth'}, el('b', {}, b.project), ` · submitted batch · ${b.state} · ${b.done} of ${b.total} done`
       + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : '')))));
   if (!out.length) out.push(el('div', {class: 'empty'}, 'No program is using the models.'));
+  const sig = x => [x.dataset.pause, x.dataset.want, x.className, x.disabled].join('|');   // a button the redraw would replace:
+  const old = new Map([...box.querySelectorAll('button[data-pause]')].map(x => [sig(x), x]));   // the same node stays, so a press
+  for (const o of out) for (const x of o.querySelectorAll ? o.querySelectorAll('button[data-pause]') : []) {   // that spans a redraw is
+    const keep = old.get(sig(x)); if (keep) { x.replaceWith(keep); old.delete(sig(x)); } }                    // still one click
   box.replaceChildren(...out);
   $('runs-hint').textContent = runs.length ? `who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate`
     + (rest.length ? ` · ${rest.length} other client${rest.length === 1 ? '' : 's'}` : '') : 'programs using the models now (and for 2 min after)';
@@ -1436,6 +1472,18 @@ $('peer-power').addEventListener('click', ev => {          // a peer's local mod
   const name = b.dataset.peer, on = b.dataset.off === '1';
   powerSwitch(b, 'peer:' + name, name, body => fetch(on ? '/hub/link/on' : '/hub/link/off',
     {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(Object.assign({peer: name}, body))}));
+});
+$('runs').addEventListener('click', async ev => {            // pause or resume a run, or a whole project (runs.py)
+  const b = ev.target.closest('button[data-pause]'); if (!b || b.disabled) return;
+  const key = b.dataset.pause, want = b.dataset.want;
+  pend['pause:' + key] = {want, at: Date.now()}; b.disabled = true; b.classList.add('busy'); b.textContent = want === 'pause' ? 'pausing' : 'resuming';
+  say('pause:' + key, `${want === 'pause' ? 'pausing' : 'resuming'}: sending`, 'busy');
+  let r = null;
+  try { r = await fetch('/hub/' + want, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key})}); } catch (e) { r = null; }
+  const j = r ? await r.json().catch(() => ({})) : {};
+  if (r && r.ok) say('pause:' + key, want === 'pause' ? `paused: ${j.words || 'request accepted'}` : (j.note || 'resumed: its requests go back into the queue'), j.note ? 'fail' : 'done', 8000);
+  else { delete pend['pause:' + key]; say('pause:' + key, `nothing ${want === 'pause' ? 'paused' : 'resumed'}: ` + (j.error || (r ? 'HTTP ' + r.status : 'the gateway did not answer')), 'fail', 20000); }
+  tickNow();
 });
 $('theme').addEventListener('click', () => {
   const cur = document.documentElement.getAttribute('data-theme') || 'auto', next = THEMES[(THEMES.indexOf(cur) + 1) % 3];

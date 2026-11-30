@@ -24,6 +24,12 @@
                                  lease refuses it: this Mac's instances are unloaded once the requests on them finish.
                                  Peers are asked to load missing embedding families they already have on disk
   localmodels on                 switch them on again: the families loaded when switched off are loaded (all replicas)
+  localmodels pause [<project> [<run>]] [--why reason]   pause a run (the name its requests send as X-Run), or every
+                                 request of a project: requests already answering finish; the rest wait at the gateway, out
+                                 of the queue, until resumed (a program whose own budget, X-Timeout, runs out first gets
+                                 503 "run paused" with Retry-After; the hub's agents wait as long as the pause lasts).
+                                 No arguments: the pauses in force. The dashboard's Runs panel has the same buttons
+  localmodels resume <project> [<run>]   resume it; a project resumes every run of it
   localmodels app install | uninstall   the menu-bar app: built here from app/ with the Command Line Tools' swiftc, signed
                                  ad hoc, in ~/Applications (state icon, on/off per host, two notifications, and a section
                                  for each extension)
@@ -234,7 +240,12 @@ def status():
         who = f" · {client}" if client else ''
         if r.get('title'): who += f": {r['title']}"
         print(f"  {r['project']}: {dash.kind_words(r)} on {', '.join(dash.short(m) for m in r['models']) or '?'} · {state} · {'started' if (r.get('batch') or r.get('job') or {}).get('started') else 'since'} {ago(r['since'])}"
-              + (track_words('run', b) if b.get('phases') else (track_words('run', b) if b.get('total') else '') + track_words('phase', r.get('job'))) + (f" · {r['step']}" if r.get('step') and not b.get('total') and not r.get('job') else '') + who)
+              + (track_words('run', b) if b.get('phases') else (track_words('run', b) if b.get('total') else '') + track_words('phase', r.get('job'))) + (f" · {r['step']}" if r.get('step') and not b.get('total') and not r.get('job') else '') + dash.pause_note(r) + who)
+    from . import names, runs
+    shown = {(r.get('paused') or {}).get('key') for r in users}
+    for p in runs.pauses():                                  # a pause whose run is not using the models now still holds its next request
+        if runs.pause_key(p['project'], p.get('run')) not in shown:
+            print(f"paused: {names.pause_words(p)} · no request of it now (localmodels resume {p['project']}{' ' + p['run'] if p.get('run') else ''})")
     for b in batches.overview():
         print(f"batch: {b['project']} · {b['state']} · {b['done']} of {b['total']} done, {b['failed']} failed" + (f" · {b['reason']}" if b['reason'] else ''))
     for source, group in sessions.by_source(cs).items():
@@ -1319,6 +1330,34 @@ def off_cmd(a):
     return 0 if off.get('unloaded') and not rows else 1
 
 
+def pause_cmd(verb, a):
+    """localmodels pause [<project> [<run>]] [--why reason] | resume <project> [<run>]: the record the gateway reads (runs.py),
+    written here, so it works with the gateway down too."""
+    from . import names, runs
+    why = a[a.index('--why') + 1] if '--why' in a and a.index('--why') + 1 < len(a) else ''
+    words = [x for i, x in enumerate(a) if not x.startswith('--') and not (i and a[i - 1] == '--why')]
+    if not words:
+        if verb == 'resume': print('localmodels resume <project> [<run>]  (localmodels pause lists the pauses)'); return 2
+        ps = runs.pauses()
+        if not ps: print('no run is paused'); return 0
+        for p in ps: print(f"paused: {names.pause_words(p)}" + (f" ({p['why']})" if p.get('why') else ''))
+        return 0
+    if len(words) > 2: print(f'localmodels {verb} <project> [<run>]: a run name with spaces goes in quotes'); return 2
+    project, run = words[0], words[1] if len(words) > 1 else None
+    if verb == 'pause':
+        try: rec, new = runs.pause(project, run, why)
+        except ValueError as e: print(e); return 2
+        print(('paused: ' if new else 'already paused: ') + names.pause_words(rec)
+              + '. Requests answering now finish; the rest wait at the gateway until: localmodels resume ' + project + (f' {run}' if run else ''))
+        return 0
+    gone = runs.resume(project, run)
+    still = runs.paused_for(project, run)
+    if gone: print('resumed: ' + '; '.join(names.pause_words(p) for p in gone))
+    if still: print(f'still paused: {names.pause_words(still)} (localmodels resume {project})'); return 1
+    if not gone: print(f"not paused: {project}{' · ' + run if run else ''}"); return 1
+    return 0
+
+
 def on_cmd():
     from . import maint, models
     for line in models.switch_on(): print(line)
@@ -2056,7 +2095,7 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'errors': (('--minutes',), ('--trace',)), 'ask': (('--dir', '--schema', '--max-turns', '--model'), ('--no-files', '--no-think')),
     'batch': (('--dir', '--parallel', '--model', '--peers'), ()), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
-    'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')), 'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
+    'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')), 'pause': (('--why',), ()), 'resume': ((), ()), 'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
     'commit': (('--version',), ('--dry',)), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
 }
 LEAST = {'--hours': 0, '--days': 0, '--wait': 0, '--minutes': 0, '--max-turns': 1, '--parallel': 0, '--context': 1}
@@ -2116,6 +2155,7 @@ def main(argv):
     if verb == 'app': return app_cmd(a)
     if verb == 'ext': return ext_cmd(a)
     if verb == 'on': return on_cmd()
+    if verb in ('pause', 'resume'): return pause_cmd(verb, a)
     if verb == 'present': return present_cmd(a)
     if verb == 'demo': return demo_cmd(a)
     if verb == 'pictures':

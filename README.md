@@ -32,6 +32,7 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 - **Attribution.** Each request is logged with its project and, when available, its Claude Code or OpenCode session ID. The dashboard lists recent sessions from both clients. Prompts and completions are never logged.
 - **Other Macs.** A second Mac's hub can serve replicas over Thunderbolt Bridge. While this Mac's CPU is saturated, requests go to the peer's free slots first. In peers-only mode, the gateway also asks peers to load matching embedding models they have on disk.
 - **Maintenance and off.** A window or a switch refuses new requests with `Retry-After`, lets the ones in flight finish, and loads nothing until it ends.
+- **Pause and resume.** A run, or a whole project, can be paused from the dashboard or `localmodels pause`: its requests in flight finish, the rest wait in the gateway outside the queue until it is resumed.
 - **Local agents.** `ask` and `batch` run the loaded model with read-only file tools, confined to the calling project's folder.
 - **Durable batches.** Submit embeddings or structured extraction, close the client, and collect the results by ID later. The hub pins the model and resumes unfinished items after a restart.
 - **Dashboard and status.** At `http://localhost:1235`, in the terminal (`localmodels`), and in an optional menu-bar app.

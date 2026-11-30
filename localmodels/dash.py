@@ -275,7 +275,7 @@ def users(shown=True):
         r = rows.get(pid)
         if r is None:
             r = rows[pid] = dict(pid=pid, project=project, app=None, session=None, host_session=None, kind=None, models=[], since=time.time(),
-                                 answering=0, waiting=0, direct=0, via=None, step=None, batch=None, lease=False)
+                                 answering=0, waiting=0, held=0, direct=0, via=None, step=None, batch=None, lease=False)
         return r
     for d in llmshare.leases():                      # a front's requests over the link: one row per front and project
         r = row(('link', d['from'], d.get('project')) if d.get('from') else d.get('pid'), d.get('project'))
@@ -295,7 +295,8 @@ def users(shown=True):
     for f in llmshare.inflight():
         r = row(('link', f['from'], f.get('project')) if f.get('from') else f.get('pid') or ('hub', f.get('project')), f.get('project'))
         r['via'] = 'hub'
-        r['answering' if f.get('state') == 'answering' else 'waiting'] += 1
+        r['answering' if f.get('state') == 'answering' else 'held' if f.get('state') == 'paused' else 'waiting'] += 1   # held: its run paused
+        if f.get('run') and f['run'] not in r.setdefault('runs', []): r['runs'].append(f['run'])   # the runs its requests name (X-Run)
         if f.get('model') and f['model'] not in r['models']: r['models'].append(f['model'])
         for x in ('session', 'host_session', 'app', 'project', 'step'): r[x] = r[x] or f.get(x)
         r['since'] = min(r['since'], f.get('since') or time.time())
@@ -319,11 +320,15 @@ def users(shown=True):
         _cache.setdefault('own', (time.time(), None))           # LM Studio says "generating" a moment after a request ends:
         if time.time() - _cache['own'][0] >= 3:                  # name its own chat window only after 3 s of it
             out.append(dict(pid=0, project="LM Studio's own chat", app='LM Studio', kind='chat', models=busy, since=_cache['own'][0],
-                            answering=1, waiting=0, direct=0, via=None, step=None, batch=None, title=None, session=None, lease=False))
+                            answering=1, waiting=0, held=0, direct=0, via=None, step=None, batch=None, title=None, session=None, lease=False))
     else: _cache.pop('own', None)
     attach_runs(out)                                            # matched on the names as seen; then shown as the person named them
+    for r in out:                                               # its pause control: the key names the run (or the project) without the names
+        rn = (r.get('batch') or {}).get('name') or (r['runs'][0] if len(r.get('runs') or []) == 1 else None)
+        p = next(filter(None, (runs.paused_for(r['project'], x) for x in [rn] + (r.get('runs') or []))), None)   # any run of it held
+        r['pause_key'], r['paused'] = runs.pause_key(r['project'], rn), names.pause(p) if p else None
     if shown: out = [names.user(r) for r in out]               # shown=False: the names as seen (localmodels name lists them)
-    return sorted(out, key=lambda r: (-(r['answering'] + r['direct'] + r['waiting'] > 0), r['since']))
+    return sorted(out, key=lambda r: (-(r['answering'] + r['direct'] + r['waiting'] + r['held'] > 0), r['since']))
 
 
 def _procs():
@@ -496,6 +501,14 @@ def crash_view():
     return dict(down=down, last=crashes.words(day[0]) if day else None, brief=crashes.brief(day[0]) if day else None, recycling=recycle.words(j) if j else None)
 
 
+def pause_note(r):
+    """' · paused since 21:10, 2 requests held' for a client whose run (or project) is paused (runs.pause), else ''."""
+    p = r.get('paused')
+    if not p: return ''
+    return (f" · paused since {time.strftime('%H:%M', time.localtime(p.get('at') or 0))}" + (' (the whole project)' if p.get('scope') == 'project' else '')
+            + (f", {r['held']} request{'s' if r['held'] != 1 else ''} held" if r.get('held') else ''))
+
+
 def kind_words(r):
     return r.get('kind') or 'other'
 
@@ -519,7 +532,7 @@ def running(s=None):
         by = sessions.SOURCES.get(sessions.source_of(r.get('session'), r.get('host_session')))
         state = 'direct to LM Studio' if r['direct'] and not r['answering'] else \
             f"{r['answering']} active" + (f", {r['waiting']} queued" if r['waiting'] else '') if r['answering'] or r['waiting'] else 'idle (lease held)'
-        what = f"{r['project']}: {kind_words(r)} on {', '.join(short(m) for m in r['models'][:2]) or 'a model'} · {state}" + (f" · {r['step']}" if r.get('step') else '')
+        what = f"{r['project']}: {kind_words(r)} on {', '.join(short(m) for m in r['models'][:2]) or 'a model'} · {state}" + pause_note(r) + (f" · {r['step']}" if r.get('step') else '')
         rows.append(dict(kind=r.get('kind') if r.get('kind') in ('batch', 'chat') else 'local', what=what, since=r['since'],
                          pct=b.get('pct'), left=b.get('left'), by=by))
         for j in b.get('now', []):
@@ -605,7 +618,7 @@ def show(s, w=80, h=24):
             k(f"← {r['app']}", 'd') if r.get('app') else ''
         flag = k(' ⚠ direct to LM Studio', 'r') if r['direct'] and r.get('via') != 'hub' else ''
         step = k(f" · {r['step'][:30]}", 'd') if r.get('step') and not lines else ''
-        L.append(f"  {k(r['project'][:14].ljust(14), 'B')} {kind_words(r):<9} {state}{step}{flag} {k(ago(r['since']), 'd')} {who}")
+        L.append(f"  {k(r['project'][:14].ljust(14), 'B')} {kind_words(r):<9} {state}{k(pause_note(r), 'y')}{step}{flag} {k(ago(r['since']), 'd')} {who}")
         L += lines
         for j in b.get('now', [])[:3]:
             L.append(f"    {k('agent', 'y')} {(j['job'] + (' · ' + j['step'] if j.get('step') else ''))[:44]:<44} {prog(j['pct'], j['left'], j['since'])}")

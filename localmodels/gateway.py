@@ -32,6 +32,8 @@ already up: that restarts it) and tries once more.
 Serves this Mac only (127.0.0.1 and ::1) and refuses web pages from other sites (Host, Origin and Sec-Fetch-Site are
 checked: a browser's request from another site or port is refused, except a link that opens the dashboard page).
 Switched off (maint.py): every request gets 503, or, switched off to peers only, goes to the peers' copies alone.
+Paused (runs.pause, POST /hub/pause): a paused run's (or project's) requests wait here outside the queue until resumed; those
+answering finish; one whose X-Timeout budget runs out first gets 503 "run paused" with Retry-After.
 
 Peers (peers.py): a family a peer Mac has loaded with the same fingerprint is one more copy, after this Mac's own: the
 next request goes to a peer only when every slot here is busy, never more than the peer said it has free for this Mac,
@@ -430,6 +432,14 @@ class NoPeer(Exception):
     the family gone): it is answered 503 now, as on arrival, not when its slot wait runs out."""
 
 
+class Paused(Exception):
+    """Its run was paused while it waited in the queue: it steps out of the queue and waits for the resume (runs.pause)."""
+
+
+class PausedOut(Exception):
+    """Its run is still paused and the program's own budget (X-Timeout) has run out: 503 "run paused" with Retry-After."""
+
+
 class Door(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
     server_version = f'localmodels-hub/{VERSION}'
@@ -716,6 +726,22 @@ class Door(http.server.BaseHTTPRequestHandler):
         self._shifted = shifted and bool(got) and peers.split(got[0])[1] is not None
         return got
 
+    def _pause_hold(self, project, run, rec, mark, until=None):
+        """Wait while this request's run (or its project) is paused (runs.pause): out of the queue, its mark 'paused', so no
+        request waits behind it; requests already answering are not touched. -> seconds held. PausedOut when the program's own
+        budget runs out first; ConnectionAbortedError when the program hangs up."""
+        p = runs.paused_for(project, run)
+        if not p: return 0.0
+        h0 = time.time()
+        rec.update(state='paused', copy=None, cands=[], until=None, paused_at=p.get('at')); mark_write(mark, rec)
+        while p:
+            if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
+            if until and time.time() >= until: raise PausedOut(p, time.time() - h0)
+            time.sleep(min(runs.PAUSE_LOOK, max(0.05, until - time.time())) if until else runs.PAUSE_LOOK)
+            p = runs.paused_for(project, run)
+        rec.pop('paused_at', None); rec.update(state='queued'); mark_write(mark, rec)
+        return time.time() - h0
+
     def _hold(self, model, rec, mark, t0, until=None):
         """Wait while no copy can answer: the model crashed and is loading again, or the only copy is being recycled.
         Up to HOLD seconds in all, or until the program's own budget runs out. -> seconds held."""
@@ -754,6 +780,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         except ValueError: xt = 0
         until = t0 + 0.9 * min(86400.0, max(5.0, xt)) if xt > 0 else None     # the program's own budget: never wait past it
         code, usage, waited, chosen, held, note, tries, peer = 0, {}, 0.0, model, 0.0, None, 0, None
+        paused, queued_at, runname = 0.0, t0, run.get('run')   # paused: seconds held for a pause (runs.pause); queued_at: its place in the queue
         cpu0, shifted = routing.ticks(), False           # this Mac's CPU over the request (its row's cpu), and whether the shift applied
         lease = None
         mark, need, room, prefer = None, 0, [None], None   # what the finally reads, whatever fails before the request goes out
@@ -801,6 +828,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 candidates = self._candidates(model, skip, kind, affinity.preferred(akey))
                 if self._batch_pin and not candidates: raise NoBatchReplica
                 if not candidates and maint.peers_only(): raise NoPeer   # a full peer is waited for; none at all is a 503 now
+                if runs.paused_for(project, runname): raise Paused      # paused while it waited: out of the queue (_pause_hold)
                 return candidates
 
             base = llmshare.family(model)
@@ -816,6 +844,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                 attempt, skip, cuts, busy = 1, set(), 0, 0     # skip: the peers this request could not be sent to; cuts: resent after a stall;
                                                                # busy: refusals by a peer still up, switched off to peers only
                 while True:
+                    p_s = self._pause_hold(project, runname, rec, mark, until)
+                    if p_s: paused += p_s; queued_at = time.time()   # back in the queue behind what came while it was paused
                     tries += 1
                     held += self._hold(model, rec, mark, t0, until)
                     if client_gone(self.connection):
@@ -831,28 +861,31 @@ class Door(http.server.BaseHTTPRequestHandler):
                         code, _ = self._send(503, dict(error=f'{why}; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER); note = why; break
                     rec.update(state='queued', copy=None); mark_write(mark, rec)     # queued again after a hold or a resend
                     prefer = affinity.preferred(akey)
-                    with llmshare.slot_any(eligible, wait=max(1.0, min(3600.0, until - time.time())) if until else 3600,
-                                           kind=kind, since=t0, publish=publish, need=need, fits=admission.fits, waiting=waiting,
-                                           cancelled=lambda: client_gone(self.connection)) as (chosen, w):
-                        waited += w
-                        shifted = self._shifted and peers.split(chosen)[1] is not None
-                        if client_gone(self.connection): code, note = 499, 'client closed the connection while queued'; break
-                        m = maint.refusing()
-                        if m:                                       # maintenance began while it waited for its turn
-                            ra = maint.retry_after(m)
-                            code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra)
-                            note = 'maintenance'; break
-                        rec.pop('wait_for', None)
-                        rec.update(state='answering', answering_since=time.time(), copy=chosen, ctx=need,   # ctx: recycle.plan counts it
-                                   ep=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1].lower(), answer=asked)   # the watchdog leaves embeddings out,
-                        mark_write(mark, rec)                                                                       # and gives a long answer longer
-                        peer = peers.split(chosen)[1]
-                        if peer:                                    # a copy on a peer: it is asked for the family, and names it back
-                            sent = json.dumps(dict(j, model=base)).encode()
-                            code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (base, model) if base != model else None, model, chosen, sent_along)
-                        else:
-                            sent = json.dumps(dict(j, model=chosen)).encode() if chosen != j.get('model') else body
-                            code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (chosen, model) if chosen != model else None, model, copy=chosen)
+                    try:
+                        with llmshare.slot_any(eligible, wait=max(1.0, min(3600.0, until - time.time())) if until else 3600,
+                                               kind=kind, since=queued_at, publish=publish, need=need, fits=admission.fits, waiting=waiting,
+                                               cancelled=lambda: client_gone(self.connection)) as (chosen, w):
+                            waited += w
+                            shifted = self._shifted and peers.split(chosen)[1] is not None
+                            if client_gone(self.connection): code, note = 499, 'client closed the connection while queued'; break
+                            m = maint.refusing()
+                            if m:                                       # maintenance began while it waited for its turn
+                                ra = maint.retry_after(m)
+                                code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra)
+                                note = 'maintenance'; break
+                            rec.pop('wait_for', None)
+                            rec.update(state='answering', answering_since=time.time(), copy=chosen, ctx=need,   # ctx: recycle.plan counts it
+                                       ep=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1].lower(), answer=asked)   # the watchdog leaves embeddings out,
+                            mark_write(mark, rec)                                                                       # and gives a long answer longer
+                            peer = peers.split(chosen)[1]
+                            if peer:                                    # a copy on a peer: it is asked for the family, and names it back
+                                sent = json.dumps(dict(j, model=base)).encode()
+                                code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (base, model) if base != model else None, model, chosen, sent_along)
+                            else:
+                                sent = json.dumps(dict(j, model=chosen)).encode() if chosen != j.get('model') else body
+                                code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (chosen, model) if chosen != model else None, model, copy=chosen)
+                    except Paused:                                # its run was paused while it queued
+                        tries -= 1; continue
                     stalled, self._stall = self._stall, None
                     if not why:                                         # answered, or a genuine error passed through
                         if peer: peers.LINK.answered(chosen)
@@ -881,6 +914,12 @@ class Door(http.server.BaseHTTPRequestHandler):
         except NoBatchReplica:
             code, note = 503, 'no permitted replica of the pinned model is available'
             self._send(code, dict(error=note), retry_after=5)
+        except PausedOut as e:
+            paused += e.args[1]
+            waited = max(0.0, time.time() - t0 - held - paused)
+            note = runs.PAUSED
+            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {runs.pause_words(e.args[0])} (localmodels resume); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
+                                 retry_after=runs.PAUSE_RETRY)
         except NoPeer:
             waited = max(0.0, time.time() - t0 - held)
             code, note = 503, f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})'
@@ -893,14 +932,14 @@ class Door(http.server.BaseHTTPRequestHandler):
         finally:
             if mark: mark_done(mark)
             if lease: end_lease(lease)
-            if code >= 400 and code != 499 and note != 'maintenance' and not peers.split(chosen)[1]: crashes.nudge()   # maybe the model crashed: the keeper looks at once
+            if code >= 400 and code != 499 and note not in ('maintenance', runs.PAUSED) and not peers.split(chosen)[1]: crashes.nudge()   # maybe the model crashed: the keeper looks at once
             p, c = _usage(usage)
             cpu = routing.since(cpu0)
             log(dict(at=round(time.time(), 1), project=project, session=who.get('session'), host_session=who.get('host_session'),
                      kind=kind, model=model, copy=chosen, endpoint=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1], status=code, stream=bool(j.get('stream')),
                      seconds=round(time.time() - t0, 2), waited=round(held + (waited or 0), 2), prompt_tokens=p, completion_tokens=c,
                      bytes=admission.prompt_bytes(body), ctx=need, **({'wait_for': room[0]} if room[0] else {}),   # sizes only, never content
-                     **({'held': round(held, 2)} if held else {}), **({'note': note} if note else {}), **({'step': step} if step else {}),
+                     **({'held': round(held, 2)} if held else {}), **({'paused': round(paused, 1)} if paused else {}), **({'note': note} if note else {}), **({'step': step} if step else {}),
                      **({'tries': tries} if tries > 1 else {}), **({'affinity': 'same' if chosen == prefer else 'moved'} if prefer and code == 200 else {}), **run, **({'peer': peers.split(chosen)[1]} if peers.split(chosen)[1] else {}),
                      **({'from': front} if front else {}), **({'cpu': cpu} if cpu is not None else {}),   # this Mac's CPU busy over it
                      **({'peers_first': True} if shifted else {})))
@@ -1135,6 +1174,27 @@ class Door(http.server.BaseHTTPRequestHandler):
                 code, out = peers.switch(str(j['peer']), route.endswith('/on'), bool(j.get('force')), j.get('why') or '')
                 if code < 300: peers.LINK.poll(force=True)
                 return self._send(code, out)
+            if route in ('/hub/pause', '/hub/resume') and method == 'POST':        # pause a run (or a whole project) at the gateway, or resume it
+                try: j = json.loads(self._body() or b'{}')
+                except ValueError: j = None
+                if not isinstance(j, dict): j = {}
+                project, run = j.get('project'), j.get('run')
+                if j.get('key'):                                                    # the dashboard's opaque key: the names stay off the page
+                    known = [(r['project'], r.get('run')) for r in runs.pauses()]
+                    us = dash.users(shown=False)
+                    known += [(u.get('project'), r) for u in us for r in [(u.get('batch') or {}).get('name') or None] + list(u.get('runs') or []) + [None]]
+                    project, run = next(((p, r) for p, r in known if p and runs.pause_key(p, r) == str(j['key'])), (None, None))
+                    if not project: return self._send(404, dict(error='no run or project with that key is using the models or paused now'))
+                if not isinstance(project, str) or not project.strip():
+                    return self._send(400, dict(error='the body must be a JSON object: {"project", "run"?, "why"?} or {"key"} (a run is paused by its project and the name its requests send as X-Run; no run: the whole project)'))
+                if route == '/hub/pause':
+                    try: rec, new = runs.pause(project, run, j.get('why') or '')
+                    except ValueError as e: return self._send(400, dict(error=str(e)))
+                    return self._send(200, dict(ok=True, paused=names.pause(rec), new=new, words=names.pause_words(rec)))
+                gone = runs.resume(project, run)
+                still = runs.paused_for(llmshare.clean(project, 80), llmshare.clean(run, 80) or None)
+                return self._send(200, dict(ok=True, resumed=[names.pause(r) for r in gone], still=names.pause(still) if still else None,
+                                            note=None if not still else f'its project is still paused: {names.pause_words(still)}'))
             if route == '/hub/runs':                                                # the runs going on, each phase estimated (POST: declare a run's plan)
                 if method != 'POST': return self._send(200, dict(runs=[names.run(g) for g in sorted(dash.live_runs().values(), key=lambda g: -g['started'])]))
                 try: j = json.loads(self._body() or b'{}')
@@ -1186,7 +1246,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 history = grouped
             return self._send(200, dict(inflight=flying, leases=leases, loaded=llmshare.loaded(), batches=batches.overview(),
                                         last_hour=history, waiting=llmshare.waiting()))
-        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, POST /hub/runs, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
+        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, POST /hub/runs, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
 
 
 class Server(http.server.ThreadingHTTPServer):

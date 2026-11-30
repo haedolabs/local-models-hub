@@ -166,6 +166,21 @@ def phases(raw_project, ps):
     return [dict(p, name=label(raw_project, p.get('name'))) for p in ps if isinstance(p, dict)]
 
 
+def pause(rec):
+    """A pause (runs.pause) for a screen: the project and run as shown, when, why, and the key that resumes it."""
+    from . import runs
+    raw = rec.get('project') or '?'
+    return dict(key=runs.pause_key(rec.get('project'), rec.get('run')), project=project(raw), run=label(raw, rec.get('run')) if rec.get('run') else None,
+                scope='run' if rec.get('run') else 'project', at=rec.get('at'), why=None if private(raw) or presenting() else rec.get('why') or None)
+
+
+def pause_words(rec):
+    """runs.pause_words with the names as every screen shows them."""
+    import time
+    p = pause(rec)
+    return f"{p['project']}{' · ' + p['run'] if p['run'] else ' (every request)'}, since {time.strftime('%H:%M', time.localtime(p['at'] or 0))}"
+
+
 def run(g):
     """A run (runs.progress) for a screen: the project, the run, its phases and the phase at work as shown."""
     raw = g.get('project') or '?'

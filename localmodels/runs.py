@@ -121,6 +121,79 @@ def _declare(project, run, phases=None, end=False, now=None):
     return plan
 
 
+# ---------------------------------------------------------------- pauses: a run, or a whole project, held at the gateway
+PAUSES = None            # paused.json in the shared state: [{project, run (None: the whole project), at, why}]
+PAUSE_LOOK = 1.0         # seconds between a held request's looks at the record
+PAUSE_RETRY = 30         # Retry-After on the 503 a held request gets when its program's own budget (X-Timeout) runs out
+PAUSED = 'run paused'    # the words that 503 starts with: the hub's own client (agent.py) keeps waiting on them
+_pause_cache = {'mtime': None, 'recs': []}
+
+
+@llmshare.on_state
+def _pause_path(root):
+    global PAUSES
+    PAUSES = os.path.join(root, 'paused.json'); _pause_cache.update(mtime=None, recs=[])
+
+
+def pauses():
+    """Every pause in force, oldest first: [{project, run, at, why}]; run None pauses the whole project."""
+    try: m = os.path.getmtime(PAUSES)
+    except OSError: return []
+    if m != _pause_cache['mtime']:
+        try: d = json.load(open(PAUSES))
+        except (OSError, ValueError): d = None
+        recs = d.get('paused') if isinstance(d, dict) and isinstance(d.get('paused'), list) else []
+        _pause_cache.update(mtime=m, recs=[r for r in recs if isinstance(r, dict) and r.get('project')])
+    return list(_pause_cache['recs'])
+
+
+def paused_for(project, run=None):
+    """The pause that holds a request of this project and run (its run's own, else its project's), or None."""
+    for r in pauses():
+        if r['project'] == project and (r.get('run') is None or r.get('run') == run): return r
+    return None
+
+
+def pause_key(project, run=None):
+    """An opaque name for a run (or a whole project) a screen can send back without the names: screenshot mode hides them."""
+    import hashlib
+    return hashlib.sha256(f'{project}\0{run or ""}'.encode()).hexdigest()[:16]
+
+
+def _pauses_write(recs):
+    os.makedirs(os.path.dirname(PAUSES), exist_ok=True)
+    llmshare._write(PAUSES, dict(v=1, paused=recs)); _pause_cache['mtime'] = None
+
+
+def pause(project, run=None, why='', now=None):
+    """Pause a run (run None: every request of the project): its requests that are answering finish, the rest wait at the
+    gateway, out of the queue, until resume(). -> (the record, whether it is new). ValueError for a pause that names nothing."""
+    project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
+    if not project: raise ValueError('a pause needs a project (and, for one run of it, "run": the name its requests send as X-Run)')
+    with llmshare.flocked(PAUSES + '.lock'):
+        recs = pauses()
+        have = next((r for r in recs if r['project'] == project and r.get('run') == run), None)
+        if have: return have, False
+        rec = dict(project=project, run=run, at=now or time.time(), why=llmshare.clean(why, 120) or '')
+        _pauses_write(recs + [rec])
+        return rec, True
+
+
+def resume(project, run=None):
+    """Resume a run, or (run None) the whole project and every run of it. -> the records removed ([] when none was paused)."""
+    project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
+    with llmshare.flocked(PAUSES + '.lock'):
+        recs = pauses()
+        gone = [r for r in recs if r['project'] == project and (run is None or r.get('run') == run)]
+        if gone: _pauses_write([r for r in recs if r not in gone])
+        return gone
+
+
+def pause_words(rec):
+    """'local-models · survey, since 21:10' (the names as recorded: a screen maps them through names.py)."""
+    return f"{rec['project']}{' · ' + rec['run'] if rec.get('run') else ' (every request)'}, since {time.strftime('%H:%M', time.localtime(rec.get('at') or 0))}"
+
+
 def plans(now=None):
     """The plans in use: updated within KEEP, and not ended more than ACTIVE ago. A file of the wrong shape is skipped."""
     now = now or time.time()

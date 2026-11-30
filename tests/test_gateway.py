@@ -618,6 +618,65 @@ def run(box):
         t('a request still waiting for its turn when maintenance starts is refused at its turn, never sent',
           got.get('code') == 503 and 'queued' not in [s_[1] for s_ in Fake.seen], (got.get('code'), Fake.seen))
 
+        print('the door: a run paused (POST /hub/pause) and resumed (POST /hub/resume)')
+        from localmodels import runs
+
+        def hub_call(route, body):
+            try: r = urllib.request.urlopen(urllib.request.Request(url + route, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}), timeout=10); return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b'{}')
+        RUN = {'X-Run': 'pausetest', 'X-Run-Total': '10', 'X-Run-Done': '1'}
+        code, body = hub_call('/hub/pause', {'project': 'local-models', 'run': 'pausetest', 'why': 'test'})
+        t('pause: 200, and the record names the project and the run', code == 200 and (runs.paused_for('local-models', 'pausetest') or {}).get('run') == 'pausetest', (code, body))
+        plan()
+        t0_ = time.time()
+        code, r, h = ask(tag='paused-budget', kind='batch', headers=dict(RUN, **{'X-Timeout': '5'}))
+        t("a paused run's request waits, never forwarded; when the program's own budget (X-Timeout) runs out: 503 \"run paused\" with Retry-After",
+          code == 503 and int(h.get('Retry-After') or 0) == runs.PAUSE_RETRY and time.time() - t0_ >= 4 and 'paused-budget' not in [s_[1] for s_ in Fake.seen],
+          (code, h.get('Retry-After'), round(time.time() - t0_, 1), Fake.seen))
+        code, r, h = ask(tag='other-run', kind='batch', headers={'X-Run': 'another', 'X-Run-Total': '3', 'X-Run-Done': '0'})
+        t('another run of the same project is answered while that one is paused', code == 200, code)
+        got = {}
+        th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='held', kind='batch', headers=RUN, timeout=60)))); th.start()
+        end = time.time() + 10
+        held = []
+        while time.time() < end and not held:
+            time.sleep(0.2); held = [m for m in llmshare.inflight() if m.get('state') == 'paused']
+        snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+        mine = [u for u in snap.get('users') or [] if (u.get('paused') or {}).get('key')]
+        t('held: its mark says paused (not queued, so no one waits behind it), and the snapshot shows the run paused with its request held',
+          held and not llmshare.waiting().get('others') and mine and mine[0].get('held') == 1 and any(p.get('held') == 1 for p in snap.get('paused') or []),
+          (held, llmshare.waiting(), [(u.get('project'), u.get('paused'), u.get('held')) for u in snap.get('users') or []], snap.get('paused')))
+        key = mine[0]['paused']['key'] if mine else None       # a paused row's button resumes the pause that holds it
+        code, body = hub_call('/hub/resume', {'key': key})
+        th.join(20)
+        t('resume by the key the dashboard holds: 200, the held request goes through and is answered', code == 200 and got.get('code') == 200 and not runs.paused_for('local-models', 'pausetest'), (code, body, got.get('code')))
+        row_ = rows_logged()[0]
+        t('its row says how long it was held for the pause', row_.get('paused', 0) > 0 and row_.get('status') == 200, row_)
+        plan('slow', 'slow'); Fake.slow = 3.0
+        ths = [threading.Thread(target=ask, kwargs=dict(tag=f'busy{i}', kind='batch')) for i in range(2)]
+        for x in ths: x.start()
+        time.sleep(0.8)
+        got = {}
+        th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='queued-then-paused', kind='batch', headers=RUN, timeout=60)))); th.start()
+        time.sleep(0.8)
+        code, body = hub_call('/hub/pause', {'project': 'local-models', 'run': 'pausetest'})
+        for x in ths: x.join(30)
+        time.sleep(1.5)
+        t('a request queued when its run is paused steps out of the queue: the slots free up and it is not sent',
+          code == 200 and 'queued-then-paused' not in [s_[1] for s_ in Fake.seen] and th.is_alive(), (code, Fake.seen))
+        hub_call('/hub/resume', {'project': 'local-models', 'run': 'pausetest'})
+        th.join(20)
+        t('resumed: it is sent and answered', got.get('code') == 200 and 'queued-then-paused' in [s_[1] for s_ in Fake.seen], (got.get('code'), Fake.seen))
+        plan()
+        code, body = hub_call('/hub/pause', {'project': 'local-models'})
+        code2, r, h = ask(tag='whole-project', kind='batch', headers={'X-Timeout': '5'})
+        t('a whole project paused: its requests with no run wait too, then 503 "run paused"', code == 200 and code2 == 503 and 'whole-project' not in [s_[1] for s_ in Fake.seen], (code, code2))
+        code, body = hub_call('/hub/resume', {'project': 'local-models'})
+        code2, r, h = ask(tag='project-back')
+        t('the project resumed: answered again', code == 200 and code2 == 200 and not runs.pauses(), (code, code2, runs.pauses()))
+        code, body = hub_call('/hub/pause', {})
+        t('a pause that names nothing: 400', code == 400, (code, body))
+
         print('the door: switched off (POST /hub/off) and on again (POST /hub/on)')
         maint.OFF = os.path.join(box, 'off.json')
         def hub_post(route, body):

@@ -91,6 +91,12 @@ def run(box):
     s = Script([http_error(503, 'down'), dict(content='never')]); agent.post = s
     r = agent.run_job(dict(label='e', prompt='x', wait_down=0), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
     t('wait_down 0: gives up at once with the error', not r['ok'] and 'HTTP 503' in r['error'] and len(s.calls) == 1, r.get('error'))
+    paused = '{"error": "run paused: local-models · survey, since 21:10 (localmodels resume); the client X-Timeout budget expired while it waited; retry in 1 s"}'
+    s = Script([http_error(503, paused, retry_after=1), http_error(503, paused, retry_after=1), dict(content='fine')]); agent.post = s
+    r = agent.run_job(dict(label='g', prompt='x', wait_down=0), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('a run paused at the hub (503 "run paused"): the job waits as long as the pause lasts, whatever its wait_down, then goes on',
+      r['ok'] and r['answer'] == 'fine' and len(s.calls) == 3, (r.get('error'), len(s.calls)))
+    t('and its step says the run is paused, for the dash', 'paused' in s.calls[1]['headers'].get('X-Step', ''), s.calls[1]['headers'].get('X-Step'))
 
     print('the agent engine: the answer as JSON')
     s = Script([dict(content='I found two things.'), dict(content='{"items": []}', reasoning=5), dict(content='{"items": ["x", "y"]}')]); agent.post = s

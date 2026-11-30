@@ -59,6 +59,11 @@
 - The hub logs the run's name and the two counters with each request, nothing else about it.
 - `X-Session` is a free tag for the request log (the measurement tools use it to tell runs apart).
 
+### Pausing a run
+- **The operator pauses a run at the gateway** (the **pause** button on its block in the dashboard's Runs panel, `localmodels pause <project> <run>`, or `POST /hub/pause` with `{"project", "run"}`); without a run, every request of the project is paused. **resume** (`localmodels resume <project> [<run>]`, `POST /hub/resume`) ends it; resuming a project resumes every run of it. The record is `paused.json` in the hub's state folder, kept across restarts and deploys.
+- **What a client sees:** its requests already being answered finish; nothing is cut. Its other requests wait in the gateway, outside the admission queue (no request waits behind them), and go back into the queue when the run is resumed, behind the requests that came meanwhile. A request whose client sent `X-Timeout` gets `503` with `Retry-After: 30` and an error starting `run paused` when 90% of that budget has passed and the run is still paused; a client should wait and ask again, as for any 503. The hub's agent engine (`agent.run_job`, `agent.batch`, the MCP `batch` tool) does so for as long as the pause lasts, whatever the job's `wait_down`; a client on an older copy of the hub's code waits up to its own `wait_down`.
+- **On the screens:** the run's block says *paused*, since when, its requests finishing and those held at the gateway, and dims its progress; its log rows carry `paused` (seconds held). A pause whose run sends no request now keeps a line in the Runs panel with its **resume** button; `localmodels pause` lists every pause.
+
 ## Long runs: leases
 - The hub counts a client as using a model from its first request until two minutes after its last, so no swap unloads the model between two steps of a run. That covers most workloads with no code at all.
 - A run that pauses longer, or that should report its progress on the dashboard, holds a lease:

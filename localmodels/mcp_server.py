@@ -112,6 +112,9 @@ def status():
         if st_: out['stalled'] = [s['words'] for s in st_]
     except Exception as e:
         from . import errors; errors.record('mcp status: stalled instances', e, source='mcp')
+    from . import names, runs
+    ps = runs.pauses()
+    if ps: out['paused'] = [f"{names.pause_words(p)}: its requests wait at the gateway until resumed (localmodels resume); the hub's agents wait it out" for p in ps]
     if llmshare.settings_error(): out['settings_error'] = llmshare.settings_error()
     if s['door'].get('write_problem'): out['records_not_written'] = s['door']['write_problem']
     from . import cli

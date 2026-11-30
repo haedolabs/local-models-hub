@@ -171,6 +171,16 @@ def _snapshot():
                sessions=cs, claude=sessions.by_source(cs)['Claude Code'],
                mac=dash.mac(), waits7=dict(waits=n, minutes=round(secs / 60, 1), refused=refused))
     out['about'] = _cached('about', 3600, about)
+    try:                                          # pauses in force (runs.pause), each with its requests held and those still finishing
+        from . import runs
+        held, finishing = collections.Counter(), collections.Counter()
+        for f in marks:
+            for p in runs.pauses():
+                if f.get('project') == p['project'] and (p.get('run') is None or f.get('run') == p.get('run')):
+                    (held if f.get('state') == 'paused' else finishing if f.get('state') == 'answering' else collections.Counter())[runs.pause_key(p['project'], p.get('run'))] += 1
+                    break
+        out['paused'] = [dict(names.pause(p), held=held[k], finishing=finishing[k]) for p in runs.pauses() for k in [runs.pause_key(p['project'], p.get('run'))]]
+    except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
     try: out['maintenance'] = maint.view()
     except Exception as e: out['maintenance'] = None; errors.record('snapshot: maintenance', e)
     try: out['switching'] = maint.switching()
