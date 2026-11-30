@@ -1434,34 +1434,111 @@ def _suite(argv, timeout=300):
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
-def run_tests(quiet=False):
-    """The sandbox tests (no model touched): -> [(name, ok, last line or the failures)]."""
+# Receipts: a suite that passed on this code, by this Python, need not run again before a push. The code is the checkout
+# as git would commit it (tracked and new files, ignored ones left out), with the release's version stamp read as one
+# value, so a check run before `localmodels commit` holds for the tagged release. Kept in receipts/ in the state folder.
+UNSTAMP = (('localmodels/__init__.py', r"^VERSION = '[^']*'$", "VERSION = ''"), ('.claude-plugin/plugin.json', r'^  "version": "[^"]*",$', '  "version": "",'))
+
+
+def code_digest(root=None):
+    """A digest of the checkout's contents as git would commit them, the version stamp left out; None outside git."""
+    import hashlib, tempfile
+    root = root or HOME
+    try:
+        with tempfile.TemporaryDirectory(prefix='localmodels-receipt-') as d:
+            env = {**os.environ, 'GIT_INDEX_FILE': os.path.join(d, 'index')}
+            run = lambda *a: subprocess.run(['git', '-C', root, *a], env=env, capture_output=True, text=True, timeout=60, check=True).stdout
+            run('read-tree', 'HEAD'); run('add', '-A')
+            listing = run('ls-files', '-s')
+        stamped = {p for p, _, _ in UNSTAMP}
+        h = hashlib.sha256('\n'.join(l for l in listing.split('\n') if l.split('\t')[-1] not in stamped).encode())
+        for path, pattern, value in UNSTAMP:                  # the stamped files by their contents, the version left out
+            try:
+                with open(os.path.join(root, path)) as f: h.update(re.sub(pattern, value, f.read(), flags=re.M).encode())
+            except OSError: h.update(b'-')
+        return h.hexdigest()
+    except (OSError, subprocess.SubprocessError): return None
+
+
+def _interp(exe):
+    try: return exe + ' ' + subprocess.run([exe, '-c', 'import sys; print(sys.version)'], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError): return None
+
+
+def _receipt_path(digest, name, interp):
+    import hashlib
+    return os.path.join(llmshare.SHARED, 'receipts', hashlib.sha256(f'{digest}\n{name}\n{interp}'.encode()).hexdigest()[:32] + '.json')
+
+
+def receipt(digest, name, interp):
+    """The receipt of a pass of this suite on this code by this Python, or None."""
+    if not (digest and interp): return None
+    try:
+        with open(_receipt_path(digest, name, interp)) as f: r = json.load(f)
+        return r if r.get('digest') == digest and r.get('name') == name and r.get('interp') == interp else None
+    except (OSError, ValueError): return None
+
+
+def keep_receipt(digest, name, interp, note):
+    if not (digest and interp): return
+    d = os.path.join(llmshare.SHARED, 'receipts')
+    try:
+        os.makedirs(d, exist_ok=True)
+        llmshare._write(_receipt_path(digest, name, interp), dict(digest=digest, name=name, interp=interp, note=note, at=time.time()))
+        old = sorted((os.path.join(d, f) for f in os.listdir(d)), key=os.path.getmtime)[:-500]   # the newest 500 are kept
+        for f in old: os.unlink(f)
+    except OSError: pass                                      # not recorded: a receipt only saves time
+
+
+def run_tests(quiet=False, reuse=False):
+    """The sandbox tests (no model touched): -> [(name, ok, last line or the failures)]. Each pass leaves a receipt;
+    with reuse (the push), a suite with a receipt for this code and this Python is not run again."""
     out = []
+    digest = code_digest()
+    interp = _interp(PY)
+    def held(name, interp):
+        r = receipt(digest, name, interp) if reuse else None
+        if r: out.append((name, True, f"{r['note']} (held: passed on this code at {time.strftime('%H:%M', time.localtime(r['at']))})"))
+        return bool(r)
     for name in TESTS:
         path = os.path.join(HOME, 'tests', name)
         if not os.path.exists(path):                          # a listed suite that is gone fails the gate; a copy with no tests/ has none to run
             if os.path.isdir(os.path.join(HOME, 'tests')): out.append((name, False, 'listed in cli.TESTS but missing from tests/'))
             continue
+        if held(name, interp): continue
         try: p = _suite([PY, path])
         except subprocess.SubprocessError as e: out.append((name, False, str(e))); continue
         fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
         last = (p.stdout.strip().split('\n') or [''])[-1]
         out.append((name, p.returncode == 0, last if not fails else '; '.join(fails)[:300] if p.returncode else last))
         if p.returncode and not fails: out[-1] = (name, False, (p.stderr.strip().split('\n') or ['?'])[-1][:300])
+        if p.returncode == 0: keep_receipt(digest, name, interp, last)
     old = '/usr/bin/python3'                                  # also check handoffs and SQLite batch recovery on the system Python
     if os.path.exists(old) and os.path.realpath(old) != os.path.realpath(PY):
         try: ok39 = subprocess.run([old, '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'], capture_output=True, timeout=30).returncode == 0
         except (OSError, subprocess.SubprocessError): ok39 = False
+        interp39 = _interp(old) if ok39 else None
         for name in (n for n in TESTS if n in ('test_batches.py', 'test_handoff.py', 'test_supervisor.py')) if ok39 else ():
             path = os.path.join(HOME, 'tests', name)
             if not os.path.exists(path): continue
+            if held(name[:-3] + ' under 3.9.py', interp39): continue
             try: p = _suite([old, path])
             except subprocess.SubprocessError as e: out.append((name[:-3] + ' under 3.9.py', False, str(e))); continue
             fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
             last = (p.stdout.strip().split('\n') or [''])[-1]
             out.append((name[:-3] + ' under 3.9.py', p.returncode == 0, '; '.join(fails)[:300] if fails else last))
-    if swiftc() and os.path.exists(os.path.join(HOME, 'app', 'tests', 'main.swift')): out.append(app_tests())
+            if p.returncode == 0: keep_receipt(digest, name[:-3] + ' under 3.9.py', interp39, last)
+    if swiftc() and os.path.exists(os.path.join(HOME, 'app', 'tests', 'main.swift')):
+        swift = _interp_swift()
+        if not held('test_menubar.swift', swift):
+            out.append(app_tests())
+            if out[-1][1]: keep_receipt(digest, 'test_menubar.swift', swift, out[-1][2])
     return out
+
+
+def _interp_swift():
+    try: return 'swiftc ' + subprocess.run([swiftc(), '--version'], capture_output=True, text=True, timeout=60).stdout.strip().split('\n')[0]
+    except (OSError, subprocess.SubprocessError): return None
 
 
 # ---------------------------------------------------------------- the menu-bar app (app/)
@@ -2027,8 +2104,8 @@ def commit_release(a):
 
 def release_checks(head):
     """The gates for publishing the tagged checkout, including all commits the push would send."""
-    print('1. the sandbox tests:')
-    suites = run_tests()
+    print('1. the sandbox tests (a suite that passed on this very code by the same Python is held, not run again):')
+    suites = run_tests(reuse=True)
     missing = set(TESTS) - {name for name, _, _ in suites}
     if missing: print('   not run: ' + ', '.join(sorted(missing)) + '; nothing published'); return 1
     bad = False

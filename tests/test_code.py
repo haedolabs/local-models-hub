@@ -424,6 +424,46 @@ def test_suite_patience():
     t('a suite still running at its timeout on a saturated CPU is given longer, and finishes', out == 'finished', out)
 
 
+def test_receipts(box):
+    """A suite that passed on this very code by the same Python is held at the push, not run again; the version stamp of
+    a release does not change the code, and any other change does."""
+    import subprocess
+    from localmodels import cli
+    repo = os.path.join(box, 'receipts-repo')
+    os.makedirs(os.path.join(repo, 'tests')); os.makedirs(os.path.join(repo, 'localmodels')); os.makedirs(os.path.join(repo, '.claude-plugin'))
+    runs = os.path.join(box, 'receipts-runs')
+    files = {'localmodels/__init__.py': "VERSION = '1.0.0'\n", '.claude-plugin/plugin.json': '{\n  "version": "1.0.0",\n  "name": "x"\n}\n',
+             'tests/test_one.py': f"open({runs!r}, 'a').write('run\\n'); print('1 of 1 ok')\n", 'GUIDE.md': 'guide\n'}
+    for path, text in files.items():
+        with open(os.path.join(repo, path), 'w') as f: f.write(text)
+    git = lambda *a: subprocess.run(['git', '-C', repo, *a], capture_output=True, text=True, check=True, env={**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TEMPLATE_DIR': ''})
+    git('init', '-q', '--template='); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'one')
+    saved = cli.HOME, cli.TESTS, cli.swiftc
+    cli.HOME, cli.TESTS, cli.swiftc = repo, ('test_one.py',), (lambda: None)
+    count = lambda: len(open(runs).read().split()) if os.path.exists(runs) else 0
+    try:
+        first = cli.run_tests()
+        t('the check runs a suite and passes it', count() == 1 and first and first[0][1], first)
+        held = cli.run_tests(reuse=True)
+        t('the push holds a suite that passed on this very code', count() == 1 and held[0][1] and 'held' in held[0][2], held)
+        for path, old, new in (('localmodels/__init__.py', "'1.0.0'", "'1.0.1'"), ('.claude-plugin/plugin.json', '"1.0.0"', '"1.0.1"')):
+            with open(os.path.join(repo, path)) as f: text = f.read()
+            with open(os.path.join(repo, path), 'w') as f: f.write(text.replace(old, new))
+        again = cli.run_tests(reuse=True)
+        t("a release's version stamp leaves the receipt good", count() == 1 and 'held' in again[0][2], again)
+        with open(os.path.join(repo, 'GUIDE.md'), 'a') as f: f.write('more\n')
+        changed = cli.run_tests(reuse=True)
+        t('any other change runs the suite again', count() == 2 and changed[0][1] and 'held' not in changed[0][2], changed)
+        with open(os.path.join(repo, 'new_file.py'), 'w') as f: f.write('x = 1\n')
+        cli.run_tests(reuse=True)
+        t('a new file counts as a change', count() == 3)
+        with open(os.path.join(repo, 'tests/test_one.py'), 'w') as f: f.write(f"open({runs!r}, 'a').write('run\\n'); print('FAIL  one'); raise SystemExit(1)\n")
+        bad = cli.run_tests(); worse = cli.run_tests(reuse=True)
+        t('a failing suite leaves no receipt', count() == 5 and not bad[0][1] and not worse[0][1], worse)
+        t('the receipts live in the state folder', os.path.isdir(os.path.join(llmshare.SHARED, 'receipts')))
+    finally: cli.HOME, cli.TESTS, cli.swiftc = saved
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-codetest-')
     try:
@@ -537,6 +577,8 @@ def main():
         print('localmodels check stops a suite past its timeout with what it started')
         test_suite_timeout(box)
         test_suite_patience()
+        print('the push holds what the check passed on the same code')
+        test_receipts(box)
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')
