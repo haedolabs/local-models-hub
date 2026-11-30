@@ -121,9 +121,12 @@ BASE = {'url': llmshare.HUB}
 
 def ask(model, text, think, max_tokens, tag):
     body = dict(model=model, max_tokens=max_tokens, **agent.SAMPLING,
-                messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': 'Extract every quantity from this memo as JSON.\n\n' + text}],
-                response_format={'type': 'json_schema', 'json_schema': {'name': 'items', 'strict': True, 'schema': SCHEMA}})
-    if not think: body.update(agent.THINK_OFF)
+                messages=[{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': 'Extract every quantity from this memo as JSON.\n\n' + text}])
+    # A strict schema with thinking on answers empty: LM Studio holds the thinking to the schema too, so the model writes
+    # {"items": []} as its reasoning and stops (as agent.py measured). With thinking on, the schema goes in the prompt and
+    # the answer is read as plain JSON, as the agent does.
+    if think: body['messages'][-1]['content'] += '\n\nAnswer with one JSON object matching this schema, and nothing else:\n' + json.dumps(SCHEMA)
+    else: body.update(agent.THINK_OFF, response_format={'type': 'json_schema', 'json_schema': {'name': 'items', 'strict': True, 'schema': SCHEMA}})
     req = urllib.request.Request(BASE['url'] + '/v1/chat/completions', data=json.dumps(body).encode(), headers={
         'Content-Type': 'application/json', 'X-Project': 'local-models', 'X-Kind': 'test', 'X-Session': tag})
     t0 = time.time()
