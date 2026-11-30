@@ -54,7 +54,7 @@ html { background: var(--plane); } body { background: transparent; }   /* the gr
 body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: var(--pcb);   /* a circuit board in the color (pcb.svg, */
   background: var(--brand); -webkit-mask: url("/pcb.svg") 0 0 / 640px repeat; mask: url("/pcb.svg") 0 0 / 640px repeat; }   /* tools/pcb.py, as a mask: one tile, no seam), faint */
 body { font: 13px/1.4 "Libre Franklin", system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; overflow: hidden; }
-.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 2fr) minmax(0, 3fr) auto; gap: 10px; padding: 10px 16px 8px; }
+.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 3fr) minmax(0, 2fr) auto; gap: 10px; padding: 10px 16px 8px; }
 @media (max-height: 700px), (max-width: 1100px) { body { overflow: auto; } .wrap { height: auto; grid-template-rows: none; } .card { min-height: 220px; } }
 @media (max-width: 700px) {
   .hrow.one, .hrow.two { grid-template-columns: 1fr; } .h-status, .h-actions { justify-content: flex-start; }
@@ -63,13 +63,17 @@ body { font: 13px/1.4 "Libre Franklin", system-ui, -apple-system, "Segoe UI", sa
   .card .body { overflow: auto; } .wrap { padding: 8px; }
 }
 header { display: flex; flex-direction: column; gap: 6px; }
-.hrow.one { display: grid; grid-template-columns: minmax(0, 1fr) minmax(50%, max-content); align-items: center; gap: 6px 20px; }   /* name | status: the status takes what its chips need (at least half the row), the subtitle gives way first */
-.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; }   /* view | alerts | actions: the alerts take the space between, no row of their own */
-.h-alerts { min-width: 0; } .h-alerts .alert, .h-alerts #banner { padding: 3px 12px; } .h-alerts .alert { margin-bottom: 4px; align-items: center; }
+.hrow.one { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 62%); align-items: center; gap: 6px 20px; }   /* name | status: fixed widths, so a chip's changing words never move the row */
+.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; min-height: 28px; }   /* view | alerts | actions: the alerts take the space between, no row of their own */
+.h-alerts { min-width: 0; display: flex; align-items: center; gap: 8px; } #alerts { min-width: 0; flex: 0 1 auto; }
+.h-alerts .alert, .h-alerts #banner { padding: 3px 12px; } .h-alerts .alert { margin-bottom: 4px; align-items: center; }
+#alerts:not(.open) > .alert { margin-bottom: 0; } #alerts:not(.open) > .alert:nth-child(n+2) { display: none; }   /* one line: the rest wait behind "+N more" */
+#alerts:not(.open) > .alert > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#alerts-more { flex: none; }
 .h-alerts .alert .ico { margin-top: 0; }
 .h-status, .h-actions, .h-view { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink-2); }
 .h-status, .h-actions { justify-content: flex-end; }
-.h-status { min-width: 0; } .h-status .chip { max-width: 100%; min-width: 0; }   /* a long status ends in an ellipsis, its whole text the tooltip */
+.h-status { flex-wrap: nowrap; overflow: hidden; min-width: 0; } .h-actions { flex-wrap: nowrap; } .h-status .chip { max-width: 100%; min-width: 0; }   /* one line: chips shrink, never wrap */   /* a long status ends in an ellipsis, its whole text the tooltip */
 .h-status .chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .btn.act { color: var(--ink); box-shadow: 0 0 0 1px var(--pin); }   /* an action that changes the hub, never mistaken for a view setting */
 #foot-left { display: inline-flex; gap: 12px; align-items: baseline; }
@@ -111,9 +115,10 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .act-say .fading { opacity: 0; transition: opacity .8s; }
 @media (prefers-reduced-motion: reduce) { .btn.busy::after, .act-say .busy i { animation: none; } .act-say .fading { transition: none; } }
 #alerts:empty { display: none; }
-.kpis { display: flex; gap: 8px; }
-.kpis > .card { flex: 1 1 auto; min-width: 0; }   /* each tile as wide as its two lines need, the rest shared */
-.kpis > .soc { flex: 1 1 330px; }            /* the chip, then "GPU 100%  CPU 100%  m4pro GPU 100% CPU 100%": its size container gives it no content width, so a basis */
+.kpis { display: flex; gap: 6px; }
+.kpis > .card { flex: 1 1 0; min-width: 0; }   /* fixed shares of the row, as the two lines usually need: a value that changes never moves a tile */
+.kpis > :nth-child(1) { flex-grow: 1.4; } .kpis > :nth-child(2) { flex-grow: 1.05; } .kpis > :nth-child(4) { flex-grow: 1.15; } .kpis > :nth-child(5) { flex-grow: 1.6; }
+.kpis > .soc { flex-grow: 2.05; }             /* the chip, then "GPU 100%  CPU 100%  m4pro GPU 100% CPU 100%" */
 /* Runs: a block per run (who sent it | its progress by phase | its work lately), the other clients on a line each */
 .runs { padding-bottom: 6px; }
 .card-head.inline > div { display: flex; align-items: baseline; gap: 12px; } .card-head.inline .hint { margin: 0 0 2px; min-width: 0; }   /* a wide card: its title and hint on one line */
@@ -169,8 +174,8 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 @keyframes breathe { 50% { filter: brightness(1.16); } }
 @media (prefers-reduced-motion: reduce) { .cores.gpu.busy i { animation: none; } }
 .row { display: grid; gap: 10px; min-height: 0; }
-.row.a { grid-template-columns: repeat(4, minmax(0, 1fr)); }     /* the four charts side by side, in the shorter row */
-.row.b { grid-template-columns: minmax(0, 4fr) minmax(0, 5fr) minmax(0, 4fr); }   /* the lists in the taller row: the instances, recent requests, sessions */
+.row.a { grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 5fr); }   /* the taller row up top: the instances, memory, recent requests */
+.row.b { grid-template-columns: repeat(3, minmax(0, 3fr)) minmax(0, 4fr); }   /* the shorter row: three trend charts, then the sessions */
 .card { background: var(--surface); border-radius: 4px; box-shadow: 0 0 0 1px var(--ring); padding: 10px 14px 10px; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; overflow: hidden; }
 .card h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; margin: 0; flex: none;
            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* small tracked capitals */
@@ -179,7 +184,7 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .card-head > div { min-width: 0; flex: 1 1 auto; }                   /* the title and hint give way; the table button stays */
 .card-head > .btn { flex: none; }
 .card .body { flex: 1 1 auto; min-height: 0; overflow: hidden; }
-.tile { padding: 6px 12px; }
+.tile { padding: 6px 10px; }
 .tile .label { color: var(--muted); font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; white-space: nowrap; }
 .tile .value { font-size: 20px; font-weight: 400; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* one line, always */
 .tile .minor { color: var(--ink-2); font-size: 12px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -190,8 +195,8 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .tile .meter.edge { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; margin: 0; border-radius: 0; }   /* memory: a hairline along the tile's foot */
 .meter { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 6px; }
 .meter > div { height: 100%; border-radius: 3px; background: var(--s1); }
-.legend { display: flex; flex-wrap: wrap; gap: 3px 12px; color: var(--ink-2); font-size: 11px; margin: 0 0 4px; flex: none; }
-.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend { display: flex; flex-wrap: nowrap; overflow: hidden; gap: 3px 12px; color: var(--ink-2); font-size: 11px; line-height: 15px; min-height: 15px; margin: 0 0 4px; flex: none; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; flex: none; white-space: nowrap; }   /* one line; what does not fit is in its tooltip */
 .key-rect { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
 .key-line { width: 14px; height: 2px; border-radius: 1px; display: inline-block; }
 .key-line.dash { width: 15px; }                                  /* a marker drawn dashed on the chart: its key is dashed too */
@@ -331,7 +336,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="h-status"><span class="chip" id="chip-door"><i></i><span>gateway</span></span><span class="chip" id="chip-lm"><i></i><span>LM Studio</span></span><span class="chip" id="chip-peers" style="display:none"><i></i><span></span></span><span class="chip" id="chip-maint" style="display:none"><i></i><span></span></span><span id="ext-chips" style="display:contents"></span></div></div>
     <div class="hrow two"><div class="h-view"><span>Window:</span>
       <div class="seg" id="range"><button data-m="15">15 min</button><button data-m="60" aria-pressed="true">hour</button><button data-m="360">6 h</button><button data-m="1440">24 h</button></div></div>
-    <div class="h-alerts"><div id="banner"><b>Gateway unreachable.</b> <span class="ink2">Start it with <code>localmodels start</code>; this page reconnects automatically.</span></div><div id="alerts"></div></div>
+    <div class="h-alerts"><div id="banner"><b>Gateway unreachable.</b> <span class="ink2">Start it with <code>localmodels start</code>; this page reconnects automatically.</span></div><div id="alerts"></div><button class="btn" id="alerts-more" style="display:none" title="Show every alert (the header grows until you fold them again)"></button></div>
     <div class="h-actions"><span class="act-say" id="act-say" role="status" aria-live="polite"></span><button class="btn" id="poll-now" style="display:none" title="Poll every peer now (POST /hub/link): a peer back on its link shows at once">poll now</button><button class="btn act" id="power" style="display:none"></button><button class="btn act" id="peers-only" style="display:none" title="Switch this Mac's local models off and send every request to the peers (POST /hub/off {&quot;peers&quot;: true}): its instances are unloaded once the requests on them finish, nothing is cut, and a request no peer can take gets 503 until turned on">peers only</button><span id="peer-power" style="display:contents"></span></div></div>
   </header>
 
@@ -348,19 +353,19 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="body" id="runs"></div></section>
 
   <section class="row a">
+    <article class="card" id="models"><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
+    <article class="card"><div class="card-head"><div><h2>Memory used</h2><div class="hint" id="mem-hint">sampled every 15 s</div></div><button class="btn" data-table="mem">table</button></div>
+      <div class="legend" id="mem-legend"></div><div class="chart" id="mem"></div></article>
+    <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
+  </section>
+
+  <section class="row b">
     <article class="card"><div class="card-head"><div><h2>Concurrent requests</h2><div class="hint" id="ans-hint">by project; dashed line: slots across loaded instances; right edge: now</div></div><button class="btn" data-table="ans">table</button></div>
       <div class="legend" id="ans-legend"></div><div class="chart" id="ans"></div></article>
     <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering (estimated)</div></div><button class="btn" data-table="tok">table</button></div>
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
-    <article class="card"><div class="card-head"><div><h2>Memory used</h2><div class="hint" id="mem-hint">sampled every 15 s</div></div><button class="btn" data-table="mem">table</button></div>
-      <div class="legend" id="mem-legend"></div><div class="chart" id="mem"></div></article>
     <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
       <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
-  </section>
-
-  <section class="row b">
-    <article class="card" id="models"><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
-    <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
     <article class="card"><h2>Coding sessions</h2><div class="hint" id="session-counts">Claude Code and OpenCode · last 3 h, newest first</div><div class="body" id="sessions"></div></article>
   </section>
 
@@ -485,10 +490,10 @@ function crosshair(f, xs, onAt) {
   hit.addEventListener('blur', () => { line.setAttribute('visibility', 'hidden'); hideTip(); });
   f.svg.append(line, hit);
 }
-function legend(box, items) {                              // an empty legend takes no space
+function legend(box, items) {                              // an empty legend keeps its line, so its chart never changes size
   box.replaceChildren(...items.map(it => el('span', {}, el('i', {class: it.dash ? 'key-line dash' : it.line ? 'key-line' : 'key-rect',
     style: it.dash ? `background:repeating-linear-gradient(90deg, ${it.color} 0 3px, transparent 3px 6px)` : `background:${it.color}`}), it.name)));
-  box.style.display = items.length ? '' : 'none';
+  box.title = items.map(it => it.name).join(' · ');           // one line: the whole key on hover
 }
 function tableView(box, head, rows) {
   const n = rowsThatFit(box, 23, 24);
@@ -828,7 +833,8 @@ function fitModels() {   // any number of models: rows grow to fill the card (ne
   const right = () => {     // one right column for every row (state, recycle %), as wide as its widest label: modules and bars end together
     box.style.setProperty('--right', 'auto');
     const w = Math.min(box.clientWidth * 0.42, Math.max(0, ...[...box.querySelectorAll('.st, .band-end')].filter(e => e.offsetParent).map(e => e.scrollWidth)));
-    box.style.setProperty('--right', w ? Math.ceil(w) + 2 + 'px' : 'auto');        // + 2: scrollWidth rounds a fractional text width down;
+    box.style.setProperty('--right', w ? Math.ceil((w + 2) / 10) * 10 + 'px' : 'auto');   // + 2: scrollWidth rounds a fractional text width down; in 10 px steps,
+                                                                                // so a count's changing digits never move the modules;
   };                                                                                // at most 42% of the card: a long state ends in an ellipsis
   box.classList.remove('tight', 'compact', 'dense', 'cols'); box.style.setProperty('--gap', '0px'); box.style.setProperty('--lead', '0px'); set(1); right();
   for (const fold of ['tight', 'compact', 'dense', 'cols']) { if (!over()) break; box.classList.add(fold); right(); }   // bands, rows, meta, then two columns
@@ -885,6 +891,11 @@ function renderAlerts() {
   const key = out.map(e => e.className + '|' + e.textContent).join('\n');
   const box = $('alerts');
   if (box.dataset.key !== key) { box.replaceChildren(...out); box.dataset.key = key; }   // unchanged alerts are not re-announced
+  for (const a of out) if (!a.title) a.title = a.textContent;                         // one line: its whole text on hover
+  const more = $('alerts-more'), open = box.classList.contains('open');
+  if (out.length < 2 && open) box.classList.remove('open');
+  more.style.display = out.length > 1 ? '' : 'none';
+  more.textContent = box.classList.contains('open') ? 'fold' : `+${out.length - 1} more`;
 }
 
 function copyWords(id) {           // an instance as the Loaded models card names it: "replica 2 of qwen3.6-35b-a3b"
@@ -1143,6 +1154,19 @@ function paceSpark(s) {            // the items a run finished in each twelfth o
     el('span', {class: 'k'}, `items per ${span(s.pace_step)}, last ${span(s.window)}`), svg);
 }
 
+const STEADY_FOR = 60000;          // a box that needs less room gives it back only after needing less for this long
+const heldRoom = {};               // key -> {px, less: since when it has needed less}
+function steady(box, key) {        // hold a box's height across refreshes: it grows at once, and shrinks only after STEADY_FOR of needing less
+  if (!box) return;
+  const h = heldRoom[key] || (heldRoom[key] = {px: 0, less: 0}), now = Date.now();
+  box.style.minHeight = '';                                  // the height its content asks for now (read before the page is painted)
+  const need = Math.ceil(box.getBoundingClientRect().height);
+  if (need >= h.px) { h.px = need; h.less = 0; }
+  else if (!h.less) h.less = now;
+  else if (now - h.less >= STEADY_FOR) { h.px = need; h.less = 0; }
+  box.style.minHeight = h.px + 'px';
+}
+
 function renderRuns() {            // every program using the models: a block per run, then the clients with no run and submitted batches, a line each
   const box = $('runs'), us = S.users || [], subs = S.batches || [];
   const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
@@ -1167,6 +1191,7 @@ function renderRuns() {            // every program using the models: a block pe
   for (const o of out) for (const x of o.querySelectorAll ? o.querySelectorAll('button[data-pause]') : []) {   // that spans a redraw is
     const keep = old.get(sig(x)); if (keep) { x.replaceWith(keep); old.delete(sig(x)); } }                    // still one click
   box.replaceChildren(...out);
+  steady($('runs-card'), 'runs');
   $('runs-hint').textContent = runs.length ? `who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate`
     + (rest.length ? ` · ${rest.length} other client${rest.length === 1 ? '' : 's'}` : '') : 'programs using the models now (and for 2 min after)';
 }
@@ -1473,6 +1498,7 @@ $('peer-power').addEventListener('click', ev => {          // a peer's local mod
   powerSwitch(b, 'peer:' + name, name, body => fetch(on ? '/hub/link/on' : '/hub/link/off',
     {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(Object.assign({peer: name}, body))}));
 });
+$('alerts-more').addEventListener('click', () => { $('alerts').classList.toggle('open'); guard('alerts', renderAlerts); });
 $('runs').addEventListener('click', async ev => {            // pause or resume a run, or a whole project (runs.py)
   const b = ev.target.closest('button[data-pause]'); if (!b || b.disabled) return;
   const key = b.dataset.pause, want = b.dataset.want;
@@ -1560,7 +1586,8 @@ try { const a = JSON.parse(localStorage.getItem('lm-accent') || 'null');
 applyAccent(); readSystemAccent();
 try { const r = +localStorage.getItem('lm-range'); if ([15, 60, 360, 1440].includes(r)) { RANGE = r; for (const x of $('range').querySelectorAll('button')) x.setAttribute('aria-pressed', +x.dataset.m === r ? 'true' : 'false'); } } catch (e) {}
 const relayout = () => { guard('charts', renderCharts); if (S) { guard('Runs', renderRuns); guard('Coding sessions', renderSessions); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); } guard('Recent requests', renderRecent); };
-let resizing, laidOut = 0; window.addEventListener('resize', () => {    // at once on the first resize (a window shown or resized is drawn
+let resizing, laidOut = 0; window.addEventListener('resize', () => {
+  for (const k in heldRoom) delete heldRoom[k];             // a new width: every held height is measured afresh    // at once on the first resize (a window shown or resized is drawn
   if (Date.now() - laidOut > 250) { laidOut = Date.now(); relayout(); }   // for its new size in the same frame), again once it settles
   clearTimeout(resizing); resizing = setTimeout(() => { laidOut = Date.now(); relayout(); }, 150); });
 

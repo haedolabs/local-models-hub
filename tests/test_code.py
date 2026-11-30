@@ -458,19 +458,26 @@ def main():
         head = page[page.find('<header>'):page.find('</header>')]
         t("no row of its own for the alerts: they sit in the header's second row, between the window and the actions, the banner with them",
           'class="hrow two"' in head and 'id="alerts"' in head and 'id="banner"' in head and head.find('id="range"') < head.find('id="alerts"') < head.find('id="power"')
-          and '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 2fr) minmax(0, 3fr) auto;' in page)
+          and '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 3fr) minmax(0, 2fr) auto;' in page)
         t("the Runs panel's title and hint share a line, and a run's figures take five columns, so its block is no taller than who sent it",
           '<div class="card-head inline" id="runs-head">' in page and '.rstats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));' in page)
         kp = page[page.find('<section class="kpis">'):page.find('</section>', page.find('<section class="kpis">'))]
         t("a tile is two lines: its label, then its value with its detail beside it (the memory meter a hairline along its foot, the SoC chip beside both)",
           kp.count('class="vrow"') == 6 and '<div class="foot" id="k-ans-f">' in kp and kp.find('id="k-ans"') < kp.find('id="k-ans-f"') < kp.find('Queued')
           and 'class="meter edge"' in kp and kp.find('class="pkg"') < kp.find('SoC load'))
-        t('the charts row is the shorter one: the tables below get the height (more recent requests and sessions in view), with or without peers',
-          '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 2fr) minmax(0, 3fr) auto;' in page and '.wrap.peers {' not in page)
         ra, rb = page.find('<section class="row a">'), page.find('<section class="row b">')
-        t('the four charts share the shorter row, a quarter of the width each; the lists below: the instances, recent requests, sessions',
-          '.row.a { grid-template-columns: repeat(4, minmax(0, 1fr)); }' in page and '<section class="row c">' not in page
-          and ra < page.find('<h2>Requests by project</h2>') < rb < page.find('id="models"') < page.find('<h2>Recent requests</h2>'))
+        t('the models and memory up top, in the taller row (3fr) beside recent requests; the trend charts and the sessions in the shorter row (2fr) below',
+          '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 3fr) minmax(0, 2fr) auto;' in page and '.wrap.peers {' not in page
+          and '.row.a { grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 5fr); }' in page and '.row.b { grid-template-columns: repeat(3, minmax(0, 3fr)) minmax(0, 4fr); }' in page
+          and '<section class="row c">' not in page
+          and ra < page.find('id="models"') < page.find('<h2>Memory used</h2>') < page.find('<h2>Recent requests</h2>') < rb
+          < page.find('<h2>Concurrent requests</h2>') < page.find('<h2>Throughput</h2>') < page.find('<h2>Requests by project</h2>') < page.find('<h2>Coding sessions</h2>'))
+        t('the boxes hold still across refreshes: tiles take fixed shares of the row (never their text\'s width), each header row is one line '
+          '(the chips shrink, a second alert waits behind "+N more"), a legend stays on one line, and the Runs panel\'s height is held (it grows at once, '
+          'and shrinks only after a minute of needing less)',
+          '.kpis > .card { flex: 1 1 0; min-width: 0; }' in page and '.h-status { flex-wrap: nowrap;' in page and 'id="alerts-more"' in page
+          and '.legend { display: flex; flex-wrap: nowrap;' in page and 'function steady(box, key)' in page and "steady($('runs-card'), 'runs')" in page
+          and 'STEADY_FOR = 60000' in page)
         t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a pause with no request now from its own line): '
           'POST /hub/pause or /hub/resume with the opaque key, the button busy until the snapshot shows the change, the run marked paused with its requests finishing and held',
           'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and 'JSON.stringify({key})' in page
