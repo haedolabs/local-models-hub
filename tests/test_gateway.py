@@ -646,6 +646,14 @@ def run(box):
         t('held: its mark says paused (not queued, so no one waits behind it), and the snapshot shows the run paused with its request held',
           held and not llmshare.waiting().get('others') and mine and mine[0].get('held') == 1 and any(p.get('held') == 1 for p in snap.get('paused') or []),
           (held, llmshare.waiting(), [(u.get('project'), u.get('paused'), u.get('held')) for u in snap.get('users') or []], snap.get('paused')))
+        listed = json.loads(urllib.request.urlopen(url + '/hub/runs', timeout=10).read())
+        mine_run = next((g for g in listed.get('runs') or [] if g.get('project') == 'local-models' and g.get('name') == 'pausetest'), {})
+        t('GET /hub/runs, where a program reads its own run: the run says it is paused (since when, its scope, its requests held), '
+          'and every pause in force is listed, so a client can tell paused from stuck',
+          (mine_run.get('paused') or {}).get('scope') == 'run' and (mine_run.get('paused') or {}).get('held') == 1 and (mine_run.get('paused') or {}).get('at')
+          and any(p.get('run') == 'pausetest' and p.get('held') == 1 for p in listed.get('paused') or [])
+          and all(not g.get('paused') for g in listed.get('runs') or [] if g.get('name') != 'pausetest'),
+          ([(g.get('project'), g.get('name'), g.get('kind'), g.get('paused')) for g in listed.get('runs') or []], listed.get('paused')))
         key = mine[0]['paused']['key'] if mine else None       # a paused row's button resumes the pause that holds it
         code, body = hub_call('/hub/resume', {'key': key})
         th.join(20)

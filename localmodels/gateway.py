@@ -1196,7 +1196,12 @@ class Door(http.server.BaseHTTPRequestHandler):
                 return self._send(200, dict(ok=True, resumed=[names.pause(r) for r in gone], still=names.pause(still) if still else None,
                                             note=None if not still else f'its project is still paused: {names.pause_words(still)}'))
             if route == '/hub/runs':                                                # the runs going on, each phase estimated (POST: declare a run's plan)
-                if method != 'POST': return self._send(200, dict(runs=[names.run(g) for g in sorted(dash.live_runs().values(), key=lambda g: -g['started'])]))
+                if method != 'POST':                                               # each run with the pause that holds it (or None), and every pause
+                    view = {p['key']: p for p in web.pauses_view()}
+                    def listed(g):
+                        p = runs.paused_for(g['project'], g['name'] if g.get('kind') == 'run' else None)   # a phase read from step words: its project's only
+                        return dict(names.run(g), paused=view.get(runs.pause_key(p['project'], p.get('run'))) if p else None)
+                    return self._send(200, dict(runs=[listed(g) for g in sorted(dash.live_runs().values(), key=lambda g: -g['started'])], paused=list(view.values())))
                 try: j = json.loads(self._body() or b'{}')
                 except ValueError: j = None
                 if not isinstance(j, dict): return self._send(400, dict(error='the body must be a JSON object: {"run", "phases": [{"name", "items"}]}'))

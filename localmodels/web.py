@@ -126,6 +126,22 @@ def snapshot():
     return _cached('snapshot', 2, _snapshot)
 
 
+def pauses_view(marks=None):
+    """Every pause in force (runs.pause), as screens and clients see it: names.pause() with held (its requests waiting at the
+    gateway now) and finishing (its requests still answering). One view for /hub/snapshot and /hub/runs."""
+    from . import runs
+    marks = llmshare.inflight() if marks is None else marks
+    ps, held, finishing = runs.pauses(), collections.Counter(), collections.Counter()
+    for f in marks:
+        for p in ps:
+            if f.get('project') == p['project'] and (p.get('run') is None or f.get('run') == p.get('run')):
+                k = runs.pause_key(p['project'], p.get('run'))
+                if f.get('state') == 'paused': held[k] += 1
+                elif f.get('state') == 'answering': finishing[k] += 1
+                break
+    return [dict(names.pause(p), held=held[k], finishing=finishing[k]) for p in ps for k in [runs.pause_key(p['project'], p.get('run'))]]
+
+
 def _embeddings(rows):
     """The embedding families in the settings, loaded or not (models.embeddings_view); [] when it cannot be read."""
     from . import models
@@ -171,15 +187,7 @@ def _snapshot():
                sessions=cs, claude=sessions.by_source(cs)['Claude Code'],
                mac=dash.mac(), waits7=dict(waits=n, minutes=round(secs / 60, 1), refused=refused))
     out['about'] = _cached('about', 3600, about)
-    try:                                          # pauses in force (runs.pause), each with its requests held and those still finishing
-        from . import runs
-        held, finishing = collections.Counter(), collections.Counter()
-        for f in marks:
-            for p in runs.pauses():
-                if f.get('project') == p['project'] and (p.get('run') is None or f.get('run') == p.get('run')):
-                    (held if f.get('state') == 'paused' else finishing if f.get('state') == 'answering' else collections.Counter())[runs.pause_key(p['project'], p.get('run'))] += 1
-                    break
-        out['paused'] = [dict(names.pause(p), held=held[k], finishing=finishing[k]) for p in runs.pauses() for k in [runs.pause_key(p['project'], p.get('run'))]]
+    try: out['paused'] = pauses_view(marks)      # pauses in force (runs.pause), each with its requests held and those still finishing
     except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
     try: out['maintenance'] = maint.view()
     except Exception as e: out['maintenance'] = None; errors.record('snapshot: maintenance', e)
