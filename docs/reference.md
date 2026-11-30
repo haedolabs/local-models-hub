@@ -332,6 +332,7 @@ Tested on macOS 26 (Apple silicon) with LM Studio 0.4 (`lms ps --json`) and Pyth
 - **Peers:** this Mac's maintenance window refuses requests even when a peer could serve them. In peers-only mode, a durable batch can run on an approved peer that verifies the pinned model; `ask` needs a model loaded here. A peer's link has one shared token for the set of Macs. A LaunchAgent needs macOS's Local Network permission, which only a person can grant (`localmodels peer test` distinguishes it from a disconnected link).
 - **Fail-open scope:** after three minutes with no viable worker, only `llmshare.post` automatically falls back to LM Studio with its slot lock. A generic SDK configured only for port 1235 gets a connection failure.
 - **Bounded scale:** per-worker connection/body budgets and global batch-runner budgets deliberately reject or defer excess work rather than allowing unbounded thread, process, and memory growth.
+- **Clients that find LM Studio on their own bypass the gateway.** OpenCode's built-in `lmstudio` provider connects to port 1234 and lists every downloaded model. The dashboard shows such connections as *direct to LM Studio*, but the gateway can't route them. [GUIDE.md](../GUIDE.md#opencode) has the OpenCode config.
 - **macOS only.** A Linux port would replace `whois.py`, the memory accounting and the LaunchAgent with `/proc` and a systemd unit.
 
 ## Client contract
