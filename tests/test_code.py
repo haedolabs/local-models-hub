@@ -444,8 +444,13 @@ def test_receipts(box):
     try:
         first = cli.run_tests()
         t('the check runs a suite and passes it', count() == 1 and first and first[0][1], first)
+        from localmodels import timings
+        passes = lambda: [r for r in timings.history() if r['step'] == cli.SUITES and not r['run']]
+        t("each suite's time is kept under the sandbox tests, and the whole pass's (timings.py)",
+          timings.estimate('test_one.py', cli.SUITES) is not None and len(passes()) == 1, timings.history()[-2:])
         held = cli.run_tests(reuse=True)
         t('the push holds a suite that passed on this very code', count() == 1 and held[0][1] and 'held' in held[0][2], held)
+        t('a pass with a suite held is not a time for the whole pass', len(passes()) == 1, passes())
         for path, old, new in (('localmodels/__init__.py', "'1.0.0'", "'1.0.1'"), ('.claude-plugin/plugin.json', '"1.0.0"', '"1.0.1"')):
             with open(os.path.join(repo, path)) as f: text = f.read()
             with open(os.path.join(repo, path), 'w') as f: f.write(text.replace(old, new))

@@ -16,10 +16,14 @@ The turn is a folder, heavy/lock in the state folder, with the holder's pid: a t
 Waiters take a ticket in heavy/queue (the waiting process's pid) and go first come, first served. COMMAND runs at nice
 10 or more by default (--nice 0 keeps its priority) and gets HEAVY_HELD=1: a heavy run inside it runs at once, as does
 any run with HEAVY=off.
+
+A heavy run is a timed run (timings.py): when its turn comes it says how long it took the last times on this Mac, with
+the steps it had, and when it ends its time is kept. COMMAND gets LOCALMODELS_RUN (the label) and LOCALMODELS_RUN_ID,
+so the steps it names with `localmodels step` are kept under the run.
 """
 import json, os, signal, subprocess, sys, time
 
-from . import llmshare
+from . import llmshare, timings
 
 
 def _dir(): return os.path.join(llmshare.SHARED, 'heavy')
@@ -41,7 +45,7 @@ def _read(path):
 
 def _rm_lock():
     lock = _lock()
-    for n in ('pid', 'what', 'project'):
+    for n in ('pid', 'what', 'project', 'expect'):
         try: os.unlink(os.path.join(lock, n))
         except FileNotFoundError: pass
     try: os.rmdir(lock)
@@ -78,6 +82,9 @@ def _tickets():
 def _clock(s): return f'{int(s) // 60}:{int(s) % 60:02d}'
 
 
+def _of(v): return f" of about {timings.span(v['expect'])}" if v and v.get('expect') else ''
+
+
 def _project(): return os.path.basename(os.getcwd()) or '/'
 
 
@@ -106,7 +113,7 @@ def take(what, for_pid, project=None, say=None):
                 said = waited
                 v = view(raw=True)
                 say(f"heavy: waiting for the turn: {v['what'] if v else 'another run'}"
-                    + (f" (process {v['pid']}, for {_clock(v['seconds'])})" if v else ''))
+                    + (f" (process {v['pid']}, for {_clock(v['seconds'])}{_of(v)})" if v else ''))
             time.sleep(1)
     finally:
         try: os.unlink(ticket)
@@ -148,14 +155,17 @@ def waiting(raw=False):
 
 
 def view(raw=False):
-    """The turn: None when free, else pid, what, project, seconds, and the waiters; as the screens show them unless raw."""
+    """The turn: None when free, else pid, what, project, seconds, expect (the run's estimate in seconds, or None), and
+    the waiters; as the screens show them unless raw."""
     h = holder()
     if not h: return None
     lock = _lock()
     try: since = os.stat(lock).st_mtime
     except OSError: return None
     project, what = _shown(_read(os.path.join(lock, 'project')), _read(os.path.join(lock, 'what')) or 'a run', raw)
-    return dict(pid=h, what=what, project=project, seconds=round(time.time() - since), waiting=waiting(raw))
+    try: expect = float(_read(os.path.join(lock, 'expect'))) or None
+    except ValueError: expect = None
+    return dict(pid=h, what=what, project=project, seconds=round(time.time() - since), expect=expect, waiting=waiting(raw))
 
 
 def words(v=None):
@@ -166,29 +176,45 @@ def words(v=None):
         return f"heavy runs: none now, {len(w)} waiting" if w else ''
     who = v['what'] + (f" ({v['project']})" if v.get('project') else '')
     n = len(v['waiting'])
-    return f"heavy runs: {who} for {_clock(v['seconds'])}" + (f", {n} waiting (next: {v['waiting'][0]['what']})" if n else '')
+    return f"heavy runs: {who} for {_clock(v['seconds'])}{_of(v)}" + (f", {n} waiting (next: {v['waiting'][0]['what']})" if n else '')
 
 
 def _bypass(): return os.environ.get('HEAVY') == 'off' or bool(os.environ.get('HEAVY_HELD'))
 
 
 def run(cmd, name=None, nice=10):
-    """Run cmd in its turn; its exit status. HEAVY_HELD or HEAVY=off run it at once."""
+    """Run cmd in its turn, with its estimate said first and its time kept after; its exit status. HEAVY_HELD or
+    HEAVY=off run it at once, untimed."""
     if _bypass(): os.execvp(cmd[0], cmd)
     what = name or ' '.join([os.path.basename(cmd[0])] + cmd[1:3])
+    say = lambda s: print(s, file=sys.stderr, flush=True)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
     me, child = os.getpid(), None
     try:
         try: take(what, me)
         except KeyboardInterrupt: return 130
+        est, rid = timings.estimate(what), timings.new_id()
+        say(f'heavy: {what}, {timings.words(est)}')
+        steps = timings.plan_words(what)
+        if steps: say(f'heavy:   {steps}')
+        if est:
+            try:
+                with open(os.path.join(_lock(), 'expect'), 'w') as f: f.write(f"{est['mid']:.1f}")
+            except OSError: pass                              # the screens then show no estimate for this run
         def lower():
             try: os.setpriority(os.PRIO_PROCESS, 0, max(nice, os.getpriority(os.PRIO_PROCESS, 0)))
             except OSError: pass
-        child = subprocess.Popen(cmd, env={**os.environ, 'HEAVY_HELD': '1'}, preexec_fn=lower if nice else None)
+        began, load = time.time(), os.getloadavg()[0]
+        child = subprocess.Popen(cmd, env={**os.environ, 'HEAVY_HELD': '1', 'LOCALMODELS_RUN': what, 'LOCALMODELS_RUN_ID': rid},
+                                 preexec_fn=lower if nice else None)
         while True:
-            try: return child.wait()
+            try: code = child.wait(); break
             except KeyboardInterrupt: child.send_signal(signal.SIGINT)
+        took, status = time.time() - began, 128 - code if code < 0 else code
+        timings.record(what, took, status, run_id=rid, load=load)
+        say(f'heavy: {what} done in {timings.clock(took)}' if code == 0 else f'heavy: {what} stopped with exit {status} after {timings.clock(took)}')
+        return code
     finally:
         if child and child.poll() is None:
             child.terminate()
@@ -216,7 +242,7 @@ def cmd(a):
             w = waiting(raw=True)
             print('heavy: the turn is free' + (f', {len(w)} waiting' if w else ''))
             return 0
-        print(f"heavy: held by process {v['pid']} for {_clock(v['seconds'])}: {v['what']}" + (f" (in {v['project']})" if v['project'] else ''))
+        print(f"heavy: held by process {v['pid']} for {_clock(v['seconds'])}{_of(v)}: {v['what']}" + (f" (in {v['project']})" if v['project'] else ''))
         for w in v['waiting']: print(f"  waiting {_clock(w['seconds'])}: {w['what']}")
         return 0
     if verb == 'run':

@@ -34,6 +34,7 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 - **Maintenance and off.** A window or a switch refuses new requests with `Retry-After`, lets the ones in flight finish, and loads nothing until it ends.
 - **Pause and resume.** A run, or a whole project, can be paused from the dashboard or `localmodels pause`: its requests in flight finish, the rest wait in the gateway outside the queue until it is resumed.
 - **Heavy runs.** `localmodels heavy run -- COMMAND` queues CPU-heavy jobs (test suites, builds, checks) from every project so they run one at a time, at a lower priority than the models.
+- **Step timings.** `localmodels step NAME -- COMMAND` says how long a step took the last times on this Mac before it runs, then keeps its time. Heavy runs are timed the same way.
 - **Local agents.** `ask` and `batch` run the loaded model with read-only file tools, confined to the calling project's folder.
 - **Durable batches.** Submit embeddings or structured extraction, close the client, and collect the results by ID later. The hub pins the model and resumes unfinished items after a restart.
 - **Dashboard and status.** At `http://localhost:1235`, in the terminal (`localmodels`), and in an optional menu-bar app.

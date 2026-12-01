@@ -33,10 +33,17 @@
   localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy job at a time on
                                  this Mac (a test suite, an app build, a run of checks), first come, first served; COMMAND
                                  runs in its turn at nice 10 or more (--nice 0 keeps its priority), with HEAVY_HELD=1 (a
-                                 heavy run inside it runs at once; so does any with HEAVY=off)
+                                 heavy run inside it runs at once; so does any with HEAVY=off); a timed run: its estimate
+                                 and its steps are said when the turn comes, and its time is kept
   localmodels heavy hold --for PID [--name WHAT] | heavy release --for PID   the turn for a shell script's $$: held until
                                  PID ends or releases it; at once when PID holds it already
-  localmodels heavy              who holds the turn, for how long, and who waits
+  localmodels heavy              who holds the turn, for how long of about how long, and who waits
+  localmodels step NAME -- COMMAND ...   run COMMAND as a timed step: first how long NAME took on this Mac (the median
+                                 and range of its last 5 runs that ended with exit 0, or that none did), then its time is
+                                 kept; inside a run (a heavy run, or a step with no run around it) it is kept under that run
+  localmodels step NAME --estimate | step NAME --took SECONDS [--exit N]   the estimate alone | keep the time of a step a
+                                 script timed itself (--run RUN names its run, else LOCALMODELS_RUN)
+  localmodels step [--run RUN]   the runs on record with their estimates; with --run, that run's steps
   localmodels app install | uninstall   the menu-bar app: built here from app/ with the Command Line Tools' swiftc, signed
                                  ad hoc, in ~/Applications (state icon, on/off per host, two notifications, and a section
                                  for each extension)
@@ -133,7 +140,7 @@ _HOME_SHOWN = '~' + HOME[len(os.path.expanduser('~')):] if HOME.startswith(os.pa
 SIGNPOST = (f"Local models on this Mac (LM Studio) are shared through the local-models hub: its rules live in {_HOME_SHOWN}/GUIDE.md "
             f"(or the local-models tools' guide). Send requests to {llmshare.HUB}/v1, never directly to LM Studio's port 1234. "
             "<!-- local-models hub signpost -->")
-TESTS = ('test_crashes.py', 'test_rules.py', 'test_mutations.py', 'test_gateway.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
+TESTS = ('test_crashes.py', 'test_rules.py', 'test_mutations.py', 'test_gateway.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
 
 
 def ago(t): return time.strftime('%H:%M', time.localtime(t))
@@ -1490,23 +1497,36 @@ def keep_receipt(digest, name, interp, note):
     except OSError: pass                                      # not recorded: a receipt only saves time
 
 
+SUITES = "the hub's sandbox tests"                       # the run each suite's time is kept under (timings.py)
+
+
 def run_tests(quiet=False, reuse=False):
     """The sandbox tests (no model touched): -> [(name, ok, last line or the failures)]. Each pass leaves a receipt;
-    with reuse (the push), a suite with a receipt for this code and this Python is not run again."""
-    out = []
+    with reuse (the push), a suite with a receipt for this code and this Python is not run again. Each suite's estimate
+    is said before it runs (unless quiet) and its time kept after; the whole pass's time is kept when every suite ran."""
+    from . import timings
+    out, began, every = [], time.time(), [True]
     digest = code_digest()
     interp = _interp(PY)
     def held(name, interp):
         r = receipt(digest, name, interp) if reuse else None
         if r: out.append((name, True, f"{r['note']} (held: passed on this code at {time.strftime('%H:%M', time.localtime(r['at']))})"))
+        if r: every[0] = False
         return bool(r)
+    def suite(name, argv):
+        if not quiet: print(f'  step: {name}, {timings.words(timings.estimate(name, SUITES))}', flush=True)
+        t0, load = time.time(), os.getloadavg()[0]
+        p = _suite(argv)
+        timings.record(name, time.time() - t0, p.returncode, SUITES, load=load)
+        return p
+    if not (quiet or reuse): print(f'  {SUITES}: {timings.words(timings.estimate(SUITES))}', flush=True)
     for name in TESTS:
         path = os.path.join(HOME, 'tests', name)
         if not os.path.exists(path):                          # a listed suite that is gone fails the gate; a copy with no tests/ has none to run
             if os.path.isdir(os.path.join(HOME, 'tests')): out.append((name, False, 'listed in cli.TESTS but missing from tests/'))
             continue
         if held(name, interp): continue
-        try: p = _suite([PY, path])
+        try: p = suite(name, [PY, path])
         except subprocess.SubprocessError as e: out.append((name, False, str(e))); continue
         fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
         last = (p.stdout.strip().split('\n') or [''])[-1]
@@ -1522,7 +1542,7 @@ def run_tests(quiet=False, reuse=False):
             path = os.path.join(HOME, 'tests', name)
             if not os.path.exists(path): continue
             if held(name[:-3] + ' under 3.9.py', interp39): continue
-            try: p = _suite([old, path])
+            try: p = suite(name[:-3] + ' under 3.9.py', [old, path])
             except subprocess.SubprocessError as e: out.append((name[:-3] + ' under 3.9.py', False, str(e))); continue
             fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
             last = (p.stdout.strip().split('\n') or [''])[-1]
@@ -1531,8 +1551,12 @@ def run_tests(quiet=False, reuse=False):
     if swiftc() and os.path.exists(os.path.join(HOME, 'app', 'tests', 'main.swift')):
         swift = _interp_swift()
         if not held('test_menubar.swift', swift):
+            if not quiet: print(f"  step: test_menubar.swift, {timings.words(timings.estimate('test_menubar.swift', SUITES))}", flush=True)
+            t0, load = time.time(), os.getloadavg()[0]
             out.append(app_tests())
+            timings.record('test_menubar.swift', time.time() - t0, 0 if out[-1][1] else 1, SUITES, load=load)
             if out[-1][1]: keep_receipt(digest, 'test_menubar.swift', swift, out[-1][2])
+    if every[0] and out: timings.record(SUITES, time.time() - began, 0 if all(x[1] for x in out) else 1)
     return out
 
 
@@ -2213,6 +2237,9 @@ def main(argv):
     if argv[:1] == ['heavy']:                            # before the flag rewriting: COMMAND's own flags pass untouched
         from . import heavy
         return heavy.cmd(argv[1:])
+    if argv[:1] == ['step']:                             # the same: a step's COMMAND keeps its own flags
+        from . import timings
+        return timings.cmd(argv[1:])
     a = []
     for x in argv:                                       # --flag=value is --flag value; --dry-run is --dry
         if x.startswith('--') and '=' in x: a += x.split('=', 1)
@@ -2276,7 +2303,12 @@ def main(argv):
         return batch(dict(jobs=a[0], dir=opt(a, '--dir'), parallel=int(par) if par is not None else None, model=opt(a, '--model'), peers=opt(a, '--peers')))
     if verb == 'check': return check()
     if verb == 'install':
-        w = num(a, '--wait', 1.5); return install(w * 60, plugin='--plugin' in a, dry='--dry' in a, no_claude='--no-claude' in a, force='--force' in a) if w is not None else 2
+        w = num(a, '--wait', 1.5)
+        if w is None: return 2
+        go = lambda: install(w * 60, plugin='--plugin' in a, dry='--dry' in a, no_claude='--no-claude' in a, force='--force' in a)
+        if '--dry' in a: return go()
+        from . import timings
+        return timings.around('localmodels install', go)
     if verb == 'uninstall': return uninstall()
     if verb in ('start', 'stop', 'restart', 'rollback'): return door(verb, a)
     if verb == 'gateway':
