@@ -489,7 +489,31 @@ def snapshot():
     cs = recent_sessions(users=clients)
     return dict(time=time.strftime('%H:%M:%S'), door=door(), lmstudio=lmstudio(), users=clients, sessions=cs, claude=sessions.by_source(cs)['Claude Code'],
                 last_hour=last_hour(), top=every('top', 5, top), mac=local, extra=extra, crashes=every('crashes', 5, crash_view),
-                maintenance=maint.view(), switching=maint.switching(), peers=remote, pool=pool(local, remote))
+                maintenance=maint.view(), switching=maint.switching(), peers=remote, pool=pool(local, remote), heavy=heavy_queue())
+
+
+def heavy_queue():
+    """The heavy-run queue (heavy.queue), or None; a failure to read it is recorded and shows as no queue."""
+    try:
+        from . import heavy
+        return heavy.queue()
+    except Exception as e:
+        from . import errors; errors.record('dash: heavy runs', e)
+        return None
+
+
+def heavy_lines(q):
+    """The heavy-run queue as plain lines: the holder with its time so far and estimate, then each waiter in order."""
+    if not q: return []
+    from .timings import span
+    out = []
+    if q.get('pid') is not None:
+        est = '' if not q.get('expect') else (f" of about {span(q['expect'])}" if q.get('left', 0) >= 0 else f", {span(-q['left'])} over its {span(q['expect'])}")
+        out.append(f"heavy run  {q.get('project') or '?'} · {q['what']} · {span(q['seconds'])}{est}")
+    for i, w in enumerate(q.get('waiting') or [], 1):
+        turn = '' if w.get('turn_in') is None else ' · turn in about ' + span(w['turn_in']) if w['turn_in'] >= 60 else ' · next'
+        out.append(f"waiting {i}  {w.get('project') or '?'} · {w['what']} · {span(w['seconds'])}{turn}")
+    return out
 
 
 def crash_view():
@@ -623,6 +647,7 @@ def show(s, w=80, h=24):
         for j in b.get('now', [])[:3]:
             L.append(f"    {k('agent', 'y')} {(j['job'] + (' · ' + j['step'] if j.get('step') else ''))[:44]:<44} {prog(j['pct'], j['left'], j['since'])}")
     if not L: L.append('  ' + k('no active clients', 'd'))
+    L += ['  ' + k(x, 'y' if x.startswith('heavy') else 'd') for x in heavy_lines(s.get('heavy'))]   # CPU-heavy jobs: why builds and the models may be slow
     sections.append(['clients', L, 1])
     # Coding sessions, every project
     cs = s.get('sessions', s.get('claude', []))

@@ -374,9 +374,31 @@ func hubGlance(_ snap: [String: Any], now: Double) -> Glance {
     g.summary = slots > 0 ? "\(busy) of \(slots) slots active" + (peersOnly ? " on peers" : "") + (queued > 0 ? " · \(queued) queued" : "")
         : peersOnly ? "local models off; no peer reachable" : off ? "local models switched off" : inMaintenance ? "in maintenance" : "no instance loaded"
     g.lines = [Line(title: g.summary.prefix(1).uppercased() + g.summary.dropFirst())]
+        + heavyLines(snap["heavy"])
         + alerts.map { Line(title: $0, action: .openDashboard) }
         + hosts
     return g
+}
+
+/// A stretch of time as the dashboard says it: "40 s", "12 min", "2 h 15 min".
+func spanText(_ s: Double) -> String {
+    let s = max(0, s.rounded())
+    if s < 90 { return "\(Int(s)) s" }
+    let m = Int((s / 60).rounded())
+    return m < 90 ? "\(m) min" : "\(m / 60) h" + (m % 60 > 0 ? " \(m % 60) min" : "")
+}
+
+/// The heavy-run queue (the snapshot's "heavy") in one line: a CPU-heavy job slows builds and the models alike, so the
+/// glance says one is going and how many wait; the dashboard has the order and the estimates. Nothing when it is empty.
+func heavyLines(_ v: Any?) -> [Line] {
+    guard let q = v as? [String: Any] else { return [] }
+    let n = list(q["waiting"]).count, wait = n > 0 ? " · \(n) waiting" : ""
+    guard q["pid"] != nil, !(q["pid"] is NSNull) else { return n > 0 ? [Line(title: "Heavy runs: \(n) waiting", action: .openDashboard)] : [] }
+    let project = str(q["project"]), expect = num(q["expect"])
+    let title = "Heavy run: \(str(q["what"]))" + (project.isEmpty ? "" : " (\(project))") + " for \(spanText(num(q["seconds"]) ?? 0))"
+        + (expect.map { " of about \(spanText($0))" } ?? "") + wait
+    let cut = fit(title)
+    return [Line(title: cut.title, action: .openDashboard, tooltip: cut.tooltip)]
 }
 
 /// Events not notified before. The first glance after launch only records what is already there.

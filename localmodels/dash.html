@@ -151,6 +151,11 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .others { display: flex; flex-direction: column; gap: 1px; padding-top: 5px; }
 .others .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* room for a button's outline */
 .others .oth b { color: var(--ink); font-weight: 500; }
+.runrow + .heavyq, .others + .heavyq { border-top: 1px solid var(--ring); }   /* the heavy-run queue: CPU-heavy jobs, one at a time (heavy.py) */
+.heavyq { display: flex; flex-direction: column; gap: 1px; padding-top: 5px; }
+.heavyq .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.heavyq .oth b { color: var(--ink); font-weight: 500; }
+.ptag.q { color: var(--ink-2); box-shadow: 0 0 0 1px var(--ring); }
 @media (max-width: 1100px) { .runrow { grid-template-columns: 1fr; } }
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
 .soc .socbody { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -1176,6 +1181,24 @@ function keepButtons(box, draw) {  // redraw a box, keeping each pause button th
   for (const x of box.querySelectorAll('button[data-pause]')) { const keep = old.get(sig(x)); if (keep && keep !== x) { x.replaceWith(keep); old.delete(sig(x)); } }
 }
 
+function heavyLines(q) {           // the heavy-run queue (heavy.queue): the run that holds the turn, then each waiter in order with when its turn comes
+  if (!q) return null;
+  const now = Date.now() / 1000, lines = [], who = r => [el('b', {}, r.project || 'a project'), ` · ${r.what}`];
+  if (q.pid != null) {
+    const est = q.expect ? (q.left >= 0 ? ` · ~${span(q.expect)} expected, ~${span(q.left)} left` : ` · ${span(-q.left)} over its ~${span(q.expect)}`) : ' · no earlier run on this Mac';
+    lines.push(el('div', {class: 'oth', title: `holds the heavy-run turn (localmodels heavy): process ${q.pid}` + (q.expect ? `; estimate: the median of its last good runs on this Mac` : '')},
+      el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · started ${dayClock(q.since || now - q.seconds)} · running ${span(q.seconds)}`, est));
+  } else lines.push(el('div', {class: 'oth'}, el('span', {class: 'ptag q'}, 'heavy runs'), 'the turn is free; the first waiter takes it now'));
+  q.waiting.forEach((w, i) => {
+    const turn = w.turn_in == null ? 'turn: no estimate (a run ahead has no earlier run on this Mac)'
+      : w.turn_in < 60 ? (i === 0 && q.pid != null ? 'turn: next, when the run ahead ends' : 'turn: now')
+      : `turn ~${finishAt(now + w.turn_in)} (in ~${span(w.turn_in)})`;
+    lines.push(el('div', {class: 'oth', title: `waiting for the heavy-run turn since ${dayClock(w.came || now - w.seconds)}` + (w.expect ? `; its own estimate ~${span(w.expect)}` : '')},
+      el('span', {class: 'ptag q'}, `waiting ${i + 1}`), ...who(w), ` · waiting ${span(w.seconds)} · ${turn}`));
+  });
+  return el('div', {class: 'heavyq'}, ...lines);
+}
+
 function renderRuns() {            // the runs: a block each, then submitted batches and pauses with no request now, a line each
   const box = $('runs'), us = S.users || [], subs = S.batches || [];
   const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
@@ -1188,11 +1211,14 @@ function renderRuns() {            // the runs: a block each, then submitted bat
       el('b', {}, p.project), p.run ? ` · ${p.run}` : ' · every request', ` · since ${clock(p.at)} · no request of it now`)),
     ...subs.map(b => el('div', {class: 'oth'}, el('b', {}, b.project), ` · submitted batch · ${b.state} · ${b.done} of ${b.total} done`
       + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : '')))));
+  const hq = heavyLines(S.heavy);
+  if (hq) out.push(hq);
   if (!out.length) out.push(el('div', {class: 'empty'}, 'No run is going on.'));
   keepButtons(box, () => box.replaceChildren(...out));
   steady($('runs-card'), 'runs');
   $('runs-hint').textContent = (runs.length ? 'who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate'
-    : 'work a program names as a run (X-Run): its progress, finish and pace') + (rest.length ? ` · programs with no run: Sessions and clients, below` : '');
+    : 'work a program names as a run (X-Run): its progress, finish and pace') + (hq ? ' · heavy runs: CPU-heavy jobs of every project, one at a time' : '')
+    + (rest.length ? ` · programs with no run: Sessions and clients, below` : '');
 }
 
 function clientRow(u) {            // a program using the models with no run: what it is, from where, what it is doing; pausable while it has work

@@ -132,6 +132,41 @@ def main():
     t('screens show the display name', heavy.view()['project'] == 'Shown X' and '(Shown X)' in heavy.words(), heavy.words())
     names.set_private('Shown X', True)
     t("a private project's label is not shown", heavy.view()['what'] == 'a heavy run' and heavy.view(raw=True)['what'] == 'nightly suite', heavy.view())
+    names.set_private('Shown X', False)
+    heavy.release(os.getpid())
+
+    # the dashboard's queue (heavy.queue, the snapshot's "heavy"): the holder's time left and each waiter's turn from the timings
+    from localmodels import timings, web
+    t('an empty queue is None', heavy.queue() is None)
+    for _ in range(3): timings.record('nightly suite', 600, 0)
+    timings.record('app build', 120, 0)
+    heavy.take('nightly suite', os.getpid(), project='proj-x')
+    ws = []
+    for what in ('app build', 'never ran', 'app build'):
+        ws.append(lm('run', '--name', what, '--', sys.executable, '-c', 'pass')); until(lambda n=len(ws): len(heavy.waiting(raw=True)) == n, 5)
+    q = heavy.queue(raw=True)
+    turns = [w['turn_in'] for w in q['waiting']]
+    t('the holder: its label, project, start, time so far, estimate and time left',
+      q['what'] == 'nightly suite' and q['project'] == 'proj-x' and abs(q['since'] - (time.time() - q['seconds'])) < 3 and q['expect'] == 600
+      and 595 <= q['left'] <= 600, q)
+    t("each waiter in order, with its own estimate and when its turn comes: the holder's time left, plus each estimate ahead; "
+      "none after a run with no earlier one", [w['what'] for w in q['waiting']] == ['app build', 'never ran', 'app build']
+      and [w['expect'] for w in q['waiting']] == [120, None, 120] and 595 <= turns[0] <= 600 and 715 <= turns[1] <= 720 and turns[2] is None, q['waiting'])
+    from localmodels import dash
+    lines = dash.heavy_lines(q)
+    t('the terminal dash: the holder of about its estimate, then each waiter with its turn',
+      len(lines) == 4 and lines[0].startswith('heavy run  proj-x · nightly suite') and 'of about 10 min' in lines[0]
+      and 'turn in about 10 min' in lines[1] and 'turn in about 12 min' in lines[2] and 'turn' not in lines[3].split('·')[-1], lines)
+    t('the snapshot carries it', web._snapshot().get('heavy', {}).get('what') == 'nightly suite')
+    took = time.time() - 60
+    os.utime(os.path.join(heavy._lock(), 'pid'), (took, took))
+    with open(os.path.join(heavy._lock(), 'expect'), 'w') as f: f.write('30')
+    q = heavy.queue(raw=True)
+    t('a holder past its estimate: its start stays when the estimate is written, left goes negative, and the next turn is now',
+      59 <= q['seconds'] <= 62 and q['left'] < 0 and q['waiting'][0]['turn_in'] == 0, q)
+    os.unlink(os.path.join(heavy._lock(), 'expect'))
+    for w in ws: w.kill(); w.wait()
+    until(lambda: not heavy.waiting(raw=True), 5)
     heavy.release(os.getpid())
     t('free at the end', heavy.holder() == '' and not os.listdir(heavy._queue()))
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())

@@ -157,6 +157,13 @@ let menuJSON = #"{"menu": 1, "summary": "3 of 8 items ready", "alerts": [{"title
     + #" "events": [{"key": "done:42", "title": "Job 42 finished", "body": "all good"}]}"#
 let hubSnap = snap(#"{"about": {"version": "1.2.3"}, "door": {"up": true, "queue": {}}, "maintenance": null, "lmstudio": {"families": [\#(fam)]}, "peers": [], "crashes": {"down": []}}"#)
 let withExt = glance(hubSnap, now: now, extensions: [ExtensionPage(ext: ex!, menu: snap(menuJSON))])
+let heavySnap = snap(#"{"about": {"version": "1.2.3"}, "door": {"up": true, "queue": {}}, "maintenance": null, "lmstudio": {"families": [\#(fam)]}, "peers": [], "crashes": {"down": []}, "heavy": {"pid": "41", "what": "suite", "project": "proj", "seconds": 720, "expect": 1080, "waiting": [{"what": "build", "project": "other", "seconds": 60, "turn_in": 360}]}}"#)
+let hl = hubGlance(heavySnap, now: now).lines
+t("a heavy run: one line under the summary, its time so far of about its estimate and how many wait; a click opens the dashboard",
+  hl.count > 1 && hl[1] == Line(title: "Heavy run: suite (proj) for 12 min of about 18 min · 1 waiting", action: .openDashboard), "\(hl.map(\.title))")
+t("an empty queue adds no line", !hubGlance(hubSnap, now: now).lines.contains { $0.title.hasPrefix("Heavy") })
+t("waiters with the turn free: a count", heavyLines(["pid": NSNull(), "waiting": [["what": "a"], ["what": "b"]]]) == [Line(title: "Heavy runs: 2 waiting", action: .openDashboard)])
+t("a heavy run never lights the dot", !hubGlance(heavySnap, now: now).attention)
 let at = withExt.lines.firstIndex { $0.title == "Example Tool — First Project" } ?? -1
 let sec = at >= 0 ? Array(withExt.lines[at...]) : []
 t("its section: in the menu itself (no submenu to open first), after the hosts, under its name as a host is",

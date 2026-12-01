@@ -156,30 +156,63 @@ def _ticket(path):
     except (OSError, ValueError, AttributeError): return 'a run', ''
 
 
+def _expect(what):
+    """The estimate in seconds a heavy run labeled what has from its earlier runs on this Mac (timings.py), or None."""
+    est = timings.estimate(what)
+    return round(est['mid'], 1) if est else None
+
+
 def waiting(raw=False):
-    """The waiters, oldest first: what, project, seconds."""
-    out = []
+    """The waiters, oldest first: what, project, came (when its ticket was taken), seconds, expect (the run's estimate in
+    seconds from its earlier runs, or None)."""
+    out, now = [], time.time()
     for p, _, came in _tickets():
         what, project = _ticket(p)
+        expect = _expect(what)
         project, what = _shown(project, what, raw)
-        out.append(dict(what=what, project=project, seconds=round(time.time() - came)))
+        out.append(dict(what=what, project=project, came=round(came, 1), seconds=round(now - came), expect=expect))
     return out
 
 
 def view(raw=False):
-    """The turn: None when free, else pid, what, project, seconds, expect (the run's estimate in seconds, or None), and
-    the waiters; as the screens show them unless raw."""
+    """The turn: None when free, else pid, what, project, since, seconds, expect (the run's estimate in seconds, or None),
+    and the waiters; as the screens show them unless raw. A turn held with `hold` has no estimate written in the lock, so
+    its label's earlier runs give one."""
     with _guard():
         h = _holder_locked()
         if not h: return None
         lock = _lock()
-        try: since = os.stat(lock).st_mtime
-        except OSError: return None
+        try: since = os.stat(os.path.join(lock, 'pid')).st_mtime     # written once when the turn is taken; the folder's own
+        except OSError:                                                # time moves when the run's estimate is written into it
+            try: since = os.stat(lock).st_mtime
+            except OSError: return None
         project, what = _read(os.path.join(lock, 'project')), _read(os.path.join(lock, 'what')) or 'a run'
         try: expect = float(_read(os.path.join(lock, 'expect'))) or None
         except ValueError: expect = None
+    if expect is None: expect = _expect(what)
     project, what = _shown(project, what, raw)
-    return dict(pid=h, what=what, project=project, seconds=round(time.time() - since), expect=expect, waiting=waiting(raw))
+    return dict(pid=h, what=what, project=project, since=round(since, 1), seconds=round(time.time() - since), expect=expect, waiting=waiting(raw))
+
+
+def queue(raw=False):
+    """The queue as the dashboard draws it: None when nothing holds the turn and nothing waits, else view()'s fields (pid
+    None when the turn is free) and, for the holder, left (its estimate less its time so far; negative once over) and,
+    for each waiter, turn_in: the seconds until its turn comes, the holder's time left (none once over) plus the
+    estimate of each waiter ahead of it, or None as soon as one of those has no estimate."""
+    v = view(raw)
+    if v is None:
+        w = waiting(raw)
+        if not w: return None
+        v = dict(pid=None, waiting=w)
+    ahead = None if v['pid'] is None else v.get('expect')
+    if v['pid'] is not None and ahead is not None:
+        v['left'] = round(ahead - v['seconds'])
+        ahead = max(0.0, ahead - v['seconds'])
+    elif v['pid'] is None: ahead = 0.0
+    for w in v['waiting']:
+        w['turn_in'] = None if ahead is None else round(ahead)
+        ahead = None if ahead is None or w.get('expect') is None else ahead + w['expect']
+    return v
 
 
 def words(v=None):
