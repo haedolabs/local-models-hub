@@ -226,6 +226,7 @@ class Worker:
         self.pid, self.gen, self.release, self.proc = pid, gen, release, proc
         self.role, self.conn, self.ready, self.accepting, self.keys = 'warming', None, False, False, []
         self.started, self.progress_at, self.progress, self.failed = now(), now(), {}, None
+        self.warm_cpu = cpu_ticks()
         self.go_at, self.drain_at, self.listing, self.internal0 = None, None, None, None
         self.protocol = None                 # the shared-state protocol it said in its hello (a deploy compares with it)
         self.saturated, self.go_cpu = None, None   # its self-test ran out of time on a saturated CPU (the busy fraction); the CPU at go
@@ -284,8 +285,7 @@ class Supervisor:
 
     def begin(self, release_dir, why, urgent=False):
         """A worker to serve when none does: the deploy steps without a client waiting (ready, go, accepting)."""
-        self.deploy = dict(release=release_dir, c=None, overlap=not urgent, started=now(), respawns=0, why=why, wait=0, worker=None, state='start', old=None,
-                           cpu0=cpu_ticks())
+        self.deploy = dict(release=release_dir, c=None, overlap=not urgent, started=now(), respawns=0, why=why, wait=0, worker=None, state='start', old=None)
         self.advance()
 
     def digest(self): return supervisor_digest(HERE)
@@ -582,8 +582,7 @@ class Supervisor:
             return self.reply(c, False, why='upgrade-required', supervisor=info.get('supervisor'))
         cur = max(self.serving(), key=lambda x: x.gen, default=None)
         same_protocol = self.same_protocol(info, cur)
-        self.deploy = dict(release=d, c=c, overlap=overlap and same_protocol, started=now(), respawns=0, why=why, wait=wait, worker=None, state='start', old=cur,
-                           cpu0=cpu_ticks())
+        self.deploy = dict(release=d, c=c, overlap=overlap and same_protocol, started=now(), respawns=0, why=why, wait=wait, worker=None, state='start', old=cur)
         self.say(c, f"deploying {name}" + ('' if self.deploy['overlap'] else ' (no overlap: the shared state format changes)'))
         self.advance()
 
@@ -619,7 +618,7 @@ class Supervisor:
             dp['state'] = 'warming'; return
         if st == 'warming':
             if b.failed or getattr(b, 'exited', False): return self.failed(b, b.failed or 'exited while warming', saturated=b.saturated)
-            over, busy = out_of_time(dp['started'], dp.get('cpu0'), READY_MAX)
+            over, busy = out_of_time(b.started, b.warm_cpu, READY_MAX)
             if over: return self.failed(b, f'not ready within {READY_MAX * STRETCH if busy else READY_MAX} s', abort=True, saturated=busy)
             if busy and not dp.get('stretched'):
                 dp['stretched'] = True
@@ -810,7 +809,7 @@ class Supervisor:
             if os.path.basename(target) in (self.state.get('bad') or []): pass   # no release left to try: fail-open comes
             elif not [w for w in self.workers.values() if w.role == 'warming']: self.begin(target, 'replace', urgent=True)
         if self.serving(): self.replace_fails = 0
-        if live: self.no_worker_since = None
+        if live or (self.deploy and self.deploy['state'] == 'waiting-old'): self.no_worker_since = None
         elif self.no_worker_since is None: self.no_worker_since = t
         elif t - self.no_worker_since > FAILOPEN_AFTER and not self.state.get('failopen'): self.failopen()
         fo = self.state.get('failopen')

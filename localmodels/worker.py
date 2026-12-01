@@ -443,7 +443,7 @@ class Worker:
         marks = [dict(m) for m in list(gateway._marks.values())]
         queued = sum(1 for m in marks if m.get('state') == 'queued')
         answering = sum(1 for m in marks if m.get('state') == 'answering')
-        oldest = min((float(m.get('t0') or m.get('since') or time.time()) for m in marks), default=None)
+        oldest = min((float(m.get('since') or m.get('t0') or time.time()) for m in marks), default=None)
         es = errors.summary(10)
         return dict(open=gateway.conns(), queued=queued, answering=answering, oldest=round(time.time() - oldest, 1) if oldest else None,
                     accepting=self.role == 'serving', role=self.role, roles=sorted(self.held), errors=(es or {}).get('count', 0), internal=gateway._internal['n'])

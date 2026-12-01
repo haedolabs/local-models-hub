@@ -39,7 +39,7 @@ keeper did, and every recycle; never content) and keeper.json (what the keeper l
 has read LM Studio's log, any model that is down after a crash, the recycle in progress, the boot and the load settings
 its reload counts belong to).
 """
-import contextlib, fcntl, glob, json, os, re, subprocess, threading, time
+import builtins, contextlib, fcntl, glob, json, os, re, subprocess, threading, time
 
 from . import llmshare
 
@@ -67,7 +67,7 @@ STAMP = re.compile(r'^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]\[(\w+)\](?:\[([^\]]+)
 # API ...", "Generating synchronous v1/responses response", "Streaming response"); a WARN or an ERROR line is the server's too.
 ACCEPTED = ('Running ', 'Generating synchronous', 'Streaming ')
 STEP = 'Prompt processing progress'    # the engine's line about every second while it reads a prompt
-CAUSE = re.compile(r'^- Caused By: (?:Error: )?(The model has crashed.{0,120})')
+CAUSE = re.compile(r'The model has crashed\b(?: without additional information)?\.?(?: \(Exit code: (?:null|-?\d{1,10})\))?')
 ERROR = re.compile(r'^([A-Za-z_][\w.]*(?:Error|Exception)): (.{0,300})')
 FATAL = re.compile(r'Fatal Python error: (.{1,80})')
 LOADING = re.compile(r'\[Endpoint=(loadModel|unloadModel)\] (?:Loading|Unloading) model: (\S+)')
@@ -76,8 +76,8 @@ LOADING = re.compile(r'\[Endpoint=(loadModel|unloadModel)\] (?:Loading|Unloading
 # answers every request in flight when the generation thread dies (measured: "Channel Error", with the instance still
 # listed for a moment). LM Studio's load guardrail ("insufficient system resources") is a refused load, not a crash: no word
 # here matches it.
-ENGINE_WORDS = (r'insufficient memory', r'out of memory', r'kIOGPUCommandBufferCallbackError\w*', r'command buffer execution failed',
-                r'resource limit(?: \(\d+\))?', r'metal::\w+', r'\[metal\]', r'segmentation fault', r'abort trap', r'bus error',
+ENGINE_WORDS = (r'insufficient memory', r'out of memory', r'kIOGPUCommandBufferCallbackError(?:OutOfMemory)?', r'command buffer execution failed',
+                r'resource limit(?: \(\d{1,10}\))?', r'metal::(?:malloc)?', r'\[metal\]', r'segmentation fault', r'abort trap', r'bus error',
                 r'fatal exception', r'generation thread', r'channel error', r'exit code')
 ENGINE = re.compile('|'.join(ENGINE_WORDS), re.I)
 _ENGINE_EACH = [re.compile(w, re.I) for w in ENGINE_WORDS]
@@ -93,6 +93,23 @@ def engine_failure(text):
     return None
 
 
+def _exception(line):
+    name, _, message = line.partition(':')
+    cls = getattr(builtins, name, None)
+    name = name if isinstance(cls, type) and issubclass(cls, BaseException) else 'Engine error'
+    words = engine_failure(message)
+    return f'{name}: {words}' if words else name
+
+
+def _fatal(text):
+    return engine_failure(text) or 'fatal engine error'
+
+
+def _known_instances(fams, seen):
+    configured = {i for b, f in fams.items() for i in llmshare.copy_ids(b, f.get('copies', 1))}
+    return configured | {i for i, s in seen.items() if s.get('key') or s.get('since') or s.get('at')}
+
+
 # ---------------------------------------------------------------- LM Studio's log
 def _t(stamp):
     return time.mktime(time.strptime(stamp, '%Y-%m-%d %H:%M:%S'))
@@ -101,13 +118,14 @@ def _t(stamp):
 def parse(lines, ctx=None):
     """Lines of LM Studio's server log -> (crashes [{at, model, cause, error}], events [(at, 'loadModel' | 'unloadModel' |
     'serverStart', key or id)], the engine's last fatal error (at, words) or None). Keeps only LM Studio's and the engine's
-    own error words, never a request's content: an exception's message is kept only when it is about the engine (Metal,
-    memory, a signal), else just its name. ctx: what the lines before said (the stamp, the model, the last error), kept
-    in keeper.json beside the log position, so a crash split across two looks, or two gateways, is still read whole.
+    own error words, never a request's content: an exception keeps its type and matching failure words. ctx: what the
+    lines before said (the stamp, the model, the last error), kept in keeper.json beside the log position, so a crash
+    split across two looks, or two gateways, is still read whole.
     For the watchdog it also notes, in ctx, when each tag (an instance's identifier) last had an engine line ('engine':
     {tag: at}: an INFO or DEBUG line tagged with it, other than the server's ACCEPTED), the last engine step ('step') and
     the last line of any kind ('line'): times only."""
     ctx = {} if ctx is None else ctx
+    if ctx.get('error'): ctx['error'] = _exception(ctx['error'])
     crashes, events, fatal = [], [], None
     for line in lines:
         if line.startswith('['):
@@ -125,23 +143,23 @@ def parse(lines, ctx=None):
                 if x: events.append((ctx['at'], x.group(1), x.group(2)))
             elif 'Fatal Python error' in line:
                 x = FATAL.search(line)
-                if x: fatal = (ctx['at'], x.group(1).strip())
+                if x: fatal = (ctx['at'], _fatal(x.group(1)))
             elif line.endswith('Server started.') or 'HTTP server listening on port' in line:
                 events.append((ctx['at'], 'serverStart', ''))
             continue
         if line.startswith('- Caused By:'):
-            x = CAUSE.match(line)
+            x = CAUSE.match(line[len('- Caused By:'):].lstrip().removeprefix('Error: '))
             if x and ctx.get('model'):
                 err = ctx.get('error') if ctx.get('error_at', 0) >= ctx.get('at', 0) - 30 else None
-                crashes.append(dict(at=ctx['at'], model=ctx['model'], cause=x.group(1).strip(), error=err))
+                crashes.append(dict(at=ctx['at'], model=ctx['model'], cause=x[0], error=err))
             continue
         x = ERROR.match(line)
         if x:
-            ctx['error'] = (x.group(1) + (': ' + x.group(2).strip() if ENGINE.search(x.group(2)) else ''))[:200]
+            ctx['error'] = _exception(x.group(0))
             ctx['error_at'] = ctx.get('at', 0)
         elif line.startswith('Fatal Python error'):                       # a fatal error can come on a line of its own, without a stamp
             x = FATAL.search(line)
-            if x: fatal = (ctx.get('at', 0), x.group(1).strip())
+            if x: fatal = (ctx.get('at', 0), _fatal(x.group(1)))
     return crashes, events, fatal
 
 
@@ -213,7 +231,14 @@ def records(days=7):
             for line in open(path):
                 try: r = json.loads(line)
                 except ValueError: continue
-                if r.get('at', 0) >= since: out.append(r)
+                if r.get('at', 0) < since: continue
+                if r.get('event') == 'crash':              # older records contain the engine's original diagnostic
+                    if r.get('error'): r['error'] = _exception(r['error'])
+                    cause = r.get('cause') or ''
+                    if (m := CAUSE.match(cause)): r['cause'] = m[0]
+                    elif cause.startswith('engine terminated (Fatal Python error:'):
+                        r['cause'] = f'engine terminated (Fatal Python error: {_fatal(cause)})'
+                out.append(r)
         except OSError: pass
     return sorted(out, key=lambda r: r.get('at', 0))
 
@@ -269,7 +294,12 @@ def watch(rows, listed_at=None, busy=None, now=None):
         ctx = st.setdefault('logctx', {})                                  # kept across looks and gateways (see parse)
         found, events, fatal = parse(_new_lines(st), ctx)
         seen, down, last = st.setdefault('seen', {}), st.setdefault('down', {}), st.setdefault('last', {})
+        known = _known_instances(fams, seen) | set(have) | set(api or {})
+        if ctx.get('model') not in known: ctx['model'] = None
+        known_families = {llmshare.family(i) for i in known}
+        for base in down.keys() - known_families: del down[base]
         if fatal: st['fatal'] = dict(at=fatal[0], words=fatal[1])
+        elif st.get('fatal'): st['fatal']['words'] = _fatal(st['fatal'].get('words'))
         eng = st.setdefault('engine', {})                                 # each instance's last engine line (watchdog.py)
         for i, at in (ctx.pop('engine', None) or {}).items():
             if i in seen or i in have: eng[i] = max(at, eng.get(i, 0))
@@ -282,6 +312,7 @@ def watch(rows, listed_at=None, busy=None, now=None):
         restarted = any(verb == 'serverStart' for _, verb, _ in events)
         # a copy named in a crash line is down, whatever the listing in hand says; one crash per copy per life
         for c in found:
+            if c['model'] not in known: continue
             lst, since = last.get(c['model'], 0), (seen.get(c['model']) or {}).get('since') or 0
             if c['at'] <= lst or (c['at'] - lst < 120 and since <= lst): continue
             last[c['model']] = c['at']
@@ -724,7 +755,10 @@ def scan(days=7):
         found += [dict(x, log=os.path.basename(f)) for x in c]; loads += l
     known = [r for r in records(days + 1) if r.get('event') == 'crash']
     fams, added, last = llmshare.settings().get('families') or {}, [], {}
+    instances = _known_instances(fams, _read().get('seen') or {})
+    loaded_families = {key for _, verb, key in loads if verb == 'loadModel'}
     for c in found:
+        if c['model'] not in instances and llmshare.family(c['model']) not in loaded_families: continue
         if c['at'] - last.get(c['model'], 0) < 120: continue
         last[c['model']] = c['at']
         if any(r.get('model') == c['model'] and abs(r.get('at', 0) - c['at']) < 120 for r in known): continue

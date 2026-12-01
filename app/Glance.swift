@@ -303,7 +303,8 @@ func hubGlance(_ snap: [String: Any], now: Double) -> Glance {
 
     // this Mac's slots
     let fams = list(dict(snap["lmstudio"])["families"]).filter { str($0["kind"]) != "embedding" }
-    let localBusy = off ? 0 : fams.reduce(0) { $0 + int($1["busy"]) }, localSlots = off ? 0 : fams.reduce(0) { $0 + int($1["at_once"]) }
+    let localBusy = off || refusing ? 0 : fams.reduce(0) { $0 + int($1["busy"]) }
+    let localSlots = off || refusing ? 0 : fams.reduce(0) { $0 + int($1["at_once"]) }
     var busy = localBusy, slots = localSlots
 
     // the hosts: this Mac, then each peer

@@ -229,7 +229,7 @@ def rates(rows, now):
     by = collections.defaultdict(list)
     for r in rows:
         copy, toks, at = r.get('copy'), r.get('completion_tokens') or 0, r.get('at') or 0
-        work = (r.get('seconds') or 0) - (r.get('waited') or 0)
+        work = llmshare.answer_seconds(r)
         if r.get('status') == 200 and copy and toks > 0 and work > 0 and now - RATE_WINDOW <= at <= now: by[copy].append((at, toks, work))
     return {c: sum(x[1] for x in xs) / sum(x[2] for x in xs) for c, xs in ((c, sorted(xs)[-RATE_LAST:]) for c, xs in by.items())}
 
@@ -259,17 +259,16 @@ def _history(minutes):
             lo, hi = t0 + i * step, t0 + (i + 1) * step
             add(i, (min(b, hi) - max(a, lo)) / step); i += 1
     for r in rows:
-        end, dur, wait = r.get('at', 0), r.get('seconds') or 0, r.get('waited') or 0
-        start = end - dur
+        end, work, wait = r.get('at', 0), llmshare.answer_seconds(r), r.get('waited') or 0
+        began = end - work
         p = names.project(r.get('project'))
-        spread(start, start + wait, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
-        spread(start + wait, end, lambda i, s, p=p: answering[p].__setitem__(i, answering[p][i] + s))
-        work = max(0.001, end - start - wait)
+        spread(began - wait, began, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+        spread(began, end, lambda i, s, p=p: answering[p].__setitem__(i, answering[p][i] + s))
         toks = r.get('completion_tokens') or 0
-        if toks: spread(start + wait, end, lambda i, s, k=toks / work: tokens.__setitem__(i, tokens[i] + s * k))   # tokens a second, averaged over the bucket
+        if toks and work: spread(began, end, lambda i, s, k=toks / work: tokens.__setitem__(i, tokens[i] + s * k))
     live, rate, estimated, unmeasured = 0, rates(rows, now), 0, 0
     for f in llmshare.inflight():                       # the requests in flight now: the chart's right edge is the present, not the last finished request
-        p, since = names.project(f.get('project')), f.get('since') or now
+        p, since = names.project(f.get('project')), (f.get('since') or now) + (f.get('paused') or 0)
         if f.get('state') == 'answering':
             a0 = f.get('answering_since') or since
             spread(since, a0, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
@@ -279,7 +278,9 @@ def _history(minutes):
             if not k: unmeasured += 1; continue
             asked = f.get('answer') or 0                # its max_tokens: never counted past what it may write
             spread(a0, min(now, a0 + asked / k) if asked else now, lambda i, s, k=k: inflight.__setitem__(i, inflight[i] + s * k)); estimated += 1
-        else: spread(since, now, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+        else:
+            end = (f.get('paused_at') or since) if f.get('state') == 'paused' else now
+            spread(since, end, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
     under_way = (now - (t0 + (n - 1) * step)) / step    # the last bucket has only begun: its average over the part elapsed,
     if 0 < under_way < 1:                               # so the right edge reads the present instead of dipping
         for xs in (*answering.values(), waiting, tokens, inflight): xs[-1] /= under_way

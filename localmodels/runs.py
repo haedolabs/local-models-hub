@@ -23,7 +23,7 @@ Time left is measured, never assumed: the pace over the last 15 minutes or the l
 back, so it follows a run that speeds up or slows down. Before this run has finished 3 units, the pace of the last run of
 the same name on this Mac; with neither, it says it is estimating. Each Mac's estimate is its own.
 """
-import glob, json, os, re, time
+import glob, hashlib, json, os, re, time
 
 from . import llmshare
 
@@ -67,34 +67,39 @@ def from_headers(h):
 
 
 # ---------------------------------------------------------------- run plans
-def _plan_path(project, run): return os.path.join(PLANS, f'{llmshare._safe(project)}--{llmshare._safe(run)}.json')
+def _identity(project, run):
+    return hashlib.sha256(f'{project}\0{run or ""}'.encode()).hexdigest()
 
 
-def _save(plan):
-    os.makedirs(PLANS, exist_ok=True)
-    llmshare._write(_plan_path(plan['project'], plan['run']), plan)
+def _read_plan(path):
+    try:
+        with open(path) as f: plan = json.load(f)
+    except (OSError, ValueError): return None
+    return plan if isinstance(plan, dict) and isinstance(plan.get('phases'), list) else None
 
 
 def declare(project, run, phases=None, end=False, now=None):
     """Serialize each run's read/modify/write transaction across gateway workers and CLI processes."""
-    path = _plan_path(project, run)
-    with llmshare.flocked(path + '.lock'):
-        return _declare(project, run, phases, end, now)
+    project, run = llmshare.clean(project, 80), llmshare.clean(run, 80)
+    legacy = os.path.join(PLANS, f'{llmshare._safe(project)}--{llmshare._safe(run)}.json')
+    unique = os.path.join(PLANS, _identity(project, run) + '.json')
+    with llmshare.flocked(legacy + '.lock'):
+        # Keep the first owner's file in place: an older worker can finish updating it during a handoff.
+        path = unique if os.path.isfile(unique) else legacy
+        old = _read_plan(path)
+        if old and (old.get('project'), old.get('run')) != (project, run):
+            path, old = unique, None
+        return _declare(project, run, phases, end, now, path, old)
 
 
-def _declare(project, run, phases=None, end=False, now=None):
+def _declare(project, run, phases, end, now, path, old):
     """Write or update a run's plan: phases matched by name (items, approx, done updated; an items of None forgets the
     size), new ones appended in the order given. end closes the run. A run declared again after it ended starts afresh.
     -> the plan. ValueError, with the reason, for a body the hub cannot take."""
     now = now or time.time()
-    project, run = llmshare.clean(project, 80), llmshare.clean(run, 80)
     if not run: raise ValueError('a plan needs "run": the name the requests send as X-Run')
     if not project: raise ValueError('a plan needs a project (X-Project, or "project" in the body)')
     if phases is not None and not isinstance(phases, list): raise ValueError('"phases" must be a list of {"name", "items", "approx"}')
-    try:
-        old = json.load(open(_plan_path(project, run)))
-        old = old if isinstance(old, dict) and old.get('run') == run and isinstance(old.get('phases'), list) else None
-    except (OSError, ValueError): old = None
     if old and old.get('ended') and not end: old = None
     plan = old or dict(v=1, project=project, run=run, since=now, phases=[])
     have = {p.get('name'): p for p in plan['phases'] if isinstance(p, dict)}
@@ -113,7 +118,7 @@ def _declare(project, run, phases=None, end=False, now=None):
         if 'approx' in p: cur['approx'] = bool(p['approx'])
     if len(plan['phases']) > MAX_PHASES: raise ValueError(f'at most {MAX_PHASES} phases')
     plan.update(updated=now, ended=now if end else None)
-    _save(plan)
+    llmshare._write(path, plan)
     for f in glob.glob(os.path.join(PLANS, '*.json')):     # plans untouched for 30 days go (they hold names and sizes only)
         try:
             if now - os.path.getmtime(f) > 30 * 86400: os.remove(f)
@@ -156,8 +161,7 @@ def paused_for(project, run=None):
 
 def pause_key(project, run=None):
     """An opaque name for a run (or a whole project) a screen can send back without the names: screenshot mode hides them."""
-    import hashlib
-    return hashlib.sha256(f'{project}\0{run or ""}'.encode()).hexdigest()[:16]
+    return _identity(project, run)[:16]
 
 
 def _pauses_write(recs):
@@ -452,10 +456,10 @@ def stats(rows, inflight, project, run, started, now=None, window=3600):
         if d > hi: pace[i] += d - hi; hi = d
     return dict(window=int(span_), pace=pace, pace_step=step, items=items, items_h=items * 3600 / span_, s_item=span_ / items if items else None,
                 requests=len(ok), req_item=per(len(ok)), tok_item=per(out_t), tok_in_item=per(in_t), tok_s=out_t / span_,
-                median_s=_median(max(0.0, (r.get('seconds') or 0) - (r.get('waited') or 0)) for r in ok),
+                median_s=_median(llmshare.answer_seconds(r) for r in ok),
                 median_wait=_median(r.get('waited') or 0 for r in ok), failed=len(failed),
                 failed_by={str(k): v for k, v in collections.Counter(r.get('status') for r in failed).items()},
-                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') != 'answering'),
+                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') not in ('answering', 'paused')),
                 where=dict(where))
 
 

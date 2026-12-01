@@ -58,9 +58,8 @@ def model_info(model, allowed):
         f = (p.get('families') or {}).get(model) or {}
         if p['name'] in allowed and p['state'] == 'up' and f.get('match') and p.get('batch_inference') == 1:
             value = pin(f.get('fingerprint'))
-            contexts = [int(c['context']) for c in f.get('copies') or []
-                        if isinstance(c, dict) and c.get('context') and not c.get('down') and not c.get('draining') and c.get('state') != 'LOADING']
-            if value: candidates.append((value, min(contexts) if contexts else 32768))
+            contexts = [int(c.get('context') or 32768) for c in f.get('copies') or [] if peers.usable_copy(c)]
+            if value and contexts: candidates.append((value, min(contexts)))
     if not candidates: raise ValueError(f'cannot pin {model}: need its loaded fingerprint here or on an approved batch-capable peer')
     fingerprint = candidates[0][0]
     # Every permitted destination must hold the conversation the runner trims to: use the smallest matching context.
@@ -129,13 +128,12 @@ def database(d, write=False):
 
 
 @contextlib.contextmanager
-def lock(d):
-    fd = os.open(os.path.join(d, 'batch.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError: yield False
-        else: yield True
-    finally: os.close(fd)
+def lock(d, name='batch.lock'):
+    fd = os.open(os.path.join(d, name), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+b') as handle:
+        try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: yield None
+        else: yield handle
 
 
 def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed):
@@ -507,14 +505,16 @@ def _runner_failed(d, code):
     """Record a runner's exit with bounded backoff in the durable run itself, so a worker handoff does not forget it."""
     from . import errors
     try:
-        with database(d, True) as db:
-            data = db.execute('SELECT spec FROM run').fetchone()[0]
-            spec = json.loads(data)
-            fails = int(spec.get('runner_fails') or 0) + 1
-            spec['runner_fails'] = fails
-            pause = RUNNER_BACKOFF[min(fails - 1, len(RUNNER_BACKOFF) - 1)]
-            reason = f'batch runner exited {code}; retry in {pause} s'
-            with db:
+        with lock(d) as acquired:
+            if not acquired or not os.path.isfile(marker(d)): return
+            with database(d, True) as db, db:
+                data, state = db.execute('SELECT spec,state FROM run').fetchone()
+                if state == 'completed': return
+                spec = json.loads(data)
+                fails = int(spec.get('runner_fails') or 0) + 1
+                spec['runner_fails'] = fails
+                pause = RUNNER_BACKOFF[min(fails - 1, len(RUNNER_BACKOFF) - 1)]
+                reason = f'batch runner exited {code}; retry in {pause} s'
                 db.execute("UPDATE run SET spec=?,state='waiting',reason=?,wake=?",
                            (json.dumps(spec), reason, time.time() + pause))
     except (OSError, sqlite3.Error, ValueError, TypeError) as e: errors.record('batch runner: record its exit', e)
@@ -532,27 +532,35 @@ def recover(stop=None):
             children.pop(d)
             if code: _runner_failed(d, code)
         jobs = list(queued())
-        used = 0
+        active = set(children)
+        used = sum(child['parallel'] for child in children.values())
         for d in jobs:
+            if d in active: continue
             try:
-                if d in children:
-                    used += children[d]['parallel']; continue
-                if llmshare._flock_test(os.path.join(d, 'batch.lock')):       # a runner held by a draining worker counts too
+                if any(llmshare._flock_test(os.path.join(d, name)) for name in ('runner.lock', 'batch.lock')):
+                    active.add(d)
                     with database(d) as db: spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
                     used += int(spec.get('parallel') or 1)
-            except (OSError, sqlite3.Error, ValueError, TypeError) as e: errors.record('batch recovery: runner budget', e)
+            except (OSError, sqlite3.Error, ValueError, TypeError) as e:
+                errors.record('batch recovery: runner budget', e)
+                used = MAX_RUNNER_THREADS
         for d in jobs:
+            if len(active) >= MAX_RUNNERS or used >= MAX_RUNNER_THREADS: break
             try:
-                if d in children or llmshare._flock_test(os.path.join(d, 'batch.lock')): continue
+                if d in active: continue
                 with database(d) as db:
                     wake, raw = db.execute('SELECT wake,spec FROM run').fetchone()
                     spec = json.loads(raw)
                 if wake > time.time(): continue
                 parallel = max(1, min(MAX_PARALLEL, int(spec.get('parallel') or 1)))
-                if len(children) >= MAX_RUNNERS or used + parallel > MAX_RUNNER_THREADS: continue
-                with open(os.path.join(d, 'run.log'), 'ab') as log:
+                if used + parallel > MAX_RUNNER_THREADS: continue
+                # The reservation is visible across handoff even before the child opens its database.
+                with lock(d, 'runner.lock') as reservation, open(os.path.join(d, 'run.log'), 'ab') as log:
+                    if not reservation: continue
                     p = subprocess.Popen([sys.executable, os.path.join(HOME, 'bin', 'localmodels'), 'agent-run', d],
-                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                                         pass_fds=(reservation.fileno(),))
+                active.add(d)
                 children[d] = dict(process=p, parallel=parallel); used += parallel
             except (OSError, sqlite3.Error, ValueError, TypeError) as e: errors.record('batch recovery', e)
         stop.wait(2)

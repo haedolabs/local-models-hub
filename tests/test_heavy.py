@@ -4,7 +4,8 @@ taken back from a holder that is gone, a shell script's hold for its own pid, re
 the command's priority and exit status, and what the screens show. It runs short sleeps as its heavy jobs and never
 touches the hub's real records. `localmodels check` runs it; so can you: python3 tests/test_heavy.py
 """
-import json, os, subprocess, sys, time
+import json, os, subprocess, sys, threading, time
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _sandbox  # noqa: E402  (first: the state folder points into a temporary folder)
@@ -90,8 +91,37 @@ def main():
     s2 = subprocess.Popen(['sleep', '30'])
     p = lm('hold', '--for', str(s2.pid)); p.wait(10)
     t('release gives the turn back', heavy.holder() == str(s2.pid) and lm('release', '--for', str(s2.pid)).wait(10) == 0 and heavy.holder() == '')
+    heavy.take('first', os.getpid())
+    waiters = [lm('hold', '--for', str(s2.pid)) for _ in range(2)]
+    try:
+        assert until(lambda: len(heavy.waiting()) == 2)
+        heavy.release(os.getpid())
+        t('two queued holds for one parent both return while the parent still owns the turn',
+          until(lambda: all(p.poll() == 0 for p in waiters), 5) and heavy.holder() == str(s2.pid))
+    finally:
+        for p in waiters:
+            if p.poll() is None: p.terminate()
+            p.wait(5)
+        heavy.release(s2.pid)
     t('release by another pid is refused', lm('release', '--for', '1').wait(10) == 1)
     t('a hold for a pid that is gone is refused', lm('hold', '--for', '999999').wait(10) == 1)
+    os.mkdir(heavy._lock())
+    with open(os.path.join(heavy._lock(), 'pid'), 'w') as f: f.write('999999')
+    inspected, resume = threading.Event(), threading.Event()
+    alive = heavy._alive
+    def inspect(pid):
+        if threading.current_thread() is reader and pid == '999999':
+            inspected.set(); resume.wait(5)
+        return alive(pid)
+    reader = threading.Thread(target=heavy.holder)
+    with patch.object(heavy, '_alive', inspect):
+        reader.start()
+        assert inspected.wait(5)
+        taker = threading.Thread(target=heavy.take, args=('replacement', s2.pid))
+        taker.start(); taker.join(0.3)
+        resume.set(); reader.join(5); taker.join(5)
+    t('a stale holder observed during takeover cannot remove the new owner', heavy.holder() == str(s2.pid))
+    heavy.release(s2.pid)
     s2.kill(); s2.wait()
 
     # what the screens show: display names, and a private project's label left out

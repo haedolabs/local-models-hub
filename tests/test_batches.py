@@ -88,6 +88,13 @@ class Durable(unittest.TestCase):
             self.assertEqual(batches.run(folder), 0)
         state = mcp_server.job_status(job, within=self.scope)
         self.assertEqual((state['done'], state['failed']), (2, 1))
+        batches._runner_failed(folder, -9)
+        self.assertEqual(len(list(batches.results(folder))), 2)
+        self.assertEqual(batches.status(folder)['state'], 'completed')
+        batches.enqueue(folder)
+        batches._runner_failed(folder, -9)
+        self.assertEqual(batches.status(folder)['state'], 'completed')
+        batches.run(folder)
         self.assertFalse(mcp_server.job_status(job, within=mcp_server._project(_sandbox.BOX))['ok'])
         self.assertEqual(batches.retry(folder), 1)
         self.assertEqual(mcp_server.job_status(job, within=self.scope)['done'], 1)
@@ -211,6 +218,14 @@ class Durable(unittest.TestCase):
              patch.object(batches.subprocess, 'Popen', side_effect=spawn):
             batches.recover(stop)
         self.assertEqual(processes, [folders[0], folders[2]])   # 3 + 1 threads; the parallel=2 job stays queued
+        for lock_name, max_runners, expected in [('batch.lock', 1, []), ('runner.lock', 2, [folders[2]])]:
+            processes.clear()
+            stop = threading.Event()
+            with batches.lock(folders[0], lock_name), patch.object(batches, 'queued', return_value=folders), \
+                 patch.object(batches, 'MAX_RUNNERS', max_runners), patch.object(batches, 'MAX_RUNNER_THREADS', 4), \
+                 patch.object(stop, 'wait', side_effect=lambda _: stop.set()), patch.object(batches.subprocess, 'Popen', side_effect=spawn):
+                batches.recover(stop)
+            self.assertEqual(processes, expected)
 
         batches._runner_failed(folders[0], -9)
         state = batches.status(folders[0])
@@ -223,11 +238,15 @@ class Durable(unittest.TestCase):
         fingerprint = dict(variant=MODEL + '@8bit', bytes=1024, format='test', definition='abc')
         peer = dict(name='peer', state='up', batch_inference=1,
                     families={MODEL: dict(match=True, fingerprint=fingerprint,
-                                          copies=[dict(context=65536, state='IDLE'), dict(context=16384, state='IDLE')])})
+                                          copies=[dict(context=65536, state='IDLE'), dict(context=16384, state='IDLE'),
+                                                  dict(context=4096, state='IDLE', stalled=True)])})
         with patch.object(llmshare, 'loaded', return_value=[]), patch.object(llmshare, 'read_ok', return_value=False), \
              patch.object(batches.peers, 'view', return_value=[peer]):
             _, _, context = batches.model_info(MODEL, ['peer'])
-        self.assertEqual(context, 16384)
+            self.assertEqual(context, 16384)
+            for copy in peer['families'][MODEL]['copies']: copy['stalled'] = True
+            with self.assertRaisesRegex(ValueError, 'cannot pin'):
+                batches.model_info(MODEL, ['peer'])
 
     def test_two_gateways(self):
         for endpoint in batches.ROUTES:

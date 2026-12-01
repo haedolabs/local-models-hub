@@ -532,6 +532,11 @@ def send(src, target, dest):
 
 
 # ---------------------------------------------------------------- the peer's side: what it tells a front
+def usable_copy(copy):
+    return (isinstance(copy, dict) and copy.get('state') != 'LOADING'
+            and not any(copy.get(k) for k in ('down', 'draining', 'stalled')))
+
+
 def capacity_for(fam, front):
     """How many requests a front may have in flight on a peer for one family: its slots, less those busy with other work
     (its own programs', other fronts'). fam: the family as report() gives it."""
@@ -552,7 +557,7 @@ def report(front=None):
     and how much of it each front sent, so a front sends only what fits. Never content."""
     from . import admission, crashes, models, recycle
     rows, busy, fams = llmshare.loaded(), llmshare.busy_slots(), {}
-    draining, conf = recycle.draining(), llmshare.settings().get('families') or {}
+    draining, stalled, conf = recycle.draining(), crashes.stalled_copies(), llmshare.settings().get('families') or {}
     marks = llmshare.inflight()
     loads = admission.in_flight(marks)
     usable_ids = collections.defaultdict(set)
@@ -564,11 +569,11 @@ def report(front=None):
                                        ctx=dict(budget=0, load=0, by=collections.Counter())))
         down = r['id'] in crashes.down_copies(base)
         n = busy.get(llmshare._safe(r['id']), 0)
-        usable = r['state'] != 'LOADING' and not down and r['id'] not in draining
         b = admission.budget(r['id'])
-        f['copies'].append(dict(id=r['id'], parallel=r.get('parallel') or 1, context=r.get('context'), state=r['state'], busy=n, down=down, draining=r['id'] in draining,
-                                ctx=loads.get(r['id'], 0), budget=b))
-        if usable:
+        copy = dict(id=r['id'], parallel=r.get('parallel') or 1, context=r.get('context'), state=r['state'], busy=n,
+                    down=down, draining=r['id'] in draining, stalled=r['id'] in stalled, ctx=loads.get(r['id'], 0), budget=b)
+        f['copies'].append(copy)
+        if usable_copy(copy):
             usable_ids[base].add(r['id'])
             f['slots'] += max(1, r.get('parallel') or 1); f['busy'] += n
             f['ctx']['budget'] += b; f['ctx']['load'] += loads.get(r['id'], 0)
@@ -578,9 +583,10 @@ def report(front=None):
         f = fams.get(llmshare.family(m.get('copy') or m.get('model')))
         if not f: continue
         if m.get('from'):
-            f['answering'][m['from']] += 1; f['ctx']['by'][m['from']] += int(m.get('ctx') or 0)
+            f['answering'][m['from']] += 1
             if m.get('copy') in usable_ids.get(llmshare.family(m.get('copy')), set()):
                 f['answering_usable'][m['from']] += 1
+                f['ctx']['by'][m['from']] += int(m.get('ctx') or 0)
         f['holders'][m.get('project') or '?'] += 1
     for f in fams.values():
         f['ctx']['by'] = dict(f['ctx']['by'])
@@ -740,8 +746,8 @@ class Link:
                     p.ctx[b] = (int(x.get('budget') or 0), max(0, int(x.get('load') or 0) - int((x.get('by') or {}).get(front) or 0)))
             p.match, p.first = {}, {}
             for b, f in fams.items():
-                cs = sorted((c for c in ((f or {}).get('copies') or []) if isinstance(c, dict) and not c.get('down') and not c.get('draining')
-                             and c.get('state') != 'LOADING'), key=lambda c: (c.get('id') != b, len(str(c.get('id'))), str(c.get('id'))))
+                cs = sorted((c for c in ((f or {}).get('copies') or []) if usable_copy(c)),
+                            key=lambda c: (c.get('id') != b, len(str(c.get('id'))), str(c.get('id'))))
                 p.first[b] = int(cs[0].get('parallel') or 1) if cs else 0
                 if b not in conf: p.match[b] = (False, "not a family in this host's settings"); continue
                 p.match[b] = match(self.mine.get(b), (f or {}).get('fingerprint'), (conf.get(b) or {}).get('variant'))
@@ -802,7 +808,7 @@ class Link:
         if not self.peers or fam not in (llmshare.settings().get('families') or {}): return []
         with self.lock:
             return [cid(fam, n) for n in self.order if n in self.peers and n not in skip and self.peers[n].state == 'up'
-                    and self.peers[n].match.get(fam, (False,))[0] and (full or self.peers[n].cap.get(fam, 0) > 0)]
+                    and self.peers[n].match.get(fam, (False,))[0] and (self.peers[n].cap.get(fam, 0) > 0 or full and self.peers[n].first.get(fam, 0) > 0)]
 
     def up(self, c):
         """Whether the peer of a copy is up at the last look (a request it refused for want of a slot or room leaves it up)."""
@@ -1071,8 +1077,7 @@ def embedding_catalog(catalog):
         if p.get('state') != 'up': continue
         for b, f in (p.get('families') or {}).items():
             if llmshare.embedding(b, families) and f.get('match') and f.get('slots'):
-                contexts = [c['context'] for c in f.get('copies') or [] if c.get('context') and not c.get('down')
-                            and not c.get('draining') and c.get('state') != 'LOADING']
+                contexts = [c['context'] for c in f.get('copies') or [] if usable_copy(c) and c.get('context')]
                 serving.setdefault(b, []).extend(contexts)
     rows = catalog.setdefault('data', [])
     by_id = {m.get('id'): m for m in rows if isinstance(m, dict) and m.get('type') == 'embeddings'}

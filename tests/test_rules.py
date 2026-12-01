@@ -413,8 +413,11 @@ def test_keep(box):
     t('copy 2 gone for sure, two looks apart: loaded once', loads == [C2] and any('loaded' in w for w in w2), (loads, w1, w2))
     listings[:] = [[row(B), row(C2)]]; api['ids'] = {B: 65536, C2: 65536}; loads.clear()
     reset(time.time() - 3 * 3600); served(C2, 130)             # past the band, idle
+    with crashes._state() as st:
+        st['down'] = {'other/model': dict(crashed=time.time() - 60, models=['other/model'], state='left down', since=time.time())}
+        st['seen']['other/model'] = dict(key='other/model', loaded=False, at=time.time())
     words = models.keep()
-    t('a copy past its band and idle: drained and recycled in one pass', unloads == [C2] and loads == [C2] and recycle.job() is None and any('recycled' in w for w in words), (unloads, loads, words))
+    t('a copy past its band and idle is recycled even when another family is left down', unloads == [C2] and loads == [C2] and recycle.job() is None and any('recycled' in w for w in words), (unloads, loads, words))
     t('its count starts again', crashes._read(fresh=True)['seen'][C2]['since'] > time.time() - 5)
     unloads.clear(); loads.clear(); reset(time.time() - 3 * 3600); served(C2, 130)
     with crashes._state() as st: st['down'] = {B: dict(crashed=time.time() - 10, models=[B], state='loading again', keeper=True)}
@@ -893,12 +896,13 @@ def test_runs():
     t('a Mac four times slower gets an estimate four times longer, from its own measurements', r['left'] >= 4 * 1650, r['left'])
 
     # a run's work lately (runs.stats): per item and per request, where its requests answer now, and what failed
-    work = [rec(now - 3000 + 120 * k, seconds=200, waited=20 if k % 2 else 0, run='report', run_total=100, run_done=k, completion_tokens=1000,
+    work = [rec(now - 3000 + 120 * k, seconds=260, paused=60, waited=20 if k % 2 else 0, run='report', run_total=100, run_done=k, completion_tokens=1000,
                 prompt_tokens=3000, copy='fam on m4' if k % 5 == 0 else 'fam') for k in range(25)]
     work += [rec(now - 60, seconds=5, status=503, run='report', run_total=100, run_done=24), rec(now - 30, seconds=5, status=499, run='report', run_total=100, run_done=24),
              rec(now - 50, seconds=100, run='other run', run_total=10, run_done=3, completion_tokens=999)]
     marks = [dict(project='proj', run='report', state='answering', copy='fam'), dict(project='proj', run='report', state='answering', copy='fam on m4'),
-             dict(project='proj', run='report', state='queued'), dict(project='else', run='report', state='answering', copy='fam')]
+             dict(project='proj', run='report', state='queued'), dict(project='proj', run='report', state='paused'),
+             dict(project='else', run='report', state='answering', copy='fam')]
     s = getattr(runs, 'stats', lambda *a, **k: {})(work, marks, 'proj', 'report', started=now - 3200, now=now)
     t('a run lately, from its own requests only: 24 items in 3,200 s (27 an hour, 133 s an item), 25 answered requests (1.04 an item), 1,000 tokens written each',
       s.get('window') == 3200 and s.get('items') == 24 and round(s.get('items_h') or 0) == 27 and round(s.get('s_item') or 0) == 133
@@ -1627,6 +1631,18 @@ def test_run_plans(box):
     from localmodels import cli, dash, runs
     runs.PLANS = os.path.join(box, 'runs')
     now = 1_000_000.0
+    os.makedirs(runs.PLANS, exist_ok=True)
+    legacy = dict(v=1, project='build', run='nightly build', phases=[dict(name='prepare')], since=now, updated=now)
+    llmshare._write(os.path.join(runs.PLANS, 'build--nightly_build.json'), legacy)
+    runs.declare('build', 'nightly_build', [dict(name='publish')], now=now)
+    runs.declare('build', 'nightly build', [dict(name='compile')], now=now)
+    phases = {p['run']: [v['name'] for v in p['phases']] for p in runs.plans(now) if p['project'] == 'build'}
+    t('a legacy plan and a new run with the same filename spelling keep separate phase histories',
+      phases == {'nightly build': ['prepare', 'compile'], 'nightly_build': ['publish']}, phases)
+    for project in ('a b', 'a_b'):
+        runs.declare(project, 'job', [dict(name=project)], now=now)
+    t('two projects with the same filename spelling own separate plans for a run of the same name',
+      {p['project']: p['phases'] for p in runs.plans(now) if p['run'] == 'job'} == {name: [dict(name=name)] for name in ('a b', 'a_b')})
     t('the phase headers read whole with the run, and nonsense is dropped',
       runs.from_headers({'X-Run': 'survey', 'X-Phase': 'D', 'X-Phase-Done': '75', 'X-Phase-Total': '247'}) == dict(run='survey', phase='D', phase_done=75, phase_total=247)
       and runs.from_headers({'X-Run': 'survey', 'X-Phase': 'D', 'X-Phase-Done': 'many'}) == dict(run='survey', phase='D')
@@ -1638,12 +1654,13 @@ def test_run_plans(box):
     t('a plan: phases in the order first declared, a later declaration updates by name and appends new phases',
       [(x['name'], x.get('items'), x.get('approx', False)) for x in p['phases']] == [('B', 30, False), ('C', 50, False), ('D', 40, False), ('E', 10, False), ('F', None, False)], p['phases'])
     p = runs.declare('proj', 'survey', [dict(name='F', items=None)], now=now - 9000)
-    p['phases'] = [x for x in p['phases'] if x['name'] != 'F']; runs._save(p)
+    p['phases'] = [x for x in p['phases'] if x['name'] != 'F']
+    llmshare._write(os.path.join(runs.PLANS, 'proj--survey.json'), p)
     for bad in (dict(run='', phases=[]), dict(run='x', phases='B'), dict(run='x', phases=[dict(items=3)]), dict(run='x', phases=[dict(name='B', items='lots')])):
         try: runs.declare('proj', bad['run'], bad['phases'], now=now); err = None
         except ValueError as e: err = e
         t(f'a plan the hub cannot take is refused with the reason ({bad})', err is not None and str(err), err)
-    t('the plan is on disk, one file per project and run', [x['run'] for x in runs.plans(now=now - 8000)] == ['survey'])
+    t('the plan is on disk, one file per project and run', [x['run'] for x in runs.plans(now=now - 8000) if x['project'] == 'proj'] == ['survey'])
 
     def rec(at, phase, done, total, tokens, seconds=60, run='survey', project='proj'):
         return dict(at=at, seconds=seconds, status=200, project=project, kind='batch', run=run, phase=phase, phase_done=done, phase_total=total,
@@ -1848,7 +1865,9 @@ def test_names(box):
     now_, rated, unrated = time.time(), 'fam/rate on m4', 'fam/rate:2'
     with open(L.REQUESTS, 'a') as f:           # three answers on the peer's copy, 7 to 17 minutes ago: 2,000 tokens in 200 s of answering each
         for k in range(3): f.write(json.dumps(dict(at=now_ - 420 - 300 * k, project='rate-test', kind='batch', status=200, copy=rated,
-                                                   seconds=230, waited=30, completion_tokens=2000)) + '\n')
+                                                   seconds=290, paused=60, waited=30, completion_tokens=2000)) + '\n')
+        f.write(json.dumps(dict(at=now_ - 120, project='paused-rate', status=200, copy='test/paused',
+                                seconds=70, paused=60, completion_tokens=50)) + '\n')
     os.makedirs(L.INFLIGHT, exist_ok=True)
     marks, base = [os.path.join(L.INFLIGHT, f'{os.getpid()}-rate{k}.json') for k in range(4)], dict(hub_pid=os.getpid(), project='rate-test', kind='batch',
                                                                                                   since=now_ - 130, t0=now_ - 130, ep='completions', answer=5000)
@@ -1860,6 +1879,8 @@ def test_names(box):
         for path in marks: os.remove(path)
         web.COLORS = real_colors
     n, per = h['n'], 60 // h['step']
+    t('one minute paused and ten seconds generating occupies ten seconds on the chart',
+      abs(sum(h['answering']['paused-rate']) * h['step'] - 10) < 0.2)
     inflight = h.get('inflight') or [0.0] * n
     minute = lambda xs: sum(xs[n - per:]) / per
     t("in flight: the two answering on the measured copy count 10 tokens a second each (its answers' tokens over their answering time), to the present;"

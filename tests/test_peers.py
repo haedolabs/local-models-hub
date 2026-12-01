@@ -206,6 +206,13 @@ def test_units(box):
     t('requests finishing on draining copies do not inflate the front\'s allowance on the usable copies',
       peers.capacity_for(draining, 'front') == 3, peers.capacity_for(draining, 'front'))
     t('a garbled report counts as none', peers.capacity_for(dict(slots='x'), 'front') == 0 and peers.capacity_for(None, 'front') == 0)
+    marks = [dict(copy=F, state='answering', ctx=50, **{'from': 'front'})]
+    with patch.object(llmshare, 'loaded', return_value=rows), patch.object(llmshare, 'inflight', return_value=marks), \
+         patch.object(crashes, 'stalled_copies', return_value={F}):
+        fam = peers.report()['families'][F]
+    t('a stalled copy is listed but contributes no admission slots or context to a front',
+      peers.capacity_for(fam, 'front') == 0 and fam['slots'] == 0 and fam['ctx']['budget'] == 0
+      and not fam['ctx']['by'].get('front') and fam['copies'][0]['stalled'], fam)
 
 
 def test_keeper(box):

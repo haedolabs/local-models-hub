@@ -166,7 +166,7 @@ def announce(start=None, minutes=30, why='', after_batches=False, now=None):
                start=None if after_batches else (start if start is not None else now), after_batches=bool(after_batches))
     with llmshare.flocked(FILE + '.lock'):
         old = _raw() or {}
-        if old.get('before'): rec['before'] = old['before']
+        if 'before' in old: rec['before'] = old['before']
         _write(rec, locked=True)
         return read(now=now)
 
@@ -205,8 +205,11 @@ def tick(inflight, rows, now=None):
     now = now or time.time()
     if any(f.get('kind') == 'batch' for f in inflight): return False
     if any(r.get('kind') == 'batch' and now - (r.get('at') or 0) < QUIET_FOR for r in rows): return False
-    begin(now=now)
-    return True
+    with llmshare.flocked(FILE + '.lock'):
+        rec = _raw()
+        if not rec or rec.get('set_at') != m['set_at'] or rec.get('start') is not None or switched_off(): return False
+        _write(dict(rec, start=now), locked=True)
+        return True
 
 
 def on(now=None):

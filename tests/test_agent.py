@@ -5,7 +5,8 @@ grows the room for an answer cut off (and starts the next job of its kind with i
 job take the batch down.
 `localmodels check` runs it; so can you: python3 tests/test_agent.py
 """
-import email.message, io, json, os, shutil, sys, tempfile, time, urllib.error
+import contextlib, email.message, io, json, os, shutil, sys, tempfile, time, urllib.error
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _sandbox  # noqa: E402  (first: the state folder, port, LM Studio and lms point into a temporary folder)
@@ -44,7 +45,9 @@ NO_CALL = lambda n, a, j: dict(ok=False)
 
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-agenttest-')
-    try: run(box)
+    try:
+        run(box)
+        test_loadbench()
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')
@@ -158,7 +161,6 @@ def run(box):
     t('labels are made distinct', [j['label'] for j in agent.unique_labels([dict(label='a'), dict(label='a'), dict(label='b/c')])] == ['a', 'a-2', 'b-c'])
     s = Script([dict(content='one'), dict(content='two'), dict(content='three')]); agent.post = s
     boom = lambda job: (_ for _ in ()).throw(RuntimeError('boom')) if job['label'] == 'bad' else []
-    from unittest.mock import patch
     with patch.dict(os.environ, OPENCODE_SESSION_ID='ses_batch', CLAUDE_CODE_SESSION_ID='', CLAUDE_CODE_HOST_SESSION_ID=''):
         summary, d, results = agent.batch([dict(label='good', prompt='x'), dict(label='bad', prompt='y')], 'm', boom, NO_CALL, 'test', parallel=2, logs=logs, quiet=True)
     t('one job that raises never takes the batch down: summary.json written, the other job fine', summary['jobs'] == 2 and summary['done'] == 2 and summary['ok'] == 1
@@ -215,6 +217,34 @@ def run(box):
     agent.GREP_TIMEOUT = 20
     words = agent.step_words('grep', dict(pattern='private text', path='secret/folder')) + ' ' + agent.step_words('read_file', dict(path='secret/name.txt'))
     t('shared agent steps contain neither a path nor search text', all(x not in words for x in ('private text', 'secret', 'name.txt')), words)
+
+
+def test_loadbench():
+    from tools import loadbench
+    def extraction(content):
+        payload = dict(choices=[dict(message=dict(content=json.dumps(content)), finish_reason='stop')])
+        with patch.object(llmshare, 'urlopen', return_value=io.BytesIO(json.dumps(payload).encode())):
+            return loadbench.ask('m', 'memo', True, 100, 'test')
+    for obj in ({'items': 3}, {'count': 3}, {'items': [dict(value='1')]}):
+        answer = extraction(obj)
+        t('an extraction outside the schema is a benchmark error', not answer['parsed'] and answer['error'] and not answer['items'])
+    empty = extraction(dict(items=[]))
+    t('a schema-valid empty extraction is distinct from an invalid answer', empty['parsed'] and not empty['error'] and empty['items'] == [])
+    planted = [dict(quantity=q, forms=['$5,000']) for q in ('deposit paid', 'order total')]
+    result = dict(quantity='shipping costs', value='$5,000', quote='The order total was $5,000.')
+    t('recall matches a quantity and value once per planted mention',
+      loadbench.score([result], planted) == (0, 1)
+      and loadbench.score([dict(result, quantity='order total', value='5000.00')] * 2, planted) == (1, 1))
+    with patch.object(loadbench, 'ask', side_effect=lambda *args: dict(empty)) as ask, contextlib.redirect_stdout(io.StringIO()):
+        loadbench.cell('on', 'm', 1, True, 2, 100, 1)
+        loadbench.cell('off', 'm:2', 1, False, 2, 100, 1)
+    memos = [call.args[1] for call in ask.call_args_list]
+    t('different benchmark cells send the same memo for each request index', memos[:2] == memos[2:] and memos[0] != memos[1])
+    cut = dict(empty, parsed=False, error='answer did not match the extraction schema', finish='length', seconds=3, completion=120)
+    with patch.object(loadbench, 'ask', return_value=cut), contextlib.redirect_stdout(io.StringIO()):
+        measured = loadbench.cell('capped', 'm', 1, False, 1, 120, 1)
+    t('a response cut at the token limit counts toward throughput and fails extraction',
+      measured['busy_completion_per_s'] == 40 and measured['cut_off'] == measured['errors'] == 1 and measured['found'] == 0)
 
 
 if __name__ == '__main__':

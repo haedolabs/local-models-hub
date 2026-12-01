@@ -7,7 +7,7 @@ before batches in the queue, a chunked request body, a route with a trailing sla
 LM Studio serves (OpenAI chat, Anthropic messages, OpenAI responses, its own): how each stream ends, its token counts, its errors. Nothing real is
 loaded or unloaded. `localmodels check` runs it; so can you: python3 tests/test_gateway.py
 """
-import fcntl, select, http.server, io, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import fcntl, select, http.client, http.server, io, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -110,7 +110,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
                                         usage=dict(prompt_tokens=3, completion_tokens=2))).encode(), 200
         try:
             self.send_response(code); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(out)))
-            self.end_headers(); self.wfile.write(out)
+            self.end_headers()
+            if what == 'delayed-body': time.sleep(1.3)
+            self.wfile.write(out[:-1] if what == 'short-body' else out)
         except OSError: pass                                  # the door hung up on us (its program left)
 
 
@@ -198,6 +200,18 @@ def run(box):
         plan('bad')
         code, r, h = ask(tag='c')
         t('a genuine 400 passes through once', code == 400 and len(Fake.seen) == 1, (code, Fake.seen))
+        plan('short-body', 'ok')
+        code, r, h = ask(tag='framing')
+        t('a short fixed-length answer is retried before any bytes are sent', code == 200 and r.get('choices') and len(Fake.seen) == 2)
+        plan('delayed-body')
+        code, r, h = ask(tag='delayed')
+        t('a valid body delayed after its headers is read on the original request', code == 200 and r.get('choices') and len(Fake.seen) == 1)
+        plan('short-body')
+        with patch.object(gateway, 'RESPONSE_BUFFER', 24):
+            try: ask(tag='truncated-after-headers'); truncated = False
+            except http.client.IncompleteRead: truncated = True
+        t('after headers reach the client, an incomplete body closes the response and records a failure without a retry',
+          truncated and len(Fake.seen) == 1 and rows_logged()[0].get('status') == 502)
         plan('reset', 'ok')
         code, r, h = ask(tag='r')
         row_ = rows_logged()[0]
@@ -350,6 +364,16 @@ def run(box):
                                   if r.get('status') == 499 and 'during the response' in (r.get('note') or '')), None), 5)
         recent_left = [] if left else [(r.get('at'), r.get('status'), r.get('note')) for r in llmshare.recent_requests(5, 1)]
         t('a disconnect after response headers but before the non-streaming body also aborts upstream generation', bool(left), left or recent_left)
+        plan('sse-hang')
+        with raw(F, 'stream-leaver', kind='test', stream=True) as client:
+            client.settimeout(5)
+            prefix = b''
+            while b'"One"' not in prefix:
+                part = client.recv(4096)
+                if not part: break
+                prefix += part
+        t('closing a silent HTTP/1.0 stream frees its prediction slot before the engine ends its response',
+          b'"One"' in prefix and until(lambda: not llmshare.busy_slots() and not llmshare.inflight(), 4))
         gateway._live.clear()                              # isolate the next tests from this fixture's intentional two-minute idle lease
         for f in os.listdir(llmshare.LEASES): os.remove(os.path.join(llmshare.LEASES, f))
         plan('gated', 'gated')
@@ -655,8 +679,16 @@ def run(box):
           and all(not g.get('paused') for g in listed.get('runs') or [] if g.get('name') != 'pausetest'),
           ([(g.get('project'), g.get('name'), g.get('kind'), g.get('paused')) for g in listed.get('runs') or []], listed.get('paused')))
         key = mine[0]['paused']['key'] if mine else None       # a paused row's button resumes the pause that holds it
-        code, body = hub_call('/hub/resume', {'key': key})
-        th.join(20)
+        tickets = []
+        def compare_ticket(ticket):
+            marks = [m for m in llmshare.inflight() if m.get('run') == 'pausetest' and m.get('cands')]
+            if marks: tickets.append((ticket, llmshare._mark_key(marks[0]), marks[0]['since']))
+            return set()
+        with patch.object(llmshare, '_ahead_elsewhere', compare_ticket):
+            code, body = hub_call('/hub/resume', {'key': key})
+            th.join(20)
+        t('a resumed request publishes its exact new admission ticket to the other workers',
+          tickets and all(local == published and local[1] > arrival for local, published, arrival in tickets), tickets)
         t('resume by the key the dashboard holds: 200, the held request goes through and is answered', code == 200 and got.get('code') == 200 and not runs.paused_for('local-models', 'pausetest'), (code, body, got.get('code')))
         row_ = rows_logged()[0]
         t('its row says how long it was held for the pause', row_.get('paused', 0) > 0 and row_.get('status') == 200, row_)

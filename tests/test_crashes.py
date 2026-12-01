@@ -77,7 +77,7 @@ def run(box):
     print("LM Studio's log of a crash")
     c, events, fatal = crashes.parse((CRASH_LOG + UNLOAD).split('\n'), {})
     t('both copies crashed, nothing else', sorted({x['model'] for x in c}) == [B, C2] and len(c) == 8, len(c))
-    t("the engine's error is kept", all(x['error'] == 'RuntimeError: [metal::malloc] Resource limit (499000) exceeded.' for x in c), c[0]['error'])
+    t("the engine's failure class and resource limit are kept", all(x['error'] == 'RuntimeError: Resource limit (499000)' for x in c), c[0]['error'])
     t("LM Studio's words are kept", all(x['cause'] == 'The model has crashed without additional information. (Exit code: null)' for x in c))
     t('an unload is not a crash', not any(x['at'] < at('00:00:00') for x in c))
     t('the loads and unloads are seen', [v for _, v, _ in events] == ['loadModel', 'loadModel', 'unloadModel'], events)
@@ -85,7 +85,7 @@ def run(box):
     t("a restart of LM Studio's server is seen", [v for _, v, _ in ev2] == ['serverStart'] and not c2, ev2)
     c3, _, fatal3 = crashes.parse(OOM_LOG.split('\n'), {})
     t('the engine out of memory under long contexts: both requests in flight recorded as a crash, with Metal\'s own words',
-      len(c3) == 2 and {x['model'] for x in c3} == {C2} and all(x['error'] == OOM_ERROR for x in c3) and fatal3 and fatal3[1] == 'Segmentation fault',
+      len(c3) == 2 and {x['model'] for x in c3} == {C2} and all(x['error'] == 'RuntimeError: Insufficient Memory' for x in c3) and fatal3 and fatal3[1] == 'Segmentation fault',
       (len(c3), c3[0]['error'] if c3 else None, fatal3))
     said = {w: crashes.engine_failure(w) for w in (OOM_ERROR, 'RuntimeError: [metal::malloc] Resource limit (499000) exceeded.', 'Error: Channel Error',
                                                      'Encountered fatal exception in the backend generation thread', 'Fatal Python error: Segmentation fault')}
@@ -124,6 +124,28 @@ def run(box):
     fresh = lambda rows: crashes.watch(rows, listed_at=time.time() + 3)   # a listing taken after the crash just written
 
     t('a first look starts at the end of the log', crashes.watch([row(B), row(C2)]) == [])
+    diagnostic = 'fixture text after the diagnostic'
+    with open(log, 'a') as f:
+        f.write(f'[{stamp()}][DEBUG] Fatal Python error: Segmentation fault {diagnostic}\n'
+                f'RuntimeError: Channel Error {diagnostic}\n'
+                f'[{stamp()}][ERROR][{B}] Error: Channel Error\n- Caused By: The model has crashed. {diagnostic}\n'
+                f'[{stamp()}][ERROR][Server Error] Error: Channel Error\n- Caused By: The model has crashed.\n'
+                f'[{stamp()}][ERROR][dispatcher] Error: Channel Error\n- Caused By: The model has crashed.\n')
+    fresh([row(B), row(C2)])
+    saved = crashes._read(fresh=True)
+    t('only model instances are attributed crashes, and only diagnostic words reach persistent state',
+      diagnostic not in json.dumps(saved) and diagnostic not in open(crashes.RECORD).read()
+      and {r['model'] for r in crashes.records(1) if r['event'] == 'crash'} == {B}
+      and not saved.get('down') and saved['logctx'].get('model') is None)
+    with crashes._state() as st:
+        st['down']['Server Error'] = dict(crashed=time.time(), state='left down', models=['Server Error'])
+    fresh([row(B), row(C2)])
+    t('an old non-model log tag cannot remain a family left down', 'Server Error' not in crashes._read(fresh=True)['down'])
+    crashes._record(dict(event='crash', model=C2, family=B, cause='The model has crashed. ' + diagnostic,
+                         error='RuntimeError: Channel Error ' + diagnostic))
+    t('reading earlier crash records exposes only the recognized diagnostic', diagnostic not in json.dumps(crashes.history(1)))
+    with crashes._state() as st: st['last'].clear()
+    os.remove(crashes.RECORD)
     crash([B, C2], 0); jobs = fresh([])
     t('both copies crashed: load both again, as models.json says', jobs and jobs[0]['ids'] == [B, C2] and (jobs[0]['context'], jobs[0]['parallel']) == (65536, 4), jobs)
     t('meanwhile the door holds requests for it', crashes.reloading(B) and crashes.reloading(C2) and not crashes.reloading('other/model')

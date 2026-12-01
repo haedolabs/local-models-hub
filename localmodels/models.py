@@ -455,8 +455,7 @@ def keep():
         if w: did.append(w)
     except Exception as e: did.append(f'recycle planner failed: {type(e).__name__}: {e}'); errors.record('instance manager: recycle planner', e)
     job, ready = recycle.ready(rows, busy)
-    if job and (job['family'] in reloading if job.get('stall') else down): job, ready = None, False   # a crash reload first, no recycle in the
-    # same pass; a stalled copy waits only for a reload under way in its family, not for a sibling left down (it serves nothing as it is)
+    if job and job['family'] in (reloading if job.get('stall') else down): job, ready = None, False
     if not todo and not back and not boot and not embeds and not (job and ready): return did
     with llmshare.swapping(wait=0) as got:
         if not got: return did                              # a swap is under way: the next pass looks again
@@ -670,6 +669,11 @@ def switch_off(force=False, why='', peers_only=False):
     model, unless forced. peers_only (localmodels off --peers): the gateway keeps admitting requests and sends them to its
     peers, so no run loses its model and nothing is refused for a lease; this Mac's instances are unloaded once the requests
     in flight on them finish. Already off: the mode changes when it differs. -> (HTTP code, body)."""
+    with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')):
+        return _switch_off(force, why, peers_only)
+
+
+def _switch_off(force, why, peers_only):
     cur = maint.switched_off()
     if cur and bool(cur.get('peers')) == bool(peers_only): return 200, dict(ok=True, note='already switched off', maintenance=maint.view())
     if cur:
@@ -678,7 +682,9 @@ def switch_off(force=False, why='', peers_only=False):
         w = _peer_words() if peers_only else ''
         return 200, dict(ok=True, note=('requests now go to peers only' if peers_only else 'requests now get 503; peers are no longer used') + (f'; {w}' if w else ''),
                          maintenance=maint.view())
-    rows = llmshare.loaded(fresh=True)
+    rows = llmshare.loaded(fresh=True, force=True)
+    if not llmshare.read_ok() and server_up():
+        return 503, dict(ok=False, error='switch-off deferred: the loaded instances could not be read')
     ids = [r['id'] for r in rows]
     blockers = llmshare.swap_blockers(ids) if ids and not peers_only else []
     if blockers and not force:
@@ -700,6 +706,13 @@ def off_pass(off):
     is left alone. Until then each pass tries again. Peers only: the requests going to peers never end, so it waits only
     for those on this Mac's own instances (their in-flight markers, and every slot held on them, a program's own included).
     -> words."""
+    with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')):
+        current = maint.switched_off()
+        if not current or current['at'] != off['at']: return []
+        return _unload_off(current)
+
+
+def _unload_off(off):
     did = ['switched off: crash recovery, stalls and the recycle under way cancelled (switching on starts them afresh)'] if crashes.switched_off() else []
     restoring = maint.switching()
     if restoring and restoring.get('phase') == 'loading':
@@ -741,7 +754,8 @@ def switch_on():
             if not got: return ['a swap or an unload is under way: retry in a moment (localmodels on)']
             rows = llmshare.loaded(fresh=True, force=True)
             crashes.after_maintenance(rows)
-        fams = list(rec.get('before') or (llmshare.settings().get('families') or {}).keys())
+        fams = rec.get('before')
+        if fams is None: fams = list(llmshare.settings().get('families') or {})
         maint.on_started([b for b in fams if b not in {r['id'] for r in rows}])
         did = []
         try: did = _load_back(fams, {r['id'] for r in rows}, 'switch-off')

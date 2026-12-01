@@ -271,8 +271,9 @@ def unit_warmup_limit(state):
         s.workers[w.pid] = w
         ticks = busy_ticks(busy)
         with patch.object(SUP, 'cpu_ticks', ticks, create=True):
-            s.deploy = dict(release=rel, c=conn, overlap=True, started=time.time() - waited, respawns=0, why='deploy', wait=0, worker=w,
-                            state='warming', old=None, cpu0=ticks())
+            w.started, w.warm_cpu = time.time() - waited, ticks()
+            s.deploy = dict(release=rel, c=conn, overlap=True, started=w.started, respawns=0, why='deploy', wait=0, worker=w,
+                            state='warming', old=None)
             s.advance(); s.advance()                       # two ticks: a progress line is sent once
         said = conn.said()
         conn.sock.close(); conn.peer.close()
@@ -289,6 +290,19 @@ def unit_warmup_limit(state):
     t('on a calm CPU, READY_MAX stands: not ready, not busy, not marked bad (the worker was aborted)',
       done and not done.get('ok') and 'not ready within' in str(done.get('words')) and not done.get('saturated') and 'unit-warming' not in s.state['bad'],
       done)
+    s = SUP.Supervisor()
+    old = SUP.Worker(987002, 1, rel)
+    old.role, old.conn = 'draining', object()
+    s.workers[old.pid] = old
+    began = time.time() - SUP.FAILOPEN_AFTER - SUP.READY_MAX
+    s.deploy = dict(state='waiting-old', c=None, started=began, overlap=False, release=rel, why='deploy')
+    s.no_worker_since = began
+    with patch.object(s, 'failopen') as failopen, patch.object(s, 'spawn', return_value=SUP.Worker(987003, 2, rel)):
+        s.tick()
+        t('fail-open leaves the listeners alone during a no-overlap drain', not failopen.called and s.no_worker_since is None)
+        del s.workers[old.pid]
+        s.advance(); s.advance()
+        t('after an unbounded drain the replacement has its full warm-up allowance', s.deploy and s.deploy['state'] == 'warming')
     try: os.remove(os.path.join(state, 'run', 'supervisor.json'))
     except OSError: pass
 

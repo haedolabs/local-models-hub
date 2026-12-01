@@ -12,8 +12,8 @@ them planted (dates and amounts; the generator knows the answers), and a strict 
 --max-tokens tokens of answer; the model card's sampling. Four cells, --n requests each: {two replicas, 8 concurrent; one instance,
 4 concurrent} x {thinking on; thinking off}. The one-instance cell pins every request to the second replica (<family>:2), so
 nothing is unloaded and the first replica idles, which is the same for throughput. Per cell it prints: wall time, completion and
-prompt tokens a second in all, seconds a request (median, p90), empty answers, recall of the planted items, invented
-values. It holds a 'test' lease so no swap unloads the replicas mid-run, and refuses to start while a batch is using
+prompt tokens a second in all, seconds a request (median, p90), empty answers, recall of planted quantity/value pairs,
+and unmatched items (the report's `invented` count). All cells use the same seeded memos. It holds a 'test' lease and refuses to start while a batch is using
 the models (--anyway: start regardless). --smoke: two short requests in one cell, to check the tool itself. Report:
 ~/Library/Logs/LocalModels/loadbench-<time>.json. Run it when the model or the engine changes; GUIDE.md keeps what it found.
 --url measures one LM Studio directly (another Mac's, say, through `ssh -L 2234:127.0.0.1:1234 <that Mac>`): the same
@@ -32,7 +32,7 @@ so the numbers compare with the one-instance cells of a run through the gateway.
                              window, when the gateway refuses new requests and the instance manager recycles nothing.
                              Report: ~/Library/Logs/LocalModels/loadbench-memory-<time>.json.
 """
-import argparse, concurrent.futures as cf, contextlib, json, os, random, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, concurrent.futures as cf, contextlib, http.client, json, os, random, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
 
 HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HOME)
@@ -99,20 +99,24 @@ def memo(seed, chars=13000, planted_share=0.5):
 
 
 def norm(s):
-    s = str(s or '').lower()
-    s = re.sub(r'\.00\b', '', s)
-    return re.sub(r'[^a-z0-9/-]+', '', s)
+    value = ' '.join(s.casefold().split())
+    if re.fullmatch(r'\$?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?', value):
+        value = value.lstrip('$').replace(',', '')
+        if '.' in value: value = value.rstrip('0').rstrip('.')
+    return value.replace(', ', ' ')
 
 
-def score(items, planted, text):
-    """-> (found, invented): planted items whose value is in some item's value or quote; items whose value is not in the memo."""
-    blob = norm(' '.join(norm(i.get('value', '')) + ' ' + norm(i.get('quote', '')) for i in items))
-    found = sum(1 for p in planted if any(norm(f) in blob for f in p['forms']))
-    memo_blob, invented = norm(text), 0
-    for i in items:
-        v = norm(i.get('value', ''))
-        if v and v not in memo_blob and not any(norm(f) == v for p in planted for f in p['forms']): invented += 1
-    return found, invented
+def score(items, planted):
+    """Match each reported quantity and value to at most one planted mention, accepting equivalent date forms."""
+    remaining = [(norm(p['quantity']), {norm(f) for f in p['forms']}) for p in planted]
+    for item in items:
+        quantity, value = norm(item['quantity']), norm(item['value'])
+        for i, (name, forms) in enumerate(remaining):
+            if name == quantity and value in forms:
+                remaining.pop(i)
+                break
+    found = len(planted) - len(remaining)
+    return found, len(items) - found
 
 
 # ---------------------------------------------------------------- one request, through the gateway (or --url, direct)
@@ -130,23 +134,33 @@ def ask(model, text, think, max_tokens, tag):
     req = urllib.request.Request(BASE['url'] + '/v1/chat/completions', data=json.dumps(body).encode(), headers={
         'Content-Type': 'application/json', 'X-Project': 'local-models', 'X-Kind': 'test', 'X-Session': tag})
     t0 = time.time()
-    try: r = json.load(llmshare.urlopen(req, timeout=3600)); err = None
+    try:
+        with llmshare.urlopen(req, timeout=3600) as response: r = json.load(response)
+        choice = r['choices'][0]
+        m = choice['message']
+        if not isinstance(m, dict): raise ValueError('invalid chat message')
+        err = None
     except urllib.error.HTTPError as e:
-        try: err = f'HTTP {e.code}: ' + e.read().decode('utf-8', 'replace')[:200]
-        except Exception: err = f'HTTP {e.code}'
-        r = {}
-    except (OSError, ValueError) as e: err, r = f'{type(e).__name__}: {e}', {}
-    m = (r.get('choices') or [{}])[0].get('message') or {}
-    obj = agent.json_from(m.get('content')) or agent.json_from(m.get('reasoning_content'))
-    items = [i for i in (obj.get('items') or []) if isinstance(i, dict)] if isinstance(obj, dict) else []
+        err = f'HTTP {e.code}'
+        e.close()
+    except (OSError, http.client.HTTPException) as e: err = f'request failed ({type(e).__name__})'
+    except (ValueError, IndexError, KeyError, TypeError) as e: err = f'invalid completion response ({type(e).__name__})'
+    if err: r, choice, m = {}, {}, {}
+    obj = None
+    for field in ('content', 'reasoning_content'):
+        if isinstance(m.get(field), str):
+            obj = agent.json_from(m[field], 'object')
+            if obj is not None: break
+    parsed = agent.valid(obj, SCHEMA)
+    if not parsed and not err: err = 'answer did not match the extraction schema'
     u = r.get('usage') or {}
-    return dict(seconds=round(time.time() - t0, 1), items=items, parsed=isinstance(obj, dict), prompt=u.get('prompt_tokens') or 0,
+    return dict(seconds=round(time.time() - t0, 1), items=obj['items'] if parsed else [], parsed=parsed, prompt=u.get('prompt_tokens') or 0,
                 completion=u.get('completion_tokens') or 0, reasoning=(u.get('completion_tokens_details') or {}).get('reasoning_tokens') or 0,
-                finish=(r.get('choices') or [{}])[0].get('finish_reason'), error=err)
+                finish=choice.get('finish_reason'), error=err)
 
 
-def cell(name, model, at_once, think, n, max_tokens, run_id, seed0):
-    memos = [memo(seed0 + i) for i in range(n)]
+def cell(name, model, at_once, think, n, max_tokens, run_id):
+    memos = [memo(i) for i in range(n)]
     results, t0 = [None] * n, time.time()
 
     def one(i):
@@ -154,20 +168,21 @@ def cell(name, model, at_once, think, n, max_tokens, run_id, seed0):
         _tag[threading.get_ident()] = tag
         text, planted = memos[i]
         r = ask(model, text, think, max_tokens, tag)
-        found, invented = score(r['items'], planted, text)
-        r.update(tag=tag, planted=len(planted), found=found, invented=invented, n_items=len(r['items']),
+        found, invented = score(r['items'], planted)
+        r.update(tag=tag, seed=i, planted=len(planted), found=found, invented=invented, n_items=len(r['items']),
                  empty=r['parsed'] and not r['items'] and r['finish'] != 'length' and not r['error'])   # a well-formed answer with nothing in it
         r.pop('items')
         results[i] = r
         print(f"    {name} #{i + 1:>2}: {r['seconds']:>6.1f} s · {r['completion']:>5} tokens written ({r['reasoning']} thinking) · "
-              f"{r['n_items']:>3} items, {found} of {len(planted)} planted found, {invented} invented" + (f" · {r['error']}" if r['error'] else '')
+              f"{r['n_items']:>3} items, {found} of {len(planted)} planted found, {invented} unmatched" + (f" · {r['error']}" if r['error'] else '')
               + (' · EMPTY' if r['empty'] else ''), flush=True)
     with cf.ThreadPoolExecutor(max_workers=at_once) as ex: list(ex.map(one, range(n)))
     wall = time.time() - t0
     rs = [r for r in results if r]
     secs = sorted(r['seconds'] for r in rs)
     comp, prom = sum(r['completion'] for r in rs), sum(r['prompt'] for r in rs)
-    rates = [r['completion'] / r['seconds'] for r in rs if r['seconds'] and not r['error'] and r['completion'] >= 50]   # a real answer's own pace; x at_once = the rate while every slot is busy
+    # Token generation has a measured rate even when the resulting extraction is incomplete.
+    rates = [r['completion'] / r['seconds'] for r in rs if r['seconds'] > 0 and r['completion'] >= 50]
     busy = round(at_once * sum(rates) / len(rates), 1) if rates else 0.0
     return dict(cell=name, model=model, at_once=at_once, think=think, n=n, wall=round(wall, 1), completion_per_s=round(comp / wall, 1), prompt_per_s=round(prom / wall, 1),
                 busy_completion_per_s=busy, per_request_per_s=round(busy / at_once, 1),
@@ -316,14 +331,14 @@ def main():
     print(f'{family}: {len(loaded)} cop{"y" if len(loaded) == 1 else "ies"} loaded ({", ".join(loaded)}); {len(cells)} cells, {n} requests each, '
           f'up to {max_tokens} tokens an answer' + (' (smoke)' if a.smoke else ''))
     with llmshare.lease('local-models', [family], 'test'):
-        for k, (name, model, at_once, think) in enumerate(cells):
+        for name, model, at_once, think in cells:
             print(f'\n  {name}: {at_once} at once on {model}, thinking {"on" if think else "off"}')
-            c = cell(name, model, at_once, think, n, max_tokens, run_id, 1000 * k)
+            c = cell(name, model, at_once, think, n, max_tokens, run_id)
             out.append(c)
             print(f"  -> {c['wall']:.0f} s wall · {c['busy_completion_per_s']} tokens/s written while every slot is busy ({c['per_request_per_s']} a request; "
                   f"{c['completion_per_s']} over the wall time) + {c['prompt_per_s']} prompt tokens/s · a request: median {c['median_s']} s, p90 {c['p90_s']} s · "
                   f"{c['empty']} empty, {c['errors']} errors, {c['cut_off']} cut off at max tokens · "
-                  f"recall {c['found']}/{c['planted']} ({100 * c['found'] / max(1, c['planted']):.0f}%), {c['invented']} invented of {c['items']} items", flush=True)
+                  f"recall {c['found']}/{c['planted']} ({100 * c['found'] / max(1, c['planted']):.0f}%), {c['invented']} unmatched of {c['items']} items", flush=True)
     time.sleep(1)
     rows = {r.get('session'): r for r in llmshare.requests_log((time.time() - t0) / 3600 + 0.1) if str(r.get('session', '')).startswith('loadbench-')}
     for c in out:
@@ -331,7 +346,7 @@ def main():
             d = rows.get(r['tag']) or {}
             r['waited'], r['copy'] = d.get('waited'), d.get('copy')
     print('\nsummary:')
-    print(f"  {'cell':<22} {'wall s':>7} {'busy w/s':>9} {'wall w/s':>9} {'prompt/s':>9} {'median s':>9} {'p90 s':>7} {'empty':>6} {'errors':>7} {'cut':>4} {'recall':>7} {'invented':>9}")
+    print(f"  {'cell':<22} {'wall s':>7} {'busy w/s':>9} {'wall w/s':>9} {'prompt/s':>9} {'median s':>9} {'p90 s':>7} {'empty':>6} {'errors':>7} {'cut':>4} {'recall':>7} {'unmatched':>9}")
     for c in out:
         print(f"  {c['cell']:<22} {c['wall']:>7.0f} {c['busy_completion_per_s']:>9.1f} {c['completion_per_s']:>9.1f} {c['prompt_per_s']:>9.1f} {c['median_s'] or 0:>9.1f} "
               f"{c['p90_s'] or 0:>7.1f} {c['empty']:>6} {c['errors']:>7} {c['cut_off']:>4} {100 * c['found'] / max(1, c['planted']):>6.0f}% {c['invented']:>9}")
@@ -355,9 +370,9 @@ def straight(a):
     cells = [c for c in cells if a.think == 'both' or (a.think == 'on') == c[1]][-1 if a.smoke else 0:]
     run_id, t0, out = int(time.time()), time.time(), []
     print(f"{a.model} at {BASE['url']}, straight: {len(cells)} cells, {n} requests each, {a.at_once} at once, up to {max_tokens} tokens an answer")
-    for k, (name, think) in enumerate(cells):
+    for name, think in cells:
         print(f"\n  {name}: {a.at_once} at once, thinking {'on' if think else 'off'}")
-        c = cell(name, a.model, a.at_once, think, n, max_tokens, run_id, 1000 * k)
+        c = cell(name, a.model, a.at_once, think, n, max_tokens, run_id)
         out.append(c)
         print(f"  -> {c['wall']:.0f} s wall · {c['busy_completion_per_s']} tokens/s written while every slot is busy · {c['prompt_per_s']} prompt tokens/s · "
               f"median {c['median_s']} s · {c['empty']} empty, {c['errors']} errors · recall {c['found']}/{c['planted']}", flush=True)

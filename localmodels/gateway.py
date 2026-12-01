@@ -331,30 +331,6 @@ def client_gone(sock):
     except (OSError, ValueError): return True
 
 
-def response_chunk(resp, up, client, amount=1_000_000):
-    """One bounded body read. A silent body cannot hide a client disconnect behind a one-hour socket timeout."""
-    sock = up.conn.sock or getattr(getattr(resp, 'fp', None), 'raw', None)
-    sock = getattr(sock, '_sock', sock)                   # HTTP/1.0: the connection drops its reference before the body ends
-    if sock is not None: sock.settimeout(1.0)
-    deadline = time.time() + UPSTREAM_WAIT
-    while True:
-        if client_gone(client): raise ConnectionAbortedError('client closed the connection during the response')
-        try: return resp.read1(amount)
-        except socket.timeout:
-            if time.time() >= deadline: raise
-        except (AttributeError, ValueError):
-            return resp.read(amount)                        # a response implementation without read1
-
-
-def response_bytes(resp, up, client, limit):
-    out = bytearray()
-    while len(out) <= limit:
-        chunk = response_chunk(resp, up, client, min(1_000_000, limit + 1 - len(out)))
-        if not chunk: break
-        out.extend(chunk)
-    return bytes(out)
-
-
 def known(model):
     """Whether the keeper knows this model (a family in the settings, or one it has seen loaded): then 'not loaded' from
     LM Studio means a crash, not a typo."""
@@ -400,18 +376,37 @@ class Upstream:
             self.conn.connect(); _keepalive(self.conn.sock); self.conn.sock.settimeout(UPSTREAM_WAIT)
         else: self.conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=UPSTREAM_WAIT)
         self.conn.request(method, path, body=body, headers=headers)
+        self.sock = self.conn.sock                         # getresponse detaches a connection-close socket while its reader still owns the fd
         self.resp = None
+        self.aborted = False
 
     def wait(self):
         self.resp = self.conn.getresponse()
         return self.resp
 
     def abort(self):
-        try: self.conn.sock.shutdown(socket.SHUT_RDWR)
-        except (OSError, AttributeError): pass
-        self.close()                                       # response reads use response_chunk's short-timeout client checks
+        self.aborted = True
+        try: self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+
+    def chunk(self, amount=1_000_000):
+        """HTTPResponse.read1 bounds memory but does not itself report an early EOF on a fixed-length body."""
+        data = self.resp.read1(amount)
+        if self.aborted: raise ConnectionAbortedError('upstream request cancelled')
+        if not data and self.resp.length: raise http.client.IncompleteRead(b'', self.resp.length)
+        return data
+
+    def prefix(self, limit):
+        """Read the body up to limit + 1 bytes so a caller can distinguish a complete body from a large one."""
+        out = bytearray()
+        while len(out) <= limit:
+            chunk = self.chunk(min(1_000_000, limit + 1 - len(out)))
+            if not chunk: break
+            out.extend(chunk)
+        return bytes(out)
 
     def close(self):
+        if self.resp is not None: self.resp.close()
         try: self.conn.close()
         except OSError: pass
 
@@ -623,7 +618,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             with llmshare.swap_guard(targets) as why:
                 if why: return self._send(409, dict(error='swap refused: ' + '; '.join(why) + '. Retry when it finishes.'))
                 before = _listed() if unloading else None
-                self.forward('POST', path, body, False)
+                self.forward('POST', path, body, False, watch_client=False)   # keep the swap reserved through its upstream result
                 if before:
                     after = _listed()
                     if after is not None and before - after: crashes.unloaded_now(sorted(before - after))
@@ -733,14 +728,17 @@ class Door(http.server.BaseHTTPRequestHandler):
         p = runs.paused_for(project, run)
         if not p: return 0.0
         h0 = time.time()
-        rec.update(state='paused', copy=None, cands=[], until=None, paused_at=p.get('at')); mark_write(mark, rec)
+        rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0); mark_write(mark, rec)
         while p:
             if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
             if until and time.time() >= until: raise PausedOut(p, time.time() - h0)
             time.sleep(min(runs.PAUSE_LOOK, max(0.05, until - time.time())) if until else runs.PAUSE_LOOK)
             p = runs.paused_for(project, run)
-        rec.pop('paused_at', None); rec.update(state='queued'); mark_write(mark, rec)
-        return time.time() - h0
+        resumed = time.time()
+        rec.pop('paused_at', None)
+        rec.update(state='queued', t0=resumed, paused=rec.get('paused', 0) + resumed - h0)
+        mark_write(mark, rec)
+        return resumed - h0
 
     def _hold(self, model, rec, mark, t0, until=None):
         """Wait while no copy can answer: the model crashed and is loading again, or the only copy is being recycled.
@@ -780,7 +778,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         except ValueError: xt = 0
         until = t0 + 0.9 * min(86400.0, max(5.0, xt)) if xt > 0 else None     # the program's own budget: never wait past it
         code, usage, waited, chosen, held, note, tries, peer = 0, {}, 0.0, model, 0.0, None, 0, None
-        paused, queued_at, runname = 0.0, t0, run.get('run')   # paused: seconds held for a pause (runs.pause); queued_at: its place in the queue
+        paused, runname = 0.0, run.get('run')
         cpu0, shifted = routing.ticks(), False           # this Mac's CPU over the request (its row's cpu), and whether the shift applied
         lease = None
         mark, need, room, prefer = None, 0, [None], None   # what the finally reads, whatever fails before the request goes out
@@ -798,7 +796,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             n = next(_n)
             mark = os.path.join(llmshare.INFLIGHT, f'{os.getpid()}-{n}.json')
             rec = dict(hub_pid=os.getpid(), pid=pid, project=project, session=who.get('session'), host_session=who.get('host_session'),
-                       kind=kind, model=model, app=who.get('app'), since=t0, t0=round(t0, 3), n=n, prio=0 if kind in llmshare.PEOPLE else 1,
+                       kind=kind, model=model, app=who.get('app'), since=t0, t0=t0, n=n, prio=0 if kind in llmshare.PEOPLE else 1,
                        state='queued', cands=[], until=None, **({'gen': GENERATION} if GENERATION else {}), **({'step': step} if step else {}), **run,
                        **({'via': 'link', 'from': front} if front else {}))
             try: os.makedirs(llmshare.INFLIGHT, exist_ok=True)
@@ -844,8 +842,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 attempt, skip, cuts, busy = 1, set(), 0, 0     # skip: the peers this request could not be sent to; cuts: resent after a stall;
                                                                # busy: refusals by a peer still up, switched off to peers only
                 while True:
-                    p_s = self._pause_hold(project, runname, rec, mark, until)
-                    if p_s: paused += p_s; queued_at = time.time()   # back in the queue behind what came while it was paused
+                    paused += self._pause_hold(project, runname, rec, mark, until)
                     tries += 1
                     held += self._hold(model, rec, mark, t0, until)
                     if client_gone(self.connection):
@@ -861,9 +858,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                         code, _ = self._send(503, dict(error=f'{why}; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER); note = why; break
                     rec.update(state='queued', copy=None); mark_write(mark, rec)     # queued again after a hold or a resend
                     prefer = affinity.preferred(akey)
+                    queue_start = time.time()
                     try:
                         with llmshare.slot_any(eligible, wait=max(1.0, min(3600.0, until - time.time())) if until else 3600,
-                                               kind=kind, since=queued_at, publish=publish, need=need, fits=admission.fits, waiting=waiting,
+                                               ticket=llmshare._mark_key(rec), publish=publish, need=need, fits=admission.fits, waiting=waiting,
                                                cancelled=lambda: client_gone(self.connection)) as (chosen, w):
                             waited += w
                             shifted = self._shifted and peers.split(chosen)[1] is not None
@@ -885,6 +883,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                                 sent = json.dumps(dict(j, model=chosen)).encode() if chosen != j.get('model') else body
                                 code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (chosen, model) if chosen != model else None, model, copy=chosen)
                     except Paused:                                # its run was paused while it queued
+                        waited += time.time() - queue_start
                         tries -= 1; continue
                     stalled, self._stall = self._stall, None
                     if not why:                                         # answered, or a genuine error passed through
@@ -921,13 +920,14 @@ class Door(http.server.BaseHTTPRequestHandler):
             code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {runs.pause_words(e.args[0])} (localmodels resume); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
                                  retry_after=runs.PAUSE_RETRY)
         except NoPeer:
-            waited = max(0.0, time.time() - t0 - held)
+            waited = max(0.0, time.time() - t0 - held - paused)
             code, note = 503, f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})'
             self._send(code, dict(error=f'{note}; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER)
         except ConnectionAbortedError as e:
-            code, note, waited = 499, str(e), max(0.0, time.time() - t0 - held)
+            if mark and rec.get('paused_at'): paused += time.time() - rec['paused_at']
+            code, note, waited = 499, str(e), max(0.0, time.time() - t0 - held - paused)
         except TimeoutError as e:
-            waited = max(0.0, time.time() - t0 - held)                     # the row says what it waited, not that it answered
+            waited = max(0.0, time.time() - t0 - held - paused)
             code, _ = self._send(503, dict(error=str(e) + ('; the client X-Timeout budget expired' if until else '')), retry_after=60); note = 'slot wait timed out'
         finally:
             if mark: mark_done(mark)
@@ -951,7 +951,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             if key in ('request-id', 'x-request-id', 'retry-after', 'retry-after-ms') or key.startswith(('anthropic-ratelimit-', 'x-ratelimit-')):
                 self.send_header(k, v)
 
-    def forward(self, method, path, body, stream, rename=None, model=None, peer=None, along=None, copy=None):
+    def forward(self, method, path, body, stream, rename=None, model=None, peer=None, along=None, copy=None, watch_client=True):
         """Pass one request to LM Studio and its answer back; rename=(copy, model): the answer names the model asked
         for, not the copy that answered. -> (status, usage, why): why is None when the program got an answer (or a genuine
         error), else words for a failure the program did not see: a crashed or unloaded model, a dropped connection.
@@ -987,14 +987,13 @@ class Door(http.server.BaseHTTPRequestHandler):
                 if model: return 502, {}, f"LM Studio server unreachable at {UP} ({e})"
                 code, _ = self._send(502, dict(error=f"LM Studio server unreachable at {UP} ({e}): start it in LM Studio's Developer tab, or run: lms server start"))
                 return code, {}, None
-        gone, cut, head, done = [False], [False], [False], threading.Event()
+        gone, cut, done = [False], [False], threading.Event()
         mine = copy if model and not peer else None                  # an instance on this Mac: the watchdog may mark it stalled
-        if model:
-            def watch():                                             # watch until the whole body ends, locally and across a peer
-                while not done.wait(1):
-                    if client_gone(self.connection): gone[0] = True; up.abort(); return
-                    if mine and mine in crashes.stalled_copies(mine): cut[0] = True; up.abort(); return
-            threading.Thread(target=watch, daemon=True).start()
+        def watch():
+            while not done.wait(1):
+                if client_gone(self.connection): gone[0] = True; up.abort(); return
+                if mine and mine in crashes.stalled_copies(mine): cut[0] = True; up.abort(); return
+        if watch_client: threading.Thread(target=watch, daemon=True).start()
         try: resp = up.wait()
         except (http.client.HTTPException, OSError) as e:
             done.set(); up.close()
@@ -1011,11 +1010,10 @@ class Door(http.server.BaseHTTPRequestHandler):
             if model: return 502, {}, said
             code, _ = self._send(502, dict(error=said))
             return code, {}, None
-        head[0] = True
         code, ctype, usage = resp.status, resp.getheader('Content-Type') or 'application/json', {}
         try:
             if code >= 400 and peer and (code in (401, 403, 404, 408, 409, 429) or code >= 500):   # the peer did not take it
-                data = resp.read(200_000)
+                data = up.prefix(200_000)[:200_000]
                 try: said = json.loads(data).get('error')
                 except (ValueError, AttributeError): said = None
                 said = said.get('message') if isinstance(said, dict) else said
@@ -1023,7 +1021,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 peers.LINK.failed(peer, code, said, dict(resp.getheaders()))
                 return code, {}, f'peer {name} returned HTTP {code}' + (f' ({said})' if said else '')
             if code >= 400:
-                data = resp.read(200_000)
+                data = up.prefix(200_000)[:200_000]
                 text = data.decode('utf-8', 'replace')
                 failed = crashes.engine_failure(text)
                 if model and not peer and known(model) and (code < 500 or failed):   # a 5xx in the engine's words is a crash too
@@ -1036,7 +1034,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                     if (there is not None and asked not in there) or (there is None and asked not in rows):
                         return code, {}, f'LM Studio returned HTTP {code}; the instance is no longer listed'
                 self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(data)))
-                self._response_meta(resp); self.end_headers(); self.wfile.write(data); self._sent = True
+                self._response_meta(resp); self.end_headers(); self._sent = True
+                self.wfile.write(data)
                 return code, {}, None
             if stream and 'event-stream' in ctype:
                 self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Cache-Control', 'no-cache')
@@ -1057,6 +1056,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                             name = str(ev.get('type', '')).encode()
                             if name in LAST_EVENTS: whole = True; failed = failed or name in FAILED_EVENTS   # a stream without event: lines
                     if line in (b'\n', b'\r\n'): self.wfile.flush()
+                if gone[0]: return 499, usage, 'client closed the connection during the response'
                 look = peers.WAKE.set if peer else crashes.nudge                # who looks at once: the link, or this Mac's keeper
                 if whole and failed: self._note = f'{who}: stream ended with an error event' if peer else 'LM Studio stream ended with an error event'; look()
                 if not whole:                                                # the stream ended without its last event: cut short
@@ -1066,23 +1066,23 @@ class Door(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return code, usage, None
             if rename or peer_catalog:
-                data = response_bytes(resp, up, self.connection, RESPONSE_JSON_MAX)
+                data = up.prefix(RESPONSE_JSON_MAX)
                 if len(data) > RESPONSE_JSON_MAX:
                     self._send(502, dict(error='response too large to rewrite its model metadata safely'))
                     return 502, {}, None
             else:
-                data = response_bytes(resp, up, self.connection, RESPONSE_BUFFER)
+                data = up.prefix(RESPONSE_BUFFER)
             if not rename and not peer_catalog and len(data) > RESPONSE_BUFFER:
                 # A large response (a bulk embedding, say) needs no JSON parse: send its prefix, then apply backpressure
                 # while copying the remainder in bounded chunks. Its upstream Content-Length still describes the whole body.
                 self.send_response(code); self.send_header('Content-Type', ctype)
                 length = resp.getheader('Content-Length')
-                if length is not None and length.isdigit(): self.send_header('Content-Length', length)
+                if not resp.chunked and length is not None and length.isdigit(): self.send_header('Content-Length', length)
                 else: self.close_connection = True
                 self._response_meta(resp); self.end_headers(); self._sent = True
                 self.wfile.write(data)
                 while True:
-                    chunk = response_chunk(resp, up, self.connection)
+                    chunk = up.chunk()
                     if not chunk: break
                     self.wfile.write(chunk)
                 self.wfile.flush()
@@ -1095,17 +1095,21 @@ class Door(http.server.BaseHTTPRequestHandler):
                 elif rename_model(obj, self._dialect, rename): data = json.dumps(obj, separators=(',', ':')).encode()
             except ValueError: pass
             self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(data)))
-            self._response_meta(resp); self.end_headers(); self.wfile.write(data); self._sent = True
+            self._response_meta(resp); self.end_headers(); self._sent = True
+            self.wfile.write(data)
             return code, usage, None
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError): return 499, usage, 'client closed the connection during the response'
-        except (http.client.IncompleteRead, http.client.HTTPException, OSError) as e:
-            if gone[0]: return 499, usage, 'client closed the connection during the response'
-            if self._sent: return code, usage, None                   # a stream cut short: the program saw it end
+        except (http.client.HTTPException, OSError) as e:
+            if gone[0] or client_gone(self.connection): return 499, usage, 'client closed the connection during the response'
+            why = f'{who} response truncated ({type(e).__name__})'
+            if self._sent:
+                self.close_connection, self._note = True, why
+                return 502, usage, None
             if peer: peers.LINK.failed(peer, 0, f'response truncated ({type(e).__name__})')
             if cut[0]:
                 self._stall = mine
                 return 502, {}, f'instance {mine} stalled (no engine activity in LM Studio\'s log); response cut'
-            return 502, {}, (f'{who}: response truncated' if peer else 'LM Studio response truncated') + f' ({type(e).__name__})'
+            if not model: self._send(502, dict(error=why))
+            return 502, {}, why
         finally: done.set(); up.close()
 
     def _own_project(self):

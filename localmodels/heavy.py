@@ -29,6 +29,7 @@ from . import llmshare, timings
 def _dir(): return os.path.join(llmshare.SHARED, 'heavy')
 def _lock(): return os.path.join(_dir(), 'lock')
 def _queue(): return os.path.join(_dir(), 'queue')
+def _guard(): return llmshare.flocked(os.path.join(_dir(), 'owner.lock'))
 
 
 def _alive(pid):
@@ -54,6 +55,10 @@ def _rm_lock():
 
 def holder():
     """The holder's pid as a string, '' when the turn is free. A turn whose holder is gone is taken back."""
+    with _guard(): return _holder_locked()
+
+
+def _holder_locked():
     lock = _lock()
     if not os.path.isdir(lock): return ''
     pid = _read(os.path.join(lock, 'pid'))
@@ -91,22 +96,28 @@ def _project(): return os.path.basename(os.getcwd()) or '/'
 def take(what, for_pid, project=None, say=None):
     """Wait for the turn and take it for for_pid (a pid); at once when for_pid holds it. Returns the seconds waited."""
     say = say or (lambda s: print(s, file=sys.stderr, flush=True))
-    if holder() == str(for_pid): return 0.0
-    os.makedirs(_queue(), exist_ok=True)
-    ticket = os.path.join(_queue(), f'{time.time():.3f}.{os.getpid()}')
-    with open(ticket, 'w') as f: json.dump(dict(what=what, project=project or _project()), f)
+    with _guard():
+        if _holder_locked() == str(for_pid): return 0.0
+        os.makedirs(_queue(), exist_ok=True)
+        ticket = os.path.join(_queue(), f'{time.time():.9f}.{os.getpid()}')
+        with open(ticket, 'w') as f: json.dump(dict(what=what, project=project or _project()), f)
     began, said = time.time(), None
     try:
         while True:
-            h = holder()
-            if not h:
-                t = _tickets()
-                if not t or t[0][0] == ticket:
+            with _guard():
+                h = _holder_locked()
+                if h == str(for_pid): break
+                tickets = [] if h else _tickets()
+                if not h and (not tickets or tickets[0][0] == ticket):
                     try: os.mkdir(_lock())
                     except FileExistsError: pass
                     else:
-                        for n, v in (('pid', for_pid), ('what', what), ('project', project or _project())):
-                            with open(os.path.join(_lock(), n), 'w') as f: f.write(str(v))
+                        try:
+                            for n, v in (('what', what), ('project', project or _project()), ('pid', for_pid)):
+                                with open(os.path.join(_lock(), n), 'w') as f: f.write(str(v))
+                        except BaseException:
+                            _rm_lock()
+                            raise
                         break
             waited = time.time() - began
             if said is None or waited - said >= 300:
@@ -125,9 +136,10 @@ def take(what, for_pid, project=None, say=None):
 
 def release(for_pid):
     """Give for_pid's turn back. True when it held it."""
-    if _read(os.path.join(_lock(), 'pid')) != str(for_pid): return False
-    _rm_lock()
-    return True
+    with _guard():
+        if _read(os.path.join(_lock(), 'pid')) != str(for_pid): return False
+        _rm_lock()
+        return True
 
 
 def _shown(project, what, raw):
@@ -157,14 +169,16 @@ def waiting(raw=False):
 def view(raw=False):
     """The turn: None when free, else pid, what, project, seconds, expect (the run's estimate in seconds, or None), and
     the waiters; as the screens show them unless raw."""
-    h = holder()
-    if not h: return None
-    lock = _lock()
-    try: since = os.stat(lock).st_mtime
-    except OSError: return None
-    project, what = _shown(_read(os.path.join(lock, 'project')), _read(os.path.join(lock, 'what')) or 'a run', raw)
-    try: expect = float(_read(os.path.join(lock, 'expect'))) or None
-    except ValueError: expect = None
+    with _guard():
+        h = _holder_locked()
+        if not h: return None
+        lock = _lock()
+        try: since = os.stat(lock).st_mtime
+        except OSError: return None
+        project, what = _read(os.path.join(lock, 'project')), _read(os.path.join(lock, 'what')) or 'a run'
+        try: expect = float(_read(os.path.join(lock, 'expect'))) or None
+        except ValueError: expect = None
+    project, what = _shown(project, what, raw)
     return dict(pid=h, what=what, project=project, seconds=round(time.time() - since), expect=expect, waiting=waiting(raw))
 
 
@@ -200,7 +214,9 @@ def run(cmd, name=None, nice=10):
         if steps: say(f'heavy:   {steps}')
         if est:
             try:
-                with open(os.path.join(_lock(), 'expect'), 'w') as f: f.write(f"{est['mid']:.1f}")
+                with _guard():
+                    if _holder_locked() == str(me):
+                        with open(os.path.join(_lock(), 'expect'), 'w') as f: f.write(f"{est['mid']:.1f}")
             except OSError: pass                              # the screens then show no estimate for this run
         def lower():
             try: os.setpriority(os.PRIO_PROCESS, 0, max(nice, os.getpriority(os.PRIO_PROCESS, 0)))

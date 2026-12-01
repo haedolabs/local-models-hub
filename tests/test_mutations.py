@@ -74,6 +74,28 @@ def run(box):
     t('two concurrent switch-on calls produce one restore, never overlapping model loads',
       len(calls) == 1 and most[0] == 1 and maint.switched_off() is None, (len(calls), most[0]))
 
+    off = maint.switch_off([])
+    with patch.object(llmshare, 'settings', return_value=dict(families=fams)), patch.object(llmshare, 'loaded', return_value=[]), \
+         patch.object(models, 'ensure_server'), patch.object(models, 'load', return_value=(True, 'loaded')) as load:
+        models.switch_on()
+        t('switch-on preserves an explicitly empty pre-switch listing', not load.called and maint.switched_off() is None)
+    with patch.object(models, 'server_up', return_value=True), patch.object(models, '_listed', return_value={B}), \
+         patch.object(models, 'unload_exactly', return_value=(True, '', [B])) as unload, patch.object(models.crashes, 'switched_off') as cancel:
+        models.off_pass(off)
+        t('a delayed off pass cannot unload or cancel recovery after switch-on', not unload.called and not cancel.called)
+
+    with patch.object(llmshare, 'loaded', return_value=[]), patch.object(llmshare, 'read_ok', return_value=False), \
+         patch.object(models, 'server_up', return_value=True):
+        t('an unreadable listing cannot be saved as an empty pre-switch snapshot',
+          models.switch_off()[0] == 503 and maint.switched_off() is None)
+    class FinishingBatch:
+        def __iter__(self):
+            maint.end()
+            return iter(())
+    maint.announce(after_batches=True)
+    t('a maintenance tick cannot restart a window ended while it checked batch activity',
+      not maint.tick([], FinishingBatch()) and maint.read() is None)
+
     maint.switch_off([B])
     with patch.object(llmshare, 'loaded', return_value=[]), patch.object(models, '_load_back', return_value=[f'{B}: reload after switch-off failed: test']):
         words = models.switch_on()

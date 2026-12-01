@@ -48,7 +48,8 @@ t("peers only: this Mac's line says so, and its switch turns the local models on
 let alone = glance(snap(#"{"door": {"queue": {}}, "maintenance": {"off": true, "peers": true, "phase": "on", "start": 1799990000}, "lmstudio": {"families": []}, "peers": [\#(peerDown0)], "crashes": {"down": []}}"#), now: now)
 t("peers only with no peer reachable: idle, and says why", alone.icon == .idle && alone.summary == "local models off; no peer reachable", alone.summary)
 
-let window = glance(snap(#"{"door": {"queue": {}}, "maintenance": {"off": false, "phase": "on", "start": 1799990000, "end": 1800001000}, "lmstudio": {"families": []}, "peers": [], "crashes": {"down": []}}"#), now: now)
+let window = glance(snap(#"{"door": {"queue": {}}, "maintenance": {"off": false, "phase": "on", "start": 1799990000, "end": 1800001000}, "lmstudio": {"families": [\#(fam)]}, "peers": [\#(peerUp)], "crashes": {"down": []}}"#), now: now)
+t("a refusing maintenance window is idle even with local and peer slots loaded", window.icon == .idle && window.summary == "in maintenance")
 t("in a maintenance window: no switch for this Mac (the window ends it)", !window.lines.contains { if case .local = $0.action { return true }; return false }, "\(window.lines.map(\.title))")
 
 let peerDown = #"{"name": "m4pro", "state": "down", "since": 1799999000, "why": "no route", "families": {}}"#

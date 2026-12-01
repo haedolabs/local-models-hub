@@ -949,15 +949,15 @@ def load_here(copies=None):
 
 
 @contextlib.contextmanager
-def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, fits=None, waiting=None, cancelled=None):
+def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, fits=None, waiting=None, cancelled=None, ticket=None):
     """Hold one prediction slot on the first of these models that has one free: a model's copies, in order, so the first
     copy's slots fill before the second's (two on each measured slower than four on one). models: a list, or a function
     that gives the list each time it is tried, so a copy that comes back or is being drained counts at once. Waiters in
     this process take turns: a chat or ask request (a person is waiting) before anything else, then first come first
     served, per copy: a waiter leaves a copy's slot to an earlier waiter that may take it. Slots held by other processes
     (llmshare.slot in a project's own code) are simply busy. Yields (the model, seconds waited); TimeoutError after `wait` s.
-    Across gateways (a handoff runs two): the turn is (people first, since, pid) in wall-clock time, so since (when the
-    request first queued) keeps a requeued request's place; publish(cands, until) is called whenever the copies it holds
+    Across gateways (a handoff runs two), ticket is the published mark's (priority, queue time, gateway pid, sequence).
+    Without a mark, kind and since determine the local ticket. publish(cands, until) is called whenever the copies it holds
     its place on change, for the gateway to write into the request's mark; and while two gateways or more are live, a
     waiter also leaves a copy to the earlier waiters the others published. need, fits: the request's context in tokens and
     whether a copy may take it with what it holds (fits(model, load, need); the gateway's is admission.fits), applied under
@@ -967,7 +967,7 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
     changes, which copies it is waiting on for room rather than for a slot."""
     pick = models if callable(models) else (lambda: list(models))
     t0 = time.time()
-    ticket = (0 if kind in PEOPLE else 1, float(since) if since else t0, os.getpid(), next(_seq))
+    if ticket is None: ticket = (0 if kind in PEOPLE else 1, float(since) if since else t0, os.getpid(), next(_seq))
     until, held, got, shown, said = t0 + wait, None, None, None, None
     try:
         while held is None:
@@ -1267,7 +1267,7 @@ def inflight():
 
 def _mark_live(d, path, now, started):
     hp = _int(d.get('hub_pid'))
-    try: since = float(d.get('t0') or d.get('since') or 0)
+    try: since = float(d.get('since') or d.get('t0') or 0)
     except (TypeError, ValueError): since = 0.0
     reg = gateway_live(hp)
     if reg is None: return _alive(hp) and now - since <= 7200
@@ -1302,6 +1302,11 @@ def _tail(path, since, start=4_000_000):
         except ValueError: continue
         if d.get('at', 0) >= since: out.append(d)
     return out
+
+
+def answer_seconds(row):
+    """Elapsed request time excluding admission, crash holds (included in waited), and run pauses."""
+    return max(0.0, (row.get('seconds') or 0) - (row.get('waited') or 0) - (row.get('paused') or 0))
 
 
 def requests_log(hours=1.0, tail=4_000_000):
