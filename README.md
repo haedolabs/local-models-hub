@@ -69,7 +69,7 @@ Optional headers name the work: `X-Project`, `X-Kind` (`batch`, `chat`, `ask`, `
 
 In Claude Code, the plugin adds the MCP tools `status`, `guide`, `ask`, `batch`, `job_status`, `name`, and `swap_check`, and a hook that announces maintenance.
 
-From a project folder, `localmodels batch requests.jsonl` returns a job ID. `localmodels jobs ID` shows progress; `localmodels jobs ID --results` exports the finished results as JSONL. The [batch format and HTTP API](GUIDE.md#durable-batches) are the same for scripts and MCP.
+From a project folder, `localmodels batch requests.jsonl` returns a job ID. Add `--submission-key KEY` to recover the same ID if the reply is lost. `localmodels jobs ID` shows progress; `localmodels jobs ID --results` exports the finished results as JSONL. See the [batch format and HTTP API](GUIDE.md#durable-batches).
 
 ## Rules for clients
 

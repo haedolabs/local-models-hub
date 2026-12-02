@@ -684,12 +684,18 @@ def run(box):
             marks = [m for m in llmshare.inflight() if m.get('run') == 'pausetest' and m.get('cands')]
             if marks: tickets.append((ticket, llmshare._mark_key(marks[0]), marks[0]['since']))
             return set()
-        with patch.object(llmshare, '_ahead_elsewhere', compare_ticket):
+        with gateway._body_budget['lock']: held_bytes = gateway._body_budget['n']
+        with patch.object(llmshare, '_ahead_elsewhere', compare_ticket), patch.object(gateway, 'MAX_CONNECTIONS', 2), \
+                patch.object(gateway, 'OPERATOR_CONNECTIONS', 1), patch.object(gateway, 'BODY_BUDGET', held_bytes + gateway.OPERATOR_BODY_BYTES):
+            extra, _, headers = ask(tag='ordinary-capacity')
+            t('a held request can use the last ordinary connection; status and resume retain capacity',
+              extra == 503 and headers.get('Retry-After') and get('/hub/status') == 200, extra)
             code, body = hub_call('/hub/resume', {'key': key})
             th.join(20)
         t('a resumed request publishes its exact new admission ticket to the other workers',
           tickets and all(local == published and local[1] > arrival for local, published, arrival in tickets), tickets)
-        t('resume by the key the dashboard holds: 200, the held request goes through and is answered', code == 200 and got.get('code') == 200 and not runs.paused_for('local-models', 'pausetest'), (code, body, got.get('code')))
+        t('resume by dashboard key with the ordinary body budget full: the held request completes',
+          held_bytes > 0 and code == 200 and got.get('code') == 200 and not runs.paused_for('local-models', 'pausetest'), (code, body, got.get('code')))
         row_ = rows_logged()[0]
         t('its row says how long it was held for the pause', row_.get('paused', 0) > 0 and row_.get('status') == 200, row_)
         plan('slow', 'slow'); Fake.slow = 3.0
@@ -871,11 +877,13 @@ def run(box):
         if not drained_budget:
             with gateway._body_budget['lock']: gateway._body_budget['n'] = 0
         handler = object.__new__(gateway.Door); handler._reserved = 0
-        was_budget = gateway.BODY_BUDGET; gateway.BODY_BUDGET = 100
+        was_budget = gateway.BODY_BUDGET; gateway.BODY_BUDGET = gateway.OPERATOR_BODY_BYTES + 100
         try:
             handler._reserve_body(60)
             try: handler._reserve_body(50); limited = False
             except gateway.InputError as e: limited = e.status == 429
+            operator = object.__new__(gateway.Door); operator._operator = True
+            operator._reserve_body(50); operator._release_body()
             handler._release_body()
             t('decoded request bodies have a worker-wide memory budget, released after the request', limited and gateway._body_budget['n'] == 0)
         finally:
@@ -884,9 +892,11 @@ def run(box):
         was_connections = gateway.MAX_CONNECTIONS; gateway.MAX_CONNECTIONS = 0
         with gateway._conns['lock']: was_count = gateway._conns['n']; gateway._conns['n'] = 1
         try:
+            b.sendall(b'GET /hub/health HTTP/1.0\r\n\r\n'); b.shutdown(socket.SHUT_WR)
             allowed = door.verify_request(a, ('127.0.0.1', 12345)); answer = b.recv(1024)
             t('the connection limit is an active 503 with Retry-After, not just a listen backlog',
               not allowed and answer.startswith(b'HTTP/1.0 503') and b'Retry-After: 5' in answer, answer[:100])
+            t('a capacity refusal closes its response and consumes the pending request before closing the socket', a.recv(1) == b'')
         finally:
             gateway.MAX_CONNECTIONS = was_connections
             with gateway._conns['lock']: gateway._conns['n'] = was_count

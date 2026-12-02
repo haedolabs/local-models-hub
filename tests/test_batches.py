@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Durable batches in a sandbox. --acceptance runs both two-gateway interruption tests at 10,000 items each."""
 import collections, http.server, json, os, signal, sqlite3, subprocess, sys, threading, time, unittest
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -115,16 +116,30 @@ class Durable(unittest.TestCase):
         def call(*args, data=None):
             return subprocess.run(command + list(args), cwd=self.project, env=self.env, input=data, capture_output=True,
                                   text=True, check=True, timeout=30).stdout
-        def mcp(name, args):
+        def mcp(name, args, error=False):
             msg = dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name=name, arguments=args))
             reply = json.loads(call('mcp', data=json.dumps(msg) + '\n'))['result']
-            self.assertFalse(reply['isError'], reply)
+            self.assertEqual(reply['isError'], error, reply)
             return json.loads(reply['content'][0]['text'])
         items = [item(1, '/v1/embeddings'), item('bad', '/v1/embeddings')]
         filename = Path(self.project, 'requests.jsonl')
         filename.write_text(''.join(json.dumps(j) + '\n' for j in items))
         ids = [batches.JOB_ID.search(call('batch', str(filename)))[0], mcp('batch', dict(jobs=items))['job']]
         self.assertNotEqual(*ids)
+        args = dict(jobs=items, submission_key='daily-1')
+        with ThreadPoolExecutor(2) as pool:
+            cli_reply = pool.submit(call, 'batch', str(filename), '--submission-key', 'daily-1')
+            mcp_reply = pool.submit(mcp, 'batch', args)
+            job = batches.JOB_ID.search(cli_reply.result())[0]
+            self.assertEqual(mcp_reply.result()['job'], job)
+        with self.assertRaises(subprocess.CalledProcessError) as conflict:
+            call('batch', str(filename), '--submission-key', 'daily-1', '--parallel', '2')
+        self.assertIn('409', conflict.exception.stderr)
+        self.assertEqual(mcp('batch', dict(args, parallel=2), error=True)['status'], 409)
+        code, receipt = batches.api('POST', '/hub/batches', filename.read_bytes(), 'application/x-ndjson', self.project, 'daily-1')
+        self.assertEqual((code, receipt.get('job')), (202, job))
+        code, _ = batches.api('POST', '/hub/batches', json.dumps(dict(args, parallel=2)), 'application/json', self.project)
+        self.assertEqual(code, 409)
         for job in ids:
             folder = batches.locate(mcp_server.AGENTS, job, self.scope)
             self.assertEqual(json.loads(call('jobs', job))['peers'], [])
@@ -134,6 +149,59 @@ class Durable(unittest.TestCase):
             self.assertEqual([r['ok'] for r in exported], [True, False])
             self.assertEqual(mcp('job_status', dict(job=job, retry_failed=True))['retried'], 1)
             self.assertEqual(json.loads(call('jobs', job))['done'], 1)
+
+    def test_submission_key(self):
+        spec = dict(jobs=[item(1, '/v1/embeddings')], submission_key='revision/one')
+        def post(body, project=None):
+            return batches.api('POST', '/hub/batches', json.dumps(body), 'application/json', project or self.project)
+
+        with patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)) as pin:
+            with ThreadPoolExecutor(4) as pool:
+                receipts = list(pool.map(post, [spec] * 4))
+            code, receipt = receipts[0]
+            self.assertEqual(code, 202)
+            self.assertEqual(receipts, [(202, receipt)] * 4)
+            self.assertEqual(pin.call_count, 1)
+            other = Path(self.project, 'independent')
+            other.mkdir()
+            self.assertNotEqual(post(spec, str(other))[1]['job'], receipt['job'])
+        with patch.object(batches, 'model_info', side_effect=AssertionError('replay must not repin')):
+            self.assertEqual(post(spec), (202, receipt))
+            self.assertEqual(post(dict(spec, jobs=[item(2, '/v1/embeddings')]))[0], 409)
+            self.assertEqual(post(dict(spec, peers=['offline']))[0], 409)
+        for key in ('', ' ', 1, None, 'x' * 257):
+            self.assertEqual(post(dict(spec, submission_key=key))[0], 400)
+
+        folder = batches.locate(mcp_server.AGENTS, receipt['job'], self.scope)
+        with patch.dict(os.environ, self.env), patch.object(batches, 'request', synthetic):
+            batches.run(folder)
+        self.assertEqual(post(spec), (202, receipt))
+        self.assertEqual(batches.status(folder)['done'], 1)
+        os.utime(folder, (1, 1))
+        self.assertEqual(cli.prune()[0], 1)
+        self.assertFalse(list(Path(folder).parent.glob('.submission-*')))
+        with patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)):
+            code, fresh = post(dict(spec, parallel=2))
+            self.assertEqual(code, 202)
+            self.assertEqual(batches.status(batches.locate(mcp_server.AGENTS, fresh['job']))['done'], 0)
+
+    def test_interrupted_key_publication(self):
+        spec = dict(submission_key='weekly', jobs=[item(1, '/v1/embeddings')])
+        def submit(): return batches.api('POST', '/hub/batches', json.dumps(spec), 'application/json', self.project)
+        replace = os.replace
+        def interrupted(src, dest):
+            if os.path.basename(dest) == batches.DB: raise OSError('interrupted submission')
+            replace(src, dest)
+        with patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)):
+            with patch.object(os, 'replace', interrupted), self.assertRaises(OSError): submit()
+            orphan = next(Path(mcp_server.AGENTS, self.scope.namespace).glob('*-batch*'))
+            self.assertNotIn(str(orphan), batches.queued())
+            code, receipt = submit()
+            self.assertEqual(code, 202)
+            os.utime(orphan, (1, 1))
+            self.assertEqual(cli.prune()[0], 1)
+            self.assertFalse(Path(batches.marker(str(orphan))).exists())
+            self.assertEqual(submit(), (202, receipt))
 
     def test_embedding_dimensions_and_ids(self):
         path = '/v1/embeddings'
@@ -265,7 +333,10 @@ class Durable(unittest.TestCase):
         class Engine(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args): pass
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                length = int(self.headers['Content-Length'])
+                data = self.rfile.read(length)
+                if len(data) != length: return                # the sandbox gateway was stopped mid-request
+                body = json.loads(data)
                 text = body['input'] if 'input' in body else body['messages'][0]['content']
                 n = int(text.rsplit(' ', 1)[1])
                 host = self.server.name
@@ -327,18 +398,28 @@ class Durable(unittest.TestCase):
                 else:
                     task['body']['messages'][0]['content'] = f'Extract the shipment number from this note: shipment number {i}'
                     task['body']['response_format'] = dict(type='json_schema', json_schema=dict(name='shipment', strict=True, schema=schema))
+            key = 'shipment-' + endpoint.rsplit('/', 1)[-1]
             spec = dict(jobs=items, parallel=2, peers=['peer'])
             filename = root / 'requests.json'
             filename.write_text(json.dumps(spec))
             if endpoint.endswith('embeddings'):
                 cmd = [sys.executable, '-c', 'import json,sys,urllib.request as u; '
-                       'r=u.Request(sys.argv[1],data=open(sys.argv[2],"rb").read(),headers={"Content-Type":"application/json"}); '
-                       'print(json.load(u.urlopen(r))["job"])', api, str(filename)]
-            else: cmd = [sys.executable, str(Path(cli.HOME, 'bin/localmodels')), 'batch', str(filename)]
+                       'r=u.Request(sys.argv[1],data=open(sys.argv[2],"rb").read(),headers={"Content-Type":"application/json","Idempotency-Key":sys.argv[3]}); '
+                       'reply=u.urlopen(r); print(reply.status if len(sys.argv)>4 else json.load(reply)["job"])', api, str(filename), key]
+                lost = subprocess.run(cmd + ['discard-receipt'], cwd=self.project, env=envs['front'], capture_output=True, text=True, check=True, timeout=30)
+                self.assertEqual(lost.stdout.strip(), '202')
+            else: cmd = [sys.executable, str(Path(cli.HOME, 'bin/localmodels')), 'batch', str(filename), '--submission-key', key]
             reply = subprocess.run(cmd, cwd=self.project, env=envs['front'], capture_output=True, text=True, timeout=30)
             self.assertEqual(reply.returncode, 0, reply.stderr + reply.stdout)
             job = batches.JOB_ID.search(reply.stdout)[0]        # the submitter has exited
             folder = batches.locate(mcp_server.AGENTS, job, self.scope)
+            if endpoint.endswith('embeddings'):
+                self.assertEqual(list(Path(folder).parent.glob('*/' + batches.DB)), [Path(folder, batches.DB)])
+                filename.write_text(json.dumps(dict(spec, parallel=1)))
+                conflict = subprocess.run(cmd, cwd=self.project, env=envs['front'], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(conflict.returncode, 0)
+                self.assertIn('HTTP Error 409', conflict.stderr)
+                filename.write_text(json.dumps(spec))
             def saved_counts():
                 ids = (int(r['custom_id'].split('/')[1]) for r in batches.results(folder))
                 return {i: seen['front'][i] + seen['peer'][i] for i in ids}
@@ -360,6 +441,8 @@ class Durable(unittest.TestCase):
             release['front'].set()
             start('front')                                     # recovery discovers the run with no client present
             self.assertTrue(_sandbox.until(lambda: batches.status(folder)['finished'], 1200 if LARGE else 60), batches.status(folder))
+            replay = subprocess.run(cmd, cwd=self.project, env=envs['front'], capture_output=True, text=True, check=True, timeout=30)
+            self.assertEqual(batches.JOB_ID.search(replay.stdout)[0], job)
             outcomes = list(batches.results(folder))
             self.assertEqual([r['custom_id'] for r in outcomes], [j['custom_id'] for j in items])
             for i, r in enumerate(outcomes[:-1]):

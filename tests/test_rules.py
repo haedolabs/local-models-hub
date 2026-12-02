@@ -258,6 +258,33 @@ def test_admission_sample(box):
             t('the dashboard keeps the timestamp of the last reading when the sampler is late', dash.mac()['memory_at'] == stale_at)
     admission._budgets.clear()
 
+def test_shared_headroom(box):
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+    from localmodels import admission, llmshare as L
+    rows = [row(B), row(C2)]
+    sampled = time.time() - 1
+    sample = dict(at=sampled, total=32, used=23)
+    with patch.object(L, 'SLOTS', os.path.join(box, 'headroom-slots')), patch.object(L, 'listed', return_value=rows), \
+            patch.object(L, 'parallel_of', return_value=3), patch.object(admission, 'host_sample', return_value=sample), \
+            patch.object(admission, 'budget', return_value=10000), patch.object(admission, 'headroom', return_value=8), \
+            patch.object(admission, 'per_token', return_value=2**20):
+        first = [L._take_slot(copy, 1) for copy in (B, C2)]
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                takes = list(pool.map(lambda c: L._take_fitting([c], 700, admission.fits), (B, C2)))
+            try:
+                t('busy replicas share one host reservation against a memory sample', sum(h is not None for h, _ in takes) == 1)
+                sample['at'] = time.time() + 1
+                t('a subsequent memory measurement does not charge an earlier reservation twice', admission.fits(B, 1, 700))
+            finally:
+                for h, _ in takes:
+                    if h: L._release(h)
+            sample['at'] = sampled
+            t('returning a slot also returns its outstanding host reservation', admission.fits(C2, 1, 700))
+        finally:
+            for h in first: L._release(h)
+
 
 def test_listing(box):
     print('the model listing: lms ps --json, the text table, a slow or failed read')
@@ -2380,6 +2407,7 @@ def main():
         test_routing(box)
         test_admission(box)
         test_admission_sample(box)
+        test_shared_headroom(box)
         test_listing(box)
         test_server_probe(box)
         test_unload(box)

@@ -229,6 +229,7 @@ class Worker:
         self.warm_cpu = cpu_ticks()
         self.go_at, self.drain_at, self.listing, self.internal0 = None, None, None, None
         self.protocol = None                 # the shared-state protocol it said in its hello (a deploy compares with it)
+        self.idle_handoff = False
         self.saturated, self.go_cpu = None, None   # its self-test ran out of time on a saturated CPU (the busy fraction); the CPU at go
 
     def view(self):
@@ -368,6 +369,8 @@ class Supervisor:
             if out is not None: return out
 
     def step(self, timeout):
+        if self.deploy and self.deploy['state'] == 'waiting-quiet':
+            timeout = min(timeout, 0.1, max(0, self.deploy['quiet_until'] - time.monotonic()))
         try: events = self.sel.select(timeout)
         except (InterruptedError, OSError): events = []
         for key, mask in events:
@@ -467,6 +470,7 @@ class Supervisor:
             w = self.workers[pid] = Worker(pid, gen_of(m.get('gen')), self.release_dir(m['release']) if m.get('release') else None, None)
             w.role, w.accepting, w.keys = m.get('role') or 'serving', bool(m.get('accepting')), list(m.get('keys') or [])
             w.protocol = m.get('state_protocol')
+            w.idle_handoff = m.get('idle_handoff') is True
             log(f"gen {w.gen} (pid {pid}, release {m.get('release') or '?'}) adopted ({w.role})")
             missing = [k for k in w.keys if k not in self.listeners]
             w.conn = c; self.send(w, 'welcome', supervisor=os.getpid(), run=self.run)
@@ -475,6 +479,7 @@ class Supervisor:
             self.save()
             return
         w.conn = c
+        w.idle_handoff = m.get('idle_handoff') is True
         if m.get('state_protocol') is not None: w.protocol = m.get('state_protocol')
         self.send(w, 'welcome', supervisor=os.getpid(), run=self.run)
 
@@ -583,8 +588,12 @@ class Supervisor:
         if info and (int(info.get('channel') or CHANNEL) != CHANNEL or (changes_supervisor and why != 'rollback')):
             return self.reply(c, False, why='upgrade-required', supervisor=info.get('supervisor'))
         cur = max(self.serving(), key=lambda x: x.gen, default=None)
-        same_protocol = self.same_protocol(info, cur)
+        same_protocol = all(self.same_protocol(info, w) for w in self.workers.values() if w.role in ('serving', 'draining'))
         self.deploy = dict(release=d, c=c, overlap=overlap and same_protocol, started=now(), respawns=0, why=why, wait=wait, worker=None, state='start', old=cur)
+        if not same_protocol:
+            if any(not w.idle_handoff for w in self.serving()):
+                return self.finish(False, 'busy: the serving worker cannot reserve an idle handoff; install a release with its state protocol first')
+            self.deploy['quiet_until'] = time.monotonic() + max(0, wait)
         if changes_supervisor: self.deploy['restore_supervisor'] = next_supervisor
         self.say(c, f"deploying {name}" + ('' if self.deploy['overlap'] else ' (no overlap: the shared state format changes)'))
         self.advance()
@@ -603,18 +612,31 @@ class Supervisor:
 
     def _advance(self, dp):
         st, b, c = dp['state'], dp.get('worker'), dp['c']
+        if 'quiet_until' in dp and st in ('start', 'waiting-quiet'):
+            if st == 'waiting-quiet' and time.monotonic() >= dp['quiet_until']:
+                return self.finish(False, 'busy: no quiet moment within --wait; the previous release remains active')
+            dp['state'] = 'waiting-quiet'
+            if any(w.role == 'draining' or (w.role == 'serving' and not w.conn) for w in self.workers.values()): return
+            if 'gate' not in dp: dp['gate'] = open(os.path.join(RUN, 'accept.lock'), 'a+b')
+            try: fcntl.flock(dp['gate'], fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError: return
+            st = 'start'
         if st == 'start':
             dp['state'] = 'spawning'                         # before anything that can fail: never twice
             if not dp['overlap']:
                 olds = self.serving()
                 if olds:
-                    for w in olds: self.send(w, 'drain'); w.drain_at = now()
+                    for w in olds:
+                        if not self.send(w, 'drain'): return self.finish(False, 'busy: the serving worker is reconnecting')
+                        w.drain_at = now()
                     dp['state'] = 'waiting-old'; return
+            if dp.get('gate'): dp.pop('gate').close()
             dp['worker'] = self.spawn(dp['release'], urgent=not dp['overlap'], why=dp['why'])
             if dp['worker'] is None: return self.finish(False, 'the worker could not be started')
             dp['state'] = 'warming'; return
         if st == 'waiting-old':
             if any(w.role in ('serving', 'draining') for w in self.workers.values()): return
+            if dp.get('gate'): dp.pop('gate').close()
             dp['state'], dp['overlap'] = 'spawning', True    # nothing serves now: the new one starts at once
             dp['worker'] = self.spawn(dp['release'], urgent=True, why=dp['why'])
             if dp['worker'] is None: return self.finish(False, 'the worker could not be started')
@@ -682,6 +704,7 @@ class Supervisor:
 
     def finish(self, ok, words, **fields):
         dp, self.deploy = self.deploy, None
+        if dp and dp.get('gate'): dp.pop('gate').close()
         self.save()
         if dp: self.reply(dp['c'], ok, words=words, **fields)
 
@@ -834,7 +857,7 @@ class Supervisor:
         live = [w for w in self.workers.values() if w.role in ('serving', 'warming')]
         if t >= self.replace_at and not self.state.get('failopen'): self.recover('replace', urgent=True)
         if self.serving(): self.replace_fails = 0
-        if live or (self.deploy and self.deploy['state'] == 'waiting-old'): self.no_worker_since = None
+        if live or (self.deploy and self.deploy['state'] in ('waiting-quiet', 'waiting-old')): self.no_worker_since = None
         elif self.no_worker_since is None: self.no_worker_since = t
         elif t - self.no_worker_since > FAILOPEN_AFTER and not self.state.get('failopen'): self.failopen()
         fo = self.state.get('failopen')

@@ -147,6 +147,7 @@ class Worker:
         self.line = Lifeline(e.get('LOCALMODELS_SUPERVISOR_SOCK') or '')
         self.release = os.path.basename(HOME) if os.path.basename(os.path.dirname(HOME)) == 'releases' else None
         self.role, self.servers, self.serving, self.role_threads, self.held = 'warming', {}, [], [], set()
+        self.closing = None
         self.stop, self.flags = threading.Event(), {'drain': False}
         self.ready, self.warm_error, self.listing, self.im_released_at, self.reg = False, None, None, None, None
         self.warm_saturated = None        # the CPU busy fraction when the warm-up ran out of time on a saturated CPU
@@ -168,13 +169,17 @@ class Worker:
         gateway.SELF.update(role='warming', release=self.release, listeners=self.keys_view())
         if not self.line.connect(10):                                    # (d)
             print('worker: no supervisor on the control socket: exit', flush=True); self.reg.close(); return 3
-        self.line.send('hello', **self.hello())
-        threading.Thread(target=self.warm, daemon=True, name='warm-up').start()
-        return self.loop()
+        with open(os.path.join(llmshare.RUN, 'accept.lock'), 'a+b') as gate:
+            gateway._conns['gate'] = gate
+            try:
+                self.line.send('hello', **self.hello())
+                threading.Thread(target=self.warm, daemon=True, name='warm-up').start()
+                return self.loop()
+            finally: gateway._conns.pop('gate', None)
 
     def hello(self):
         return dict(pid=os.getpid(), gen=self.gen, run=self.run_id, release=self.release, code=gateway.code_digest(), version=VERSION, channel=CHANNEL,
-                    state_protocol=llmshare.STATE_PROTOCOL, role=self.role, keys=sorted(self.servers or self.listen), accepting=self.role == 'serving')
+                    state_protocol=llmshare.STATE_PROTOCOL, idle_handoff=True, role=self.role, keys=sorted(self.servers or self.listen), accepting=self.role == 'serving')
 
     def warm(self):
         """(e) to (l), in this helper thread while the main thread reads the lifeline."""
@@ -364,12 +369,13 @@ class Worker:
             for srv in list(self.serving):
                 try: srv.shutdown(); srv.server_close()
                 except Exception as e: errors.record('drain: stop a listener', e)
-        threading.Thread(target=close, daemon=True, name='stop accepting').start()
+        self.closing = threading.Thread(target=close, daemon=True, name='stop accepting')
+        self.closing.start()
         self.stop.set()
         peers.LINK.leader = False
 
     def drained(self):
-        if gateway.conns() > 0 or any(th.is_alive() for th in self.role_threads): return False
+        if self.closing.is_alive() or any(th.is_alive() for th in self.role_threads) or gateway.conns(): return False
         if self.im_released_at is not None:                              # the instance manager has moved on, or nobody is there to take it
             holder = llmshare.Role('instance-manager').holder()
             others = [r for r in llmshare.live_gateways() if r.get('pid') != os.getpid()]

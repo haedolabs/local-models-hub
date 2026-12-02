@@ -399,6 +399,26 @@ def run(procs):
         t("the release says its own shared-state protocol (read from its files, not from the process that built it)",
           json.load(open(os.path.join(r8, 'RELEASE.json'))).get('state_protocol') == current + 1)
         idle()
+        old_health = H.health(PORT)
+        with H.held_stream(PORT, up) as stream:
+            began = time.monotonic()
+            want[0] = r8
+            code, words = install(wait=1)
+            elapsed = time.monotonic() - began
+            health = H.health(PORT)
+        t('a protocol change that cannot start within --wait returns busy and keeps the old worker accepting',
+          code == 3 and 'busy' in words and elapsed < 8 and health.get('pid') == old_health['pid']
+          and health.get('role') == 'serving' and stream['done'] and stream['events'] == 17 and not status().get('deploy'),
+          (code, words, elapsed, stream))
+        combined = build_from(r8, 'protocol-and-supervisor', lambda d: open(os.path.join(d, 'localmodels', 'supervisor.py'), 'a').write('\n# alternate supervisor\n'))
+        want[0] = combined
+        with H.held_stream(PORT, up) as stream:
+            code, words = install(wait=0)
+            old = deploy.serving(old_health['code'], 3, SUP.supervisor_digest(r4))
+        t('a busy protocol change across supervisor versions leaves the original release and supervisor installed',
+          code == 3 and old and old['pid'] == old_health['pid'] and os.path.samefile(deploy.hub_path(), r4)
+          and stream['done'] and stream['events'] == 17, (code, words, (old or {}).get('pid'), old_health['pid'], stream))
+        want[0] = r8
         seen = []
         stop = threading.Event()
 

@@ -84,8 +84,8 @@
                                  Network blocking of the gateway from a link failure); print the route
   localmodels ask "<question>" [--dir FOLDER] [--no-files] [--no-think] [--schema FILE] [--max-turns N]
                                  (--no-think: no thinking: several times faster, for lookups and extraction)
-  localmodels batch <jobs.json|requests.jsonl> [--dir FOLDER] [--parallel N] [--model ID] [--peers NAME,NAME]
-                                 submit a durable batch; default: this Mac only. Returns its project-scoped ID
+  localmodels batch <jobs.json|requests.jsonl> [--dir FOLDER] [--parallel N] [--model ID] [--peers NAME,NAME] [--submission-key KEY]
+                                 submit a durable batch; default: this Mac only. An identical keyed retry returns the original ID
   localmodels jobs [ID [--results | --retry-failed]]   recent jobs, one job's status, JSONL results, or retry only errors
   localmodels prune [--days 30]  remove old private job folders and logs; keep running jobs and unfinished durable batches
   localmodels check              self-test: sandbox suites, then live checks against the installed gateway
@@ -93,7 +93,8 @@
                                  set the hub up on this Mac; run it again after changing the hub's code: it builds a
                                  release (releases/<digest>) and hands off to a new gateway worker, nothing refused or
                                  cut. A gateway from before releases is migrated once, at a moment with no request in
-                                 flight (1.5 minutes unless --wait says longer). On a saturated CPU its time limits
+                                 flight. A state protocol change waits up to --wait minutes for idle, then returns busy
+                                 if connections remain (default 1.5 minutes). On a saturated CPU its time limits
                                  stretch, and a step the CPU kept from finishing is tried again while --wait allows
                                  (nothing marked bad). --force: a release marked bad.
                                  --plugin: installed as a Claude Code plugin, which brings the tools. --dry: the path it
@@ -697,11 +698,10 @@ def prune(days=30, root=None):
             job = os.path.relpath(p, root)
             try:
                 # Submission holds this same lock before publishing the database. Retry and prune also exclude each other.
-                with batches.lock(p) if batches.JOB_ID.fullmatch(job) else contextlib.nullcontext(True) as acquired:
+                with batches.prune_lock(p) if batches.JOB_ID.fullmatch(job) else contextlib.nullcontext(True) as acquired:
                     if not acquired: continue
                     if batches.locate(root, job):
                         if not batches.status(p)['finished']: continue
-                        batches.dequeue(p)
                     else:
                         try:
                             with open(os.path.join(p, 'runner.json')) as f: pid = json.load(f).get('pid')
@@ -748,7 +748,9 @@ def batch(a):
         parallel = a.get('parallel') if a.get('parallel') is not None else spec.get('parallel')
         job, d = mcp_server.start('batch', spec['jobs'], parallel, a.get('dir') or spec.get('folder'), spec.get('read_files', True),
                                   within=None if a.get('dir') else mcp_server._session_folder(), run=spec.get('run'), phase=spec.get('phase'),
-                                  model=a.get('model') or spec.get('model'), peers=allowed)
+                                  model=a.get('model') or spec.get('model'), peers=allowed,
+                                  submission_key=batches.submission_key(spec, a.get('submission_key')))
+    except batches.SubmissionConflict as e: print(f'conflict (409): {e}', file=sys.stderr); return 1
     except (ValueError, TypeError, OSError) as e: print(e); return 1
     print(f"submitted {len(spec['jobs'])} items as {job}; status: localmodels jobs {job}; results in {d}")
     return 0
@@ -2216,7 +2218,7 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'use': (('--context', '--parallel'), ('--dry',)), 'keep': ((), ()), 'recycle': ((), ('--status',)),
     'demo': (('--minutes', '--project', '--workers', '--model', '--seed'), ('--dry',)), 'pictures': (('--out',), ('--dry',)), 'peer': (('--hours',), ('--dry', '--force')), 'peers': (('--hours',), ('--dry', '--force')), 'crashes': (('--days',), ('--scan',)),
     'errors': (('--minutes',), ('--trace',)), 'ask': (('--dir', '--schema', '--max-turns', '--model'), ('--no-files', '--no-think')),
-    'batch': (('--dir', '--parallel', '--model', '--peers'), ()), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
+    'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ()), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
     'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')), 'pause': (('--why',), ()), 'resume': ((), ()), 'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
     'commit': (('--version',), ('--dry',)), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
@@ -2310,7 +2312,8 @@ def main(argv):
         if not a or a[0].startswith('-'): print('localmodels batch <jobs.json|requests.jsonl>'); return 2
         par = opt(a, '--parallel')
         if par is not None and not par.isdecimal(): print('--parallel needs a positive integer'); return 2
-        return batch(dict(jobs=a[0], dir=opt(a, '--dir'), parallel=int(par) if par is not None else None, model=opt(a, '--model'), peers=opt(a, '--peers')))
+        return batch(dict(jobs=a[0], dir=opt(a, '--dir'), parallel=int(par) if par is not None else None, model=opt(a, '--model'),
+                          peers=opt(a, '--peers'), submission_key=opt(a, '--submission-key')))
     if verb == 'check': return check()
     if verb == 'install':
         w = num(a, '--wait', 1.5)

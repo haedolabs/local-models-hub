@@ -11,6 +11,7 @@ import fcntl
 import glob
 import hashlib
 import http.client
+import itertools
 import json
 import math
 import os
@@ -128,16 +129,60 @@ def database(d, write=False):
 
 
 @contextlib.contextmanager
-def lock(d, name='batch.lock'):
+def lock(d, name='batch.lock', wait=False):
     fd = os.open(os.path.join(d, name), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+b') as handle:
-        try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try: fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: yield None
         else: yield handle
 
 
-def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed):
-    allowed = [] if allowed is None else allowed
+class SubmissionConflict(ValueError):
+    """A project already accepted different inputs or options under this key."""
+
+
+def submission_key(options, override=None):
+    if 'submission_key' not in options: return override
+    key = options['submission_key']
+    if key is None: raise ValueError('submission_key must be a string')
+    if override is not None and key != override: raise ValueError('conflicting submission keys')
+    return key
+
+
+def _private_json(path):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as f: return json.load(f)
+    except FileNotFoundError: return None
+
+
+def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed, submission_key=None):
+    namespace = os.path.join(base, scope.namespace)
+    if os.path.islink(namespace): raise ValueError('invalid project job directory')
+    options = dict(root=root, parallel=parallel, read_files=read_files, run=run, phase=phase, model=model,
+                   allowed=[] if allowed is None else allowed)
+    if submission_key is None: return _create(namespace, scope, project, jobs, **options)
+    if not isinstance(submission_key, str) or not submission_key.strip() or len(submission_key) > 256:
+        raise ValueError('submission_key must be a nonempty string of at most 256 characters')
+    if not isinstance(jobs, list): raise ValueError('jobs must be a nonempty list of objects')
+    key = hashlib.sha256(submission_key.encode()).hexdigest()
+    digest = hashlib.sha256()
+    for value in itertools.chain((options,), jobs):
+        digest.update(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii'))
+        digest.update(b'\n')
+    signature = dict(key=key, request=digest.hexdigest())
+    os.makedirs(namespace, mode=0o700, exist_ok=True)
+    with lock(namespace, '.submissions.lock', wait=True):
+        job = _private_json(Path(namespace, '.submission-' + key))
+        d = locate(base, job, scope)
+        if d:
+            saved = _private_json(Path(d, '.submission')) or {}
+            if saved.get('key') == key:
+                if saved != signature: raise SubmissionConflict('submission key already used for different inputs or options')
+                return job, d
+        return _create(namespace, scope, project, jobs, submission=signature, **options)
+
+
+def _create(namespace, scope, project, jobs, root, parallel, read_files, run, phase, model, allowed, submission=None):
     configured = peers.configured() if allowed else {}
     if not isinstance(allowed, list) or not all(isinstance(n, str) and n in configured for n in allowed):
         raise ValueError('peers must be a list of configured peer names; [] keeps every request on this Mac')
@@ -152,8 +197,6 @@ def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, m
         parallel = min(MAX_PARALLEL, max(1, configured), llmshare.at_once(model) or 1)
     if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
         raise ValueError(f'parallel must be an integer between 1 and {MAX_PARALLEL}')
-    namespace = os.path.join(base, scope.namespace)
-    if os.path.islink(namespace): raise ValueError('invalid project job directory')
     d = agent.new_dir(namespace, 'batch')
     job = scope.namespace + '/' + os.path.basename(d)
     spec = dict(job=job, project=project, project_root=scope.main, checkout=scope.checkout, root=root, model=model, pin=fingerprint,
@@ -175,9 +218,29 @@ def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, m
         if not endpoint:                                     # file contract for existing agent-batch clients
             llmshare._write(os.path.join(d, 'jobs.json'), dict(spec, jobs=[j for _, j in items], labels_assigned=True, kind='batch'))
             llmshare._write(os.path.join(d, 'plan.json'), dict(spec, jobs=[j['label'] for _, j in items]))
+        # A runner cannot see the job until the final rename. A lost reply can therefore always find its receipt.
+        if submission:
+            llmshare._write(os.path.join(d, '.submission'), submission)
+            llmshare._write(os.path.join(namespace, '.submission-' + submission['key']), job)
         enqueue(d)
         os.replace(staging, os.path.join(d, DB))
     return job, d
+
+
+@contextlib.contextmanager
+def prune_lock(d):
+    """Exclude submission and execution until both the job and its matching receipt have been removed."""
+    namespace = Path(d).parent
+    with lock(namespace, '.submissions.lock') as index:
+        if not index: yield None; return
+        with lock(d) as acquired:
+            signature = _private_json(Path(d, '.submission')) if acquired else None
+            yield acquired
+            if not acquired or os.path.exists(d): return
+            dequeue(d)
+            if isinstance(signature, dict) and re.fullmatch('[0-9a-f]{64}', str(signature.get('key'))):
+                receipt = namespace / ('.submission-' + signature['key'])
+                if _private_json(receipt) == namespace.name + '/' + os.path.basename(d): receipt.unlink()
 
 
 def locate(base, job, scope=None):
@@ -260,7 +323,7 @@ def decode(data, jsonl=False):
     raise ValueError('expected a list of jobs, or an object containing jobs')
 
 
-def api(method, path, data, content_type, cwd):
+def api(method, path, data, content_type, cwd, key=None):
     from . import mcp_server
     scope = mcp_server._project(cwd)
     url = urllib.parse.urlsplit(path)
@@ -272,7 +335,8 @@ def api(method, path, data, content_type, cwd):
             folder = os.path.join(cwd, options.get('folder') or '.')
             job, _ = mcp_server.start('batch', options['jobs'], options.get('parallel'), folder, within=scope,
                                       read_files=options.get('read_files', True), model=options.get('model'),
-                                      peers=options.get('peers'), run=options.get('run'), phase=options.get('phase'))
+                                      peers=options.get('peers'), run=options.get('run'), phase=options.get('phase'),
+                                      submission_key=submission_key(options, key))
             return 202, dict(ok=True, job=job)
         job = route[len('/hub/batches/'):]
         parts = job.split('/')
@@ -288,7 +352,7 @@ def api(method, path, data, content_type, cwd):
             try: return 200, dict(ok=True, retried=retry(d))
             except ValueError as e: return 409, dict(error=str(e))
         return 405, dict(error='use GET for status or results, POST for retry')
-    except Unfinished as e: return 409, dict(error=str(e))
+    except (Unfinished, SubmissionConflict) as e: return 409, dict(error=str(e))
     except (TypeError, ValueError, OverflowError) as e: return 400, dict(error=str(e))
 
 

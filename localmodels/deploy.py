@@ -187,6 +187,7 @@ def install_gateway(cli, wait=90, force=False, dry=False, say=None):
     except OSError:
         lock.close(); return 3, 'another install is in progress'
     try:
+        deadline = time.monotonic() + wait
         d = cli.build_release()
         path, words = choose(cli, d)
         _say(say, f'release {os.path.basename(d)}: {words}')
@@ -199,9 +200,21 @@ def install_gateway(cli, wait=90, force=False, dry=False, say=None):
             if code: return code, w
             if (health() or {}).get('code') == os.path.basename(d): return 0, w
         if path == 'upgrade' or (path == 'plist' and choose(cli, d)[0] == 'upgrade'):
-            code, w = upgrade(cli, d, say, wait)
+            previous = os.path.realpath(hub_path())
+            prior = supervisor_state() or {}
+            code, w = upgrade(cli, d, say, max(0, deadline - time.monotonic()))
             if code: return code, w
-        return handoff(cli, d, wait, force, say)
+            code, w = handoff(cli, d, max(0, deadline - time.monotonic()), force, say)
+            if code == 3:
+                current = supervisor_state() or {}
+                if prior.get('current') and prior.get('digest') and current.get('current') == prior['current'] and not current.get('deploy'):
+                    back = cli.supervisor_call('upgrade', release=os.path.basename(previous))
+                    if back and back.get('ok') and _new_supervisor(current.get('pid'), prior.get('digest')) \
+                            and serving(prior['current'], UPGRADE_WAIT, prior['digest']):
+                        return 3, f'{w}; the previous supervisor is serving with its worker'
+                    return 1, f'{w}; the previous supervisor and worker could not be verified: localmodels check'
+            return code, w
+        return handoff(cli, d, max(0, deadline - time.monotonic()), force, say)
     finally:
         try: fcntl.flock(lock, fcntl.LOCK_UN)
         finally: lock.close()
@@ -223,16 +236,17 @@ def handoff(cli, d, wait, force, say):
     """The supervisor's 'deploy', then /hub/health on both addresses. Asked again for 30 s while a deploy of its own is
     under way (a replacement, a start), and every RETRY_SATURATED seconds while `wait` allows when this Mac's saturated
     CPU kept the deploy from finishing (its answer's `saturated`: nothing marked bad, the serving worker untouched)."""
-    name, t0 = os.path.basename(d), time.time()
+    name, t0 = os.path.basename(d), time.monotonic()
     while True:
-        r = cli.supervisor_call('deploy', timeout=max(300, wait + READY_MAX * routing.STRETCH + 120), say=say, release=name, force=force, wait=wait)
+        left = max(0, t0 + wait - time.monotonic())
+        r = cli.supervisor_call('deploy', timeout=max(300, left + READY_MAX * routing.STRETCH + 120), say=say, release=name, force=force, wait=left)
         if r is None: return 1, 'no answer from the supervisor (localmodels check)'
         if r.get('ok'): break
-        if str(r.get('why') or '').startswith('busy: gen') and 'warming' in str(r.get('why')) and time.time() - t0 < 30:
-            time.sleep(0.5); continue
+        if str(r.get('why') or '').startswith('busy: gen') and 'warming' in str(r.get('why')) and time.monotonic() - t0 < min(wait, 30):
+            time.sleep(min(0.5, max(0, t0 + wait - time.monotonic()))); continue
         if r.get('saturated') is not None:
             words = str(r.get('words') or r.get('why') or 'busy')
-            if t0 + wait - time.time() <= RETRY_SATURATED: return 3, f'{words}; nothing changed ({KEEP_TRYING})'
+            if t0 + wait - time.monotonic() <= RETRY_SATURATED: return 3, f'{words}; nothing changed ({KEEP_TRYING})'
             _say(say, f'{words}; trying again in {RETRY_SATURATED:g} s')
             time.sleep(RETRY_SATURATED); continue
         break

@@ -829,25 +829,18 @@ def _slot_dir(m):
     return d
 
 
-def slot_load(model):
+def slot_load(model, since=None):
     """The context in flight on one of this Mac's copies, in tokens, held by every process: the sum of what each held slot's
     lock file says (a gateway writes its request's context there when it takes the slot and clears it before it lets go).
-    A file left written by a process that died is not counted: its lock is free."""
-    d, total = _slot_dir(model), 0
-    for i in range(parallel_of(model)):
-        p = os.path.join(d, f'slot-{i}.lock')
+    A file left by a process that died is not counted. With since, count only reservations written since that sample."""
+    total = 0
+    for p in glob.iglob(os.path.join(SLOTS, _safe(model), 'slot-*.lock')):
         try:
-            with open(p) as f: n = int(f.read().strip() or 0)
+            with open(p) as f:
+                if since is not None and os.fstat(f.fileno()).st_mtime < since: continue
+                try: fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError: total += int(f.read().strip() or 0)
         except (OSError, ValueError): continue
-        if n <= 0: continue
-        h = open(p, 'a+')
-        try:
-            fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free: what it says is left from a holder that died
-            try: h.seek(0); h.truncate()
-            except OSError: pass
-            fcntl.flock(h, fcntl.LOCK_UN)
-        except OSError: total += n                         # held: it counts
-        finally: h.close()
     return total
 
 
@@ -884,7 +877,7 @@ def _take_slot(m, need=0):
             h = open(os.path.join(d, f'slot-{i}.lock'), 'a+')
             try: fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError: h.close(); continue
-            if need:
+            if need or h.tell():
                 try: h.seek(0); h.truncate(); h.write(str(int(need))); h.flush()
                 except OSError as e:
                     _error('slot: write its context', e)
@@ -921,7 +914,8 @@ def _take_fitting(mine, need, fits):
                 h, got = _take([m])
                 if h is not None: return h, got
             continue
-        with _take_lock(m):
+        # The host lock protects headroom across replicas; the per-copy lock also excludes older workers during handoff.
+        with flocked(os.path.join(RUN, 'admission.lock')), _take_lock(m):
             if not fits(m, slot_load(m), need): continue
             h = _take_slot(m, need)
             if h is not None: return h, m

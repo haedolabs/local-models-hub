@@ -42,7 +42,7 @@ the token refused, no slot in time) answers before any byte reaches the program,
 that serves as a peer ("serve" in its settings) also listens on that address, bound to its interface, where it answers
 only requests with the shared token, and only a model's work, the model listing and its own report (over_link).
 """
-import http.client, http.server, itertools, json, os, re, resource, select, socket, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
+import fcntl, http.client, http.server, itertools, json, os, re, resource, select, socket, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 
 from . import HOME, VERSION, admission, affinity, batches, crashes, dash, errors, icon, llmshare, maint, names, peers, recycle, routing, runs, web, whois
 
@@ -82,13 +82,16 @@ ANTHROPIC_ERROR = {400: 'invalid_request_error', 403: 'permission_error', 404: '
 _n, _lock, _live = itertools.count(1), threading.Lock(), {}
 _marks = {}                  # this process's inflight marks: path -> record (beats() touches each, and writes again one an older reader removed)
 _start = {'at': 0.0, 'since': time.time(), 'lock': threading.Lock()}
-_conns = {'n': 0, 'lock': threading.Lock()}   # connections this process accepted and has not finished: a drain ends at 0
+_conns = {'n': 0, 'ordinary': 0, 'lock': threading.Lock()}   # a drain ends when every accepted connection finishes
 _internal = {'n': 0}         # internal errors (a 500 the gateway gave): a release on probation goes back after three
 GENERATION = os.environ.get('LOCALMODELS_GEN') or None     # this worker's generation under the supervisor (None: a gateway on its own)
 REQUEST_LINE_TIMEOUT = 30    # idle seconds for the request line and headers
 UPLOAD_IDLE = 60             # between reads of a request body; generation has its own timeouts
 BODY_LIMIT = 64_000_000      # decoded bytes, for both fixed-length and chunked uploads
 MAX_CONNECTIONS = 256        # accepted connections per worker, not merely its listen backlog
+OPERATOR_CONNECTIONS = 8
+OPERATOR_BODY_BYTES = 65536  # room for pause and resume while inference holds the rest of the body budget
+OPERATOR_READS = frozenset(('/', '/dash', '/dash/', '/hub/health', '/hub/status', '/hub/snapshot', '/hub/runs', *FILES, *ICONS))
 BODY_BUDGET = 512_000_000    # decoded request bytes retained by all connections in this worker, queued ones included
 RESPONSE_BUFFER = 20_000_000 # larger non-SSE responses stream instead of being buffered, unless metadata must be rewritten
 RESPONSE_JSON_MAX = 256_000_000  # an unavoidable model/catalog rewrite gets a hard allocation bound
@@ -110,6 +113,19 @@ def code_digest():
 def conns():
     """The connections this process accepted and has not finished."""
     with _conns['lock']: return _conns['n']
+
+
+def finish_refusal(conn):
+    """Deliver the 503 before closing a socket whose client may still be writing its request."""
+    until = time.monotonic() + 0.1
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        while True:
+            left = until - time.monotonic()
+            if left <= 0: break
+            conn.settimeout(left)
+            if not conn.recv(65536): break
+    except OSError: pass
 
 
 def holder_pid(pid):
@@ -443,6 +459,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     _batch_pin, _batch_peers = None, ()
     _shifted = False                                     # the last slot order put a peer first for the CPU shift (routing.py)
     _reserved = 0                                        # decoded body bytes charged to this worker's BODY_BUDGET
+    _operator = False
 
     def log_message(self, *a): pass
 
@@ -464,7 +481,8 @@ class Door(http.server.BaseHTTPRequestHandler):
     def _reserve_body(self, n):
         if n <= 0: return
         with _body_budget['lock']:
-            if _body_budget['n'] + n > BODY_BUDGET:
+            limit = BODY_BUDGET if self._operator else BODY_BUDGET - OPERATOR_BODY_BYTES
+            if _body_budget['n'] + n > limit:
                 raise InputError(429, 'too much request data in flight; retry after an existing upload or request finishes')
             _body_budget['n'] += n
         self._reserved += n
@@ -572,13 +590,30 @@ class Door(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self): self._send(403, dict(error='forbidden: local clients only (Host must be localhost; cross-origin browser requests are rejected)'))
 
     def any(self, method):
+        route = self.path.split('?', 1)[0]
+        if route.startswith('/hub/'): route = route.rstrip('/')
+        self._operator = not self.server.link and ((method == 'GET' and route in OPERATOR_READS)
+                          or (method == 'POST' and route in ('/hub/pause', '/hub/resume')))
+        if not self._operator:
+            with _conns['lock']:
+                full = _conns['ordinary'] >= MAX_CONNECTIONS - OPERATOR_CONNECTIONS
+                if not full: _conns['ordinary'] += 1
+            if full:
+                self._dialect = dialect(route)
+                self._send(503, dict(error='gateway request capacity reached; retry shortly'), retry_after=5)
+                self.close_connection = True
+                finish_refusal(self.connection)
+                return
         try: self._any(method)
         except InputError as e: self.close_connection = True; self._send(e.status, dict(error=str(e)))
         except (BrokenPipeError, ConnectionResetError): pass
         except Exception as e:                               # never a bare reset: the client gets an answer, the error record the reason
             errors.record(f"{method} {self.path.split('?')[0]}", e); _internal['n'] += 1
             if not self._sent: self._send(500, dict(error=f'internal gateway error: {type(e).__name__}: {e}'))
-        finally: self._release_body()
+        finally:
+            self._release_body()
+            if not self._operator:
+                with _conns['lock']: _conns['ordinary'] -= 1
 
     def _any(self, method):
         if getattr(self.server, 'link', False): return self.over_link(method)
@@ -1136,7 +1171,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                 return self._send(403, dict(error='batch records are available only to the calling project'))
             cwd = whois.caller_folder(self.connection)
             if not cwd: return self._send(403, dict(error='could not identify the calling project'))
-            code, obj = batches.api(method, path, self._body() if method == 'POST' else b'', self.headers.get_content_type(), cwd)
+            keys = self.headers.get_all('Idempotency-Key', [])
+            if len(keys) > 1: return self._send(400, dict(error='expected at most one Idempotency-Key header'))
+            code, obj = batches.api(method, path, self._body() if method == 'POST' else b'', self.headers.get_content_type(), cwd,
+                                    keys[0] if keys else None)
             return self._send(code, obj)
         if route == '/hub/health':
             m = maint.read()
@@ -1270,10 +1308,19 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads, request_queue_size, link = True, 128, False
 
     def get_request(self):
-        conn, addr = self.socket.accept()         # BlockingIOError when another gateway took it first: socketserver lets it go
-        try: conn.setblocking(True)               # macOS hands out the listener's O_NONBLOCK on the accepted socket
-        except OSError: conn.close(); raise
-        with _conns['lock']: _conns['n'] += 1
+        with _conns['lock']:
+            # Hold a shared lock from before the first accept until the last connection closes.
+            # A protocol-changing supervisor can then reserve an idle worker without racing accept().
+            gate = _conns.get('gate') if not _conns['n'] else None
+            if gate: fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                conn, addr = self.socket.accept()
+                try: conn.setblocking(True)       # macOS inherits the listener's O_NONBLOCK
+                except OSError: conn.close(); raise
+            except OSError:
+                if gate: fcntl.flock(gate, fcntl.LOCK_UN)
+                raise
+            _conns['n'] += 1
         return conn, addr
 
     def verify_request(self, request, client_address):
@@ -1285,13 +1332,16 @@ class Server(http.server.ThreadingHTTPServer):
             request.settimeout(1.0)
             request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Type: application/json\r\nContent-Length: '
                             + str(len(body)).encode() + b'\r\n\r\n' + body)
+            finish_refusal(request)
         except OSError: pass
         return False
 
     def shutdown_request(self, request):
         try: super().shutdown_request(request)
         finally:
-            with _conns['lock']: _conns['n'] -= 1
+            with _conns['lock']:
+                _conns['n'] -= 1
+                if not _conns['n'] and _conns.get('gate'): fcntl.flock(_conns['gate'], fcntl.LOCK_UN)
 
 
 class Server6(Server):
@@ -1348,12 +1398,10 @@ def retire(srv):
     loop, answer every connection already queued, then close this process's copy."""
     srv.shutdown()
     while True:
-        try: conn, addr = srv.socket.accept()
+        try: conn, addr = srv.get_request()
         except OSError: break                                # BlockingIOError: the backlog is empty
-        try: conn.setblocking(True)
-        except OSError: conn.close(); continue
-        with _conns['lock']: _conns['n'] += 1
-        srv.process_request(conn, addr)
+        if srv.verify_request(conn, addr): srv.process_request(conn, addr)
+        else: srv.shutdown_request(conn)
     srv.server_close()
 
 

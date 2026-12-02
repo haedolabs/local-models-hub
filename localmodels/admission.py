@@ -190,6 +190,7 @@ def refresh_sample():
     try: cpu = routing.sample()                           # first: the CPU reading is cheap, and routing reads it (routing.py)
     except Exception as e: cpu = None; llmshare._error('admission: CPU reading', e)
     gpu = models.gpu()
+    sampled_at = time.time()
     used, total = models.memory(gpu.get('total_gb'))
     if not total or not 0 <= used <= total: return {}
     now = time.time()
@@ -200,7 +201,7 @@ def refresh_sample():
     if now - _ratio['at'] >= 60:
         rows = llmshare.recent_requests(200, 6, ratio_sample)
         _ratio.update(at=now, v=measured_ratio(rows))
-    sample = dict(at=now, used=used, total=total, others=_others['v'], limit=gpu.get('limit_gb') or 0, ratio=_ratio['v'], **({'cpu': cpu} if cpu else {}))
+    sample = dict(at=sampled_at, used=used, total=total, others=_others['v'], limit=gpu.get('limit_gb') or 0, ratio=_ratio['v'], **({'cpu': cpu} if cpu else {}))
     os.makedirs(os.path.dirname(SAMPLE), mode=0o700, exist_ok=True)
     llmshare._write(SAMPLE, sample)
     with _lock: _sample, _checked = sample, time.monotonic()
@@ -224,8 +225,11 @@ def host_sample(max_age=5):
 
 
 def free_gib():
+    """Free GiB available to admission after charging live local slot reservations newer than the memory reading."""
     sample = host_sample()
-    return sample['total'] - sample['used'] if sample else None
+    if not sample: return None
+    reserved = sum(llmshare.slot_load(row['id'], since=sample['at']) * per_token(row) for row in llmshare.listed())
+    return sample['total'] - sample['used'] - reserved / 2**30
 
 
 def headroom():

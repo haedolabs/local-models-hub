@@ -46,14 +46,15 @@ TOOLS = [
                         'folder': FOLDER, 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 600}}, ['prompt'])},
     {'name': 'batch', 'description': "Submit a durable project batch. Use agent jobs {label,prompt,schema?,think?}, or "
      "API requests {custom_id,method:'POST',url,body} for embeddings or chat completions. Use one endpoint and model. "
-     "The hub pins the model, resumes unfinished items after a restart, and returns a job ID. "
+      "The hub pins the model, resumes unfinished items after a restart, and returns a job ID. Reuse submission_key to recover that ID on an identical retry. "
      "Local only by default; peers lists the other gateways this project approves. Read results with job_status.",
      'inputSchema': _o({'jobs': {'type': 'array', 'items': {'oneOf': [
                          _o({'label': {'type': 'string'}, 'custom_id': {'type': 'string'}, 'prompt': {'type': 'string'},
                              'schema': {'type': 'object'}, 'max_turns': {'type': 'integer'}, 'max_tokens': {'type': 'integer'}, 'think': {'type': 'boolean'}}, ['prompt']),
                          _o({'custom_id': {'type': 'string'}, 'url': {'enum': list(batches.ROUTES)}, 'method': {'enum': ['POST']},
                              'body': {'type': 'object'}}, ['custom_id', 'url', 'body'])]}},
-                         'model': {'type': 'string'}, 'peers': {'type': 'array', 'items': {'type': 'string'}},
+                          'model': {'type': 'string'}, 'peers': {'type': 'array', 'items': {'type': 'string'}},
+                          'submission_key': {'type': 'string', 'minLength': 1, 'maxLength': 256},
                          'read_files': {'type': 'boolean'}, 'parallel': {'type': 'integer', 'minimum': 1, 'maximum': batches.MAX_PARALLEL}, 'folder': FOLDER,
                         'run': {'type': 'string', 'maxLength': 80}, 'phase': {'type': 'string', 'maxLength': 60}}, ['jobs'])},
     {'name': 'job_status', 'description': 'Progress of an ask or batch job this project started: done, running, failed, and when finished a line per job. '
@@ -211,7 +212,7 @@ def _root(folder=None, within=None):
     return root, None
 
 
-def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, run=None, phase=None, model=None, peers=None):
+def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, run=None, phase=None, model=None, peers=None, submission_key=None):
     """Submit a durable batch or start a detached ask. within scopes the root to the calling project.
     Return (job id, private folder) or raise ValueError before acknowledging submission."""
     root, err = _root(folder, within)
@@ -219,7 +220,7 @@ def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, 
     scope = within or _project(root)
     project = whois.project_of(scope.main) or os.path.basename(scope.main)
     if kind == 'batch':
-        return batches.submit(AGENTS, scope, root, project, jobs, parallel, read_files, run, phase, model, peers)
+        return batches.submit(AGENTS, scope, root, project, jobs, parallel, read_files, run, phase, model, peers, submission_key)
     m, err = agent.loaded_model()
     if err: raise ValueError(err)
     d = agent.new_dir(os.path.join(AGENTS, scope.namespace), kind)
@@ -349,7 +350,9 @@ def call(name, a):
             jobs = a.get('jobs')
         scope = _session_folder()
         try: job, d = start(name, jobs, a.get('parallel'), a.get('folder'), a.get('read_files', True), within=scope,
-                                run=a.get('run') if name == 'batch' else None, phase=a.get('phase'), model=a.get('model'), peers=a.get('peers'))
+                                run=a.get('run') if name == 'batch' else None, phase=a.get('phase'), model=a.get('model'), peers=a.get('peers'),
+                                submission_key=batches.submission_key(a) if name == 'batch' else None)
+        except batches.SubmissionConflict as e: return dict(ok=False, status=409, error=str(e))
         except (ValueError, TypeError) as e: return dict(ok=False, error=str(e))
         if name == 'batch': return dict(ok=True, job=job, jobs=len(jobs), note='follow it with job_status')
         t0, wait = time.time(), int(a.get('wait_seconds') if a.get('wait_seconds') is not None else 120)
