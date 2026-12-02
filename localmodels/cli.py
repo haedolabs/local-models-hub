@@ -111,7 +111,8 @@
   localmodels push [--dry] [--remote URL]   check and push the tagged release at HEAD to origin, without a version bump
   localmodels publish            same as push; --version X.Y.Z verifies the version already committed
   localmodels prepush            git's pre-push hook (install writes it): the privacy and secrets checks on every push,
-                                 and no rewrite or deletion of a remote branch (LOCALMODELS_ALLOW_REWRITE=1 on purpose)
+                                 with sensitive names and excerpts redacted; no rewrite or deletion of a remote branch
+                                 (LOCALMODELS_ALLOW_REWRITE=1 on purpose)
   localmodels help | -h | --help anywhere: this text. An option a verb does not take, or a value it cannot use, runs
                                  nothing (exit 2); --name=value is read as --name value, --dry-run as --dry
 """
@@ -1813,7 +1814,7 @@ def supervisor_checks(h, sup=None):
 # ---------------------------------------------------------------- publishing
 def _git(*args, check=True):
     r = subprocess.run(['git', '-C', HOME, *args], capture_output=True, text=True)
-    if check and r.returncode: raise RuntimeError((r.stderr or r.stdout).strip())
+    if check and r.returncode: raise RuntimeError(f'git {args[0]} failed (exit {r.returncode})')
     return r.stdout.strip()
 
 
@@ -1824,8 +1825,11 @@ def read_words(path):
     """A private word list: one pattern a line (a regular expression, case does not matter; a line that is not a valid
     one is read as plain text), `allow: <pattern>` for text that may appear though it holds a word, # for comments.
     -> (words, allows), or None when there is no such file."""
-    try: lines = open(path).read().split('\n')
-    except OSError: return None
+    try:
+        with open(path, encoding='utf-8-sig') as f: text = f.read()
+    except (OSError, UnicodeError): return None
+    if '\0' in text: return None
+    lines = text.split('\n')
     def rx(p):
         try: return re.compile(p, re.I)
         except re.error: return re.compile(re.escape(p), re.I)
@@ -1850,7 +1854,7 @@ _SHA = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?$')
 _HUNK = re.compile(r'@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
 
-def private_check(repo, words_file, tip='HEAD', remote='origin'):
+def private_check(repo, words_file, tip='HEAD', remote='origin', *, redact=False):
     """What the next push to origin makes public, read against the private word list: every commit on `tip` that no
     origin ref holds (all of them before the first push), each on its own: the lines it adds (a merge against each
     parent), the names of the files it adds or renames, its message, and the message of each annotated tag on it
@@ -1864,7 +1868,7 @@ def private_check(repo, words_file, tip='HEAD', remote='origin'):
     def held(text):
         for a in allows: text = a.sub(' ', text)
         return any(w.search(text) for w in words)
-    return _scan_push(repo, tip, held, held, remote)
+    return _scan_push(repo, tip, held, held, remote, redact)
 
 
 SECRETS = [re.compile(p) for p in (                      # credential formats with a fixed prefix: few false alarms
@@ -1884,16 +1888,16 @@ RUNS_CODE = re.compile(r'(?:^|/)(?:\.github/(?:workflows|actions)/.*|action\.ya?
 SECRET_OK = re.compile(r'\.env\.(?:example|sample|template)$')
 
 
-def secret_check(repo, tip='HEAD', remote='origin'):
+def secret_check(repo, tip='HEAD', remote='origin', *, redact=False):
     """What the next push sends, read for credentials (SECRETS: tokens and keys by their fixed formats), files that hold
     them by name (SECRET_FILES), and files that make code run on GitHub or on install (RUNS_CODE: workflows, package
     manifests and their install scripts; this repository runs nothing there, so a new one is a change to look at, the way
     a planted CI step is the usual route to a repository's secrets). Same commits and same answer as private_check."""
     names = lambda n: bool(SECRET_FILES.search(n) and not SECRET_OK.search(n)) or bool(RUNS_CODE.search(n))
-    return _scan_push(repo, tip, lambda text: any(p.search(text) for p in SECRETS), names, remote)
+    return _scan_push(repo, tip, lambda text: any(p.search(text) for p in SECRETS), names, remote, redact)
 
 
-def _scan_push(repo, tip, held, held_name, remote='origin'):
+def _scan_push(repo, tip, held, held_name, remote, redact):
     """The commits on `tip` that no ref of `remote` holds, each read on its own: the lines it adds, the names of the files
     it adds or renames, its message, and the annotated tags on it; `held(text)` and `held_name(name)` say what is a hit."""
     out = dict(status='clean', since=None, lines=0, files=0, commits=0, hits=[])
@@ -1901,13 +1905,16 @@ def _scan_push(repo, tip, held, held_name, remote='origin'):
     def git(*a, stdin=None):
         r = subprocess.run(['git', '-C', repo, '-c', 'core.quotePath=false', *a], input=stdin, capture_output=True,
                            encoding='utf-8', errors='replace')
-        if r.returncode: raise RuntimeError(f"git {a[0]}: {(r.stderr or r.stdout).strip()[:300]}")
+        if r.returncode: raise RuntimeError(f'git {a[0]} failed (exit {r.returncode})')
         return r.stdout
 
     seen = set()
 
+    def label(name):
+        return '[redacted]' if redact else name
+
     def hit(where, text, key):                         # once, under the oldest commit that has it (a merge repeats its parents' lines)
-        if key not in seen: seen.add(key); out['hits'].append((where, text))
+        if key not in seen: seen.add(key); out['hits'].append((where, label(text)))
     out['since'] = remote if git('for-each-ref', '--count=1', f'refs/remotes/{remote}').strip() else None
     shas = git('rev-list', '--reverse', tip, '--not', f'--remotes={remote}').split()
     sha, path, n, old, new, names = '', '', 0, 0, 0, set()
@@ -1917,7 +1924,7 @@ def _scan_push(repo, tip, held, held_name, remote='origin'):
         if old > 0 or new > 0:                         # inside a hunk, whose header counts its lines: nothing in it is a header
             if line.startswith('+'):
                 new -= 1; out['lines'] += 1
-                if held(line[1:]): hit(f'{sha[:7]} {path}:{n}', line[1:].strip()[:160], (path, line[1:]))
+                if held(line[1:]): hit(f'{sha[:7]} {label(path)}:{n}', line[1:].strip()[:160], (path, line[1:]))
                 n += 1
             elif line.startswith('-'): old -= 1
             elif line.startswith(' '): old, new, n = old - 1, new - 1, n + 1
@@ -1928,7 +1935,7 @@ def _scan_push(repo, tip, held, held_name, remote='origin'):
             if f[0].split()[-1][:1] in ('A', 'R'):
                 name = _unquote(f[-1])
                 if name not in names: names.add(name); out['files'] += 1
-                if held_name(name): hit(f'{sha[:7]} file name {name}', name, ('name', name))
+                if held_name(name): hit(f'{sha[:7]} file name {label(name)}', name, ('name', name))
         elif line.startswith('+++ '):
             p = _unquote(line[4:].rstrip('\t'))
             path = p[2:] if p.startswith('b/') else p
@@ -1939,6 +1946,7 @@ def _scan_push(repo, tip, held, held_name, remote='origin'):
         for rec in git('log', '--stdin', '--no-walk=unsorted', '--no-show-signature', '--format=%h%x00%B%x1e', stdin=''.join(s + '\n' for s in shas)).split('\x1e'):
             if '\x00' not in rec: continue
             short, body = rec.strip().split('\x00', 1)
+            if not re.fullmatch(r'[0-9a-f]{4,64}', short): raise RuntimeError('could not read a commit message')
             out['commits'] += 1
             for line in body.split('\n'):
                 if held(line): hit(f'commit {short}', line.strip()[:160], ('commit', short, line))
@@ -1947,20 +1955,20 @@ def _scan_push(repo, tip, held, held_name, remote='origin'):
             kind, target, name, body = (rec.lstrip('\n').split('\x00', 3) + ['', '', '', ''])[:4]
             if kind != 'tag' or target not in sent: continue
             for line in body.split('\n'):
-                if held(line): hit(f'tag {name}', line.strip()[:160], ('tag', name, line))
+                if held(line): hit(f'tag on {target[:7]}' if redact else f'tag {name}', line.strip()[:160], ('tag', name, line))
     # An explicit tag can be new even when its commit is already on the remote.
     if git('cat-file', '-t', tip).strip() == 'tag':
         headers, _, body = git('cat-file', 'tag', tip).partition('\n\n')
         name = next(line[4:] for line in headers.splitlines() if line.startswith('tag '))
         for line in body.splitlines():
-            if held(line): hit(f'tag {name}', line.strip()[:160], ('tag', name, line))
+            if held(line): hit(f'tag {label(name)}', line.strip()[:160], ('tag', name, line))
     out['status'] = 'hits' if out['hits'] else 'clean'
     return out
 
 
 def secret_words(sc):
     """Actionable locations without copying a detected credential into a terminal, build log, or AI transcript."""
-    out = [f'{where}: ' + (text if ' file name ' in where else '[sensitive text redacted]') for where, text in sc['hits'][:30]]
+    out = [f'{where}: [sensitive text redacted]' for where, _ in sc['hits'][:30]]
     if len(sc['hits']) > 30: out.append(f"... and {len(sc['hits']) - 30} more")
     return out + ['a credential stays in the commit that added it, so amend, squash or rebase that commit before it leaves this Mac,',
                   'and revoke the credential if it was ever pushed; a file that runs code on GitHub or on install (RUNS_CODE in',
@@ -1986,21 +1994,20 @@ def prepush(a, stdin=None):
         lref, lsha, rref, rsha = f
         if lsha == ZERO:
             if rref.startswith('refs/heads/') and os.environ.get('LOCALMODELS_ALLOW_REWRITE') != '1':
-                why.append(f'the push deletes {rref} on {remote}')
+                why.append('the push deletes a remote branch')
             continue
         if rsha != ZERO and os.environ.get('LOCALMODELS_ALLOW_REWRITE') != '1':
             if git('-C', repo, 'cat-file', '-e', rsha).returncode:
-                why.append(f'{remote} holds {rsha[:7]} on {rref}, which this checkout does not have: fetch and look at it first '
-                           f'(git fetch {remote}; git log {lsha[:7]}..{remote}/{rref.split("/")[-1]})')
+                why.append('the remote commit is missing from this checkout: fetch and compare the commits first')
             elif rref.startswith('refs/heads/') and git('-C', repo, 'merge-base', '--is-ancestor', rsha, lsha).returncode:
-                why.append(f'the push rewrites {rref} on {remote} (a force push)')
+                why.append('the push rewrites a remote branch (a force push)')
         tips.append(lsha)
     for tip in tips:
         try:
-            pc = private_check(repo, PRIVATE_WORDS, tip=tip, remote=remote)
-            sc = secret_check(repo, tip=tip, remote=remote)
+            pc = private_check(repo, PRIVATE_WORDS, tip=tip, remote=remote, redact=True)
+            sc = secret_check(repo, tip=tip, remote=remote, redact=True)
         except RuntimeError as e: why.append(f'could not read what the push sends: {e}'); continue
-        if pc['status'] == 'skipped': why.append(f'private word list unavailable at {PRIVATE_WORDS}: privacy check skipped')
+        if pc['status'] == 'skipped': why.append('private word list unavailable: privacy check skipped')
         why += [f'private word: {w}: [private text redacted]' for w, _ in pc['hits'][:20]]
         if sc['hits']: why += secret_words(sc)
     if why:
@@ -2133,36 +2140,33 @@ def release_checks(head):
     missing = set(TESTS) - {name for name, _, _ in suites}
     if missing: print('   not run: ' + ', '.join(sorted(missing)) + '; nothing published'); return 1
     bad = False
-    for name, good, note in suites:
-        print(f"   {'ok  ' if good else 'FAIL'} {name}: {note}"); bad = bad or not good
-    if bad: print('   fix the tests first; nothing published'); return 1
+    for name, good, _ in suites:
+        print(f"   {'ok  ' if good else 'FAIL'} {name}"); bad = bad or not good
+    if bad: print('   inspect the failed suite locally; nothing published'); return 1
     print('2. the plugin check:')
     claude = shutil.which('claude')
     if claude:
         try: r = subprocess.run([claude, 'plugin', 'validate', HOME], capture_output=True, text=True, timeout=180)
-        except (OSError, subprocess.SubprocessError) as e: print(f'   could not run claude plugin validate: {e}; nothing published'); return 1
+        except (OSError, subprocess.SubprocessError): print('   could not run claude plugin validate; nothing published'); return 1
         if r.returncode != 0:
-            for line in (r.stdout + r.stderr).strip().split('\n')[-12:]: print('   ' + line)
-            print('   fix the plugin first; nothing published'); return 1
+            print('   plugin validation failed; inspect the plugin locally before publishing'); return 1
         print('   claude plugin validate: passed' + (' with warnings' if 'warning' in (r.stdout + r.stderr).lower() else ''))
     else: print('   the claude command is not on PATH: plugin not checked; nothing published'); return 1
     print('3. the privacy check:')
-    try: pc = private_check(HOME, PRIVATE_WORDS, tip=head)
+    try: pc = private_check(HOME, PRIVATE_WORDS, tip=head, redact=True)
     except RuntimeError as e: print(f'   could not read what the push sends ({e}); nothing published'); return 1
     if pc['status'] == 'skipped':
-        print(f'   no private word list at {PRIVATE_WORDS}: not checked (one word or pattern a line, `allow: <pattern>` for what may')
-        print('   appear, # for notes); nothing published'); return 1
+        print('   private word list unavailable; nothing published'); return 1
     elif pc['status'] == 'hits':
         for where, _ in pc['hits'][:30]: print(f'   {where}: [private text redacted]')
         if len(pc['hits']) > 30: print(f"   ... and {len(pc['hits']) - 30} more")
         print('   nothing published. A hit stays in the commit named before it: a later commit does not remove it, so amend,')
-        print(f"   squash or rebase that commit (none of these is on origin yet), or add an `allow:` line to {PRIVATE_WORDS}")
-        print('   for text that is fine to make public'); return 1
+        print('   squash or rebase that commit, or add an `allow:` line to the private word list for text approved for release'); return 1
     else:
         print(f"   clean: {pc['lines']} added lines, {pc['files']} new file names and {pc['commits']} commit messages, in "
               + ('the commits not yet on origin' if pc['since'] else 'every commit (nothing is on origin yet)'))
     print('   the secrets check:')
-    try: sc = secret_check(HOME, tip=head)
+    try: sc = secret_check(HOME, tip=head, redact=True)
     except RuntimeError as e: print(f'   could not read what the push sends ({e}); nothing published'); return 1
     if sc['hits']:
         for line in secret_words(sc): print('   ' + line)
@@ -2176,7 +2180,7 @@ def publish(a):
     try:
         branch, head, version = release_checkout()
         want = opt(a, '--version')
-        if want is not None and want != version: raise ValueError(f'the checkout is {version}, not {want}')
+        if want is not None and want != version: raise ValueError(f'the requested version differs from the checkout (v{version})')
         tag = release_tag(version, head)
         if not tag: raise ValueError(f'HEAD is not tagged v{version}; prepare the local release with localmodels commit')
         url = opt(a, '--remote')
@@ -2196,7 +2200,9 @@ def publish(a):
              f'{head}:refs/heads/{branch}', f'{tag}:refs/tags/v{version}')
         print(f'{"would push" if dry else "pushed"} v{version} ({head[:7]}) and {branch} to origin')
         return 0
-    except (OSError, RuntimeError, ValueError) as e:
+    except OSError as error:
+        print(f'nothing published: could not complete the release check ({type(error).__name__})'); return 1
+    except (RuntimeError, ValueError) as e:
         print(f'nothing published: {e}'); return 1
 
 

@@ -1473,6 +1473,57 @@ def test_release_commands(repo, origin, words):
               and git(origin, 'rev-parse', 'main') == foreign and not git(origin, 'tag', '-l', 'v1.1.0'))
 
 
+def test_push_diagnostics(box):
+    import contextlib, io
+    from pathlib import Path
+    from unittest.mock import patch
+    from localmodels import cli
+    repo, remote = Path(box, 'diagnostics'), Path(box, 'diagnostics.git')
+    subprocess.run(['git', 'init', '-q', '--template=', '-b', 'main', repo], check=True)
+    def git(*args):
+        return subprocess.run(['git', '-C', repo, *args], capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(['git', 'init', '-q', '--bare', '--template=', remote], check=True)
+    for key, value in [('user.name', 'Tester'), ('user.email', 't@example.org'), ('commit.gpgsign', 'false'), ('tag.gpgsign', 'false')]:
+        git('config', key, value)
+    git('remote', 'add', 'origin', str(remote))
+    for folder in ('localmodels', '.claude-plugin'): (repo / folder).mkdir()
+    (repo / 'localmodels/__init__.py').write_text("VERSION = '1.0.0'\n")
+    (repo / '.claude-plugin/plugin.json').write_text('{"name":"example","version":"1.0.0"}')
+    private_name, private_tag = 'sample file name listing.txt', 'sample-private-tag'
+    private_text = 'shorebird fixture'
+    token = 'gh' + 'p_' + 'A1b2C3d4' * 5
+    words = Path(box, 'diagnostic-rules')
+    words.write_text('^sample file name listing\\.txt$\n^sample-private-tag$\nshorebird fixture\n')
+    (repo / private_name).write_text(private_text + '\n' + token + '\n')
+    (repo / 'ordinary file name notes.txt').write_text(token + '\n')
+    git('add', '.'); git('commit', '-qm', 'First release')
+    git('tag', '-a', private_tag, '-m', private_text)
+    git('tag', '-a', 'v1.0.0', '-m', 'Release')
+    tip = git('rev-parse', 'HEAD')
+    suites = [(name, True, f'passed: {private_name}') for name in cli.TESTS]
+    with patch.object(cli, 'HOME', str(repo)), patch.object(cli, 'PRIVATE_WORDS', str(words)), \
+            patch.object(cli, 'run_tests', return_value=suites), patch.object(cli.shutil, 'which', return_value='/usr/bin/true'):
+        here = os.getcwd()
+        os.chdir(repo)
+        try:
+            for name, check in [('push', lambda: cli.main(['push'])),
+                                ('pre-push', lambda: cli.prepush(['origin'], f'refs/heads/main {tip} refs/heads/main {cli.ZERO}\n'))]:
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): rc = check()
+                report = out.getvalue() + err.getvalue()
+                t(f'{name} holds the release and names the commit without printing private paths, tags, or excerpts',
+                  rc == 1 and tip[:7] in report and '[redacted]' in report and not git('ls-remote', '--refs', 'origin')
+                  and all(s not in report for s in (private_name, private_tag, private_text, token)))
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(cli, 'run_tests', side_effect=OSError(2, 'file unavailable', private_name)), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(['push'])
+            t('a release check that cannot read a file stops without printing its name',
+              rc == 1 and private_name not in out.getvalue() + err.getvalue())
+        finally:
+            os.chdir(here)
+
+
 def test_secret_check(box):
     print('publish and every push: the secrets check reads what the push sends for credentials, key files and code that runs on GitHub')
     import subprocess
@@ -2349,6 +2400,7 @@ def main():
         test_stalls(box)
         test_peers_only(box)
         test_privacy_check(box)
+        test_push_diagnostics(box)
         test_secret_check(box)
         test_about(box)
         test_progress(box)
