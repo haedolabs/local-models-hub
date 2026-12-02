@@ -63,7 +63,7 @@ git clone https://github.com/haedolabs/local-models-hub.git ~/local-models
 
 ## Use
 
-Point clients at `http://localhost:1235/v1` (any API key), or at `http://localhost:1235` as an Anthropic SDK client's `base_url`. OpenCode's built-in LM Studio provider connects to port 1234 directly: turn it off and add the gateway as a provider ([GUIDE.md](GUIDE.md#opencode)).
+Point clients at `http://localhost:1235/v1` (any API key), or at `http://localhost:1235` as an Anthropic SDK client's `base_url`. OpenCode's built-in LM Studio provider connects to port 1234 directly: turn it off, set its address to the gateway, and add the gateway as a provider ([GUIDE.md](GUIDE.md#opencode)).
 
 Optional headers name the work: `X-Project`, `X-Kind` (`batch`, `chat`, `ask`, `eval`, or `test`), `X-Step`, and `X-Run`, `X-Run-Total`, and `X-Run-Done` for a progress bar and finish time.
 

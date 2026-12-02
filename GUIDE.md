@@ -29,12 +29,15 @@
 
 ### OpenCode
 - OpenCode has a built-in `lmstudio` provider that connects to `http://127.0.0.1:1234` on its own. To find models it calls `GET /api/v1/models` at the provider's address. That catalog lists every downloaded LLM, loaded or not, and the provider's `whitelist` and `blacklist` don't filter it. Its connections to port 1234 bypass the gateway, and the dashboard shows them as *direct to LM Studio*. Choosing an unloaded model from that list makes LM Studio load it with its own settings (or, with just-in-time loading off, the gateway answers `503`).
-- Turn the built-in provider off and declare the gateway as an OpenAI-compatible provider that lists only the families the hub keeps loaded, in `~/.config/opencode/opencode.json`:
+- Turn the built-in provider off, set its address to the gateway, and declare the gateway as an OpenAI-compatible provider that lists only the families the hub keeps loaded, in `~/.config/opencode/opencode.json`:
 
   ```json
   {
     "disabled_providers": ["lmstudio"],
     "provider": {
+      "lmstudio": {
+        "options": { "baseURL": "http://localhost:1235/v1" }
+      },
       "hub": {
         "name": "Local models (hub)",
         "npm": "@ai-sdk/openai-compatible",
@@ -54,8 +57,9 @@
   }
   ```
 
+- `disabled_providers` alone keeps OpenCode from using the provider, but not from connecting: its model discovery still polls `http://127.0.0.1:1234/api/v1/models`, every 30 s by default (OpenCode 2.4.3). `provider.lmstudio.options.baseURL` replaces that address, and OpenCode then leaves port 1234 alone.
 - Name the family id, not a replica (`:2`). Set `limit.context` to the family's `context` in `models.json`. `X-Kind: chat` puts OpenCode's requests ahead of queued batch requests. Attribution needs no header: the gateway reads `OPENCODE_SESSION_ID` from the client process and credits a subagent's requests to its root session.
-- OpenCode's background service (`opencode service`) reads the config when it starts, and quitting the desktop app does not stop it. After changing the config, run `opencode service stop` (or `restart`), then start OpenCode. To check: `opencode models` lists only `hub/…` for local models, and `lsof -nP -iTCP:1234` shows no OpenCode process.
+- OpenCode's background service (`opencode service`) keeps running after the desktop app quits. It applies a changed provider address at once (2.4.3); for any other change, run `opencode service stop` (or `restart`), then start OpenCode. To check: `opencode models` lists only `hub/…` for local models, and `lsof -nP -iTCP:1234`, repeated for a minute, shows no OpenCode process (a discovery connection lasts about 5 s, so one look can miss it).
 
 ## Request attribution (optional)
 - **The levels: project, run, phase, item.** The *project* is who is using the models (shown on every screen); a *run* (`X-Run`) is one named piece of work inside a project, shown as one bar with its finish time; a *phase* (`X-Phase`, or the phase in `X-Step: extract files 8 of 360`) is one stage of a run, done before the next; an *item* is one unit of a phase (a document checked, a record extracted), however many requests it takes. "Call this project research" sets the project's name (the `name` tool, below), not `X-Run`.
