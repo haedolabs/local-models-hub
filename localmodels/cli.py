@@ -1393,6 +1393,10 @@ def door(verb, a=()):
     if verb in ('restart', 'rollback') and sup and '--cold' not in a:   # a handoff: no quiet gate, nothing refused or cut
         from . import deploy, routing                             # its warm-up may take STRETCH times longer on a saturated CPU
         r = supervisor_call(verb, timeout=deploy.READY_MAX * routing.STRETCH + 120, say=lambda w: print('  ' + w))
+        if verb == 'rollback' and r and r.get('ok'):
+            target = r.get('release') or sup.get('last_good')
+            if not deploy.serving(target, deploy.UPGRADE_WAIT, r.get('supervisor')):
+                print(f'rollback to {target} could not be verified: localmodels check'); return 1
         print((r or {}).get('words') or (r or {}).get('why') or 'no answer from the supervisor')
         return 0 if r and r.get('ok') else 3 if r and r.get('saturated') is not None else 1
     if verb == 'rollback': print('rollback needs the supervisor (an install with releases)'); return 1

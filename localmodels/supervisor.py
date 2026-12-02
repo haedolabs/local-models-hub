@@ -268,7 +268,7 @@ class Supervisor:
         if not self.bind_listeners(adopting=any(r.get('role') == 'serving' for r in live)): return 1
         self.starting = False
         self.save()
-        if not self.serving() and not any(w.role == 'warming' for w in self.workers.values()): self.begin(self.release_dir(None), 'start')
+        self.recover('start')
         log(f"supervisor {self.digest()} on port {PORT}: run {self.run}, listeners {', '.join(sorted(self.listeners)) or 'none'}")
         return self.loop()
 
@@ -578,11 +578,14 @@ class Supervisor:
         if info is None and release: return self.reply(c, False, why=f'{d}: no RELEASE.json')
         name = os.path.basename(d)
         if name in (self.state.get('bad') or []) and not force: return self.reply(c, False, why=f'release {name} is marked bad (--force to deploy it anyway)')
-        if info and (info.get('supervisor') not in (None, self.digest()) or int(info.get('channel') or CHANNEL) != CHANNEL):
+        next_supervisor = (info or {}).get('supervisor')
+        changes_supervisor = next_supervisor is not None and next_supervisor != self.digest()
+        if info and (int(info.get('channel') or CHANNEL) != CHANNEL or (changes_supervisor and why != 'rollback')):
             return self.reply(c, False, why='upgrade-required', supervisor=info.get('supervisor'))
         cur = max(self.serving(), key=lambda x: x.gen, default=None)
         same_protocol = self.same_protocol(info, cur)
         self.deploy = dict(release=d, c=c, overlap=overlap and same_protocol, started=now(), respawns=0, why=why, wait=wait, worker=None, state='start', old=cur)
+        if changes_supervisor: self.deploy['restore_supervisor'] = next_supervisor
         self.say(c, f"deploying {name}" + ('' if self.deploy['overlap'] else ' (no overlap: the shared state format changes)'))
         self.advance()
 
@@ -637,19 +640,26 @@ class Supervisor:
         if st == 'soak':
             if getattr(b, 'exited', False): return self.failed(b, 'exited during the overlap')
             if now() - dp['soak'] < SOAK: return
+            if not b.accepting or b.role != 'serving': return self.failed(b, 'stopped accepting during the overlap')
+            try: switch_hub(dp['release'])
+            except OSError as e:
+                _error('switch hub', e)
+                if dp['why'] == 'rollback': return
             olds = [w for w in self.serving() if w is not b]
             for w in olds: self.send(w, 'drain'); w.drain_at = now()
-            try: switch_hub(dp['release'])
-            except OSError as e: _error('switch hub', e)
             name = os.path.basename(dp['release'])
-            if name != self.state.get('current'):
+            if dp['why'] == 'rollback': self.state['probation'] = None
+            elif name != self.state.get('current'):
                 self.state['probation'] = dict(release=name, until=now() + PROBATION, pid=b.pid)
             self.state['current'] = name
             took = now() - dp['started']
             msg = f"gen {b.gen} (pid {b.pid}, release {name}) serving after {took:.1f} s" + ''.join(
                 f"; gen {w.gen} (pid {w.pid}) draining: {w.progress.get('open', '?')} connections, {w.progress.get('queued', 0)} queued" for w in olds)
             log(msg)
-            self.finish(True, msg, gen=b.gen, pid=b.pid, draining=[dict(gen=w.gen, pid=w.pid) for w in olds])
+            self.finish(True, msg, gen=b.gen, pid=b.pid, release=name, supervisor=dp.get('restore_supervisor'), draining=[dict(gen=w.gen, pid=w.pid) for w in olds])
+            if dp.get('restore_supervisor'):
+                # An older supervisor can adopt its own serving worker without understanding how the rollback began.
+                self.detach('rollback')
 
     def failed(self, b, why, abort=False, saturated=None):
         """The deploy's new worker failed: aborted when asked, its release marked bad unless it was aborted or it ran out of
@@ -660,7 +670,7 @@ class Supervisor:
         if why_ in ('replace', 'start', 'fail-open retry') and not self.serving():   # nothing serves: the next try waits (BACKOFF)
             self.replace_fails += 1
             self.replace_at = now() + BACKOFF[min(self.replace_fails, len(BACKOFF) - 1)]
-        if saturated is None and not abort and name not in (self.state.get('bad') or []) and (why_ != 'replace' or self.replace_fails >= 3):
+        if saturated is None and not abort and why_ != 'rollback' and name not in (self.state.get('bad') or []) and (why_ != 'replace' or self.replace_fails >= 3):
             self.state.setdefault('bad', []).append(name)
         tail = ''
         if b and b.proc is not None and b.proc.poll() is not None: tail = f' (exit status {b.proc.returncode})'
@@ -743,6 +753,34 @@ class Supervisor:
         for w in list(self.workers.values()):
             if w.proc is not None and w.proc.poll() is not None: self.gone(w, w.proc.returncode)
 
+    def fail_probation(self, release, why):
+        if release not in self.state['bad']: self.state['bad'].append(release)
+        self.state['probation'] = None
+        self.replace_at = now()
+        self.save()
+        _error('probation', words=f"release {release}: {why}; last good release: {self.state.get('last_good')}")
+
+    def pending_rollback(self):
+        """A failed current release stays current until its replacement accepts. This also survives a supervisor restart."""
+        current, back = self.state['current'], self.state['last_good']
+        if not self.state['probation'] and current in self.state['bad'] and current != back: return back
+        return None
+
+    def recover(self, why, urgent=False):
+        if self.deploy or any(w.role == 'warming' for w in self.workers.values()): return
+        back = self.pending_rollback()
+        if back:
+            serving = bool(self.serving())
+            self.replace_at = now() + BACKOFF[-1]
+            return self.handoff(back, force=True, overlap=serving, why='rollback')
+        if self.serving(): return
+        target = self.release_dir(None)
+        if why == 'replace':
+            if self.state['last_good'] and sum(now() - t < 600 for t in self.exits) >= 3:
+                target = self.release_dir(self.state['last_good'])
+            if os.path.basename(target) in self.state['bad']: return
+        self.begin(target, why, urgent=urgent)
+
     def gone(self, w, status):
         if w.pid not in self.workers: return
         del self.workers[w.pid]
@@ -754,13 +792,7 @@ class Supervisor:
             self.exits = [t for t in self.exits if now() - t < 600] + [now()]
             prob = self.state.get('probation')
             if prob and prob.get('pid') == w.pid and now() < prob['until']:
-                self.state.setdefault('bad', []).append(prob['release'])
-                self.state['probation'] = None
-                back = self.state.get('last_good')
-                _error('probation', words=f"release {prob['release']} failed on probation; back to {back}")
-                if back:
-                    try: switch_hub(os.path.join(SHARED, 'releases', back))
-                    except OSError as e: _error('switch hub', e)
+                self.fail_probation(prob['release'], 'worker exited on probation')
             self.replace_at = now() + BACKOFF[min(len(self.exits) - 1, len(BACKOFF) - 1)]
         self.save()
 
@@ -790,10 +822,8 @@ class Supervisor:
         prob = self.state.get('probation')
         if prob:
             b = self.workers.get(prob.get('pid'))
-            if b and b.internal0 is not None and int(b.progress.get('internal') or 0) - b.internal0 >= 3 and not self.deploy:
-                _error('probation', words=f"release {prob['release']}: three internal errors; back to {self.state.get('last_good')}")
-                self.state.setdefault('bad', []).append(prob['release']); self.state['probation'] = None
-                if self.state.get('last_good'): self.handoff(self.state['last_good'], why='rollback', force=True)
+            if b and b.internal0 is not None and int(b.progress.get('internal') or 0) - b.internal0 >= 3:
+                self.fail_probation(prob['release'], 'three internal errors')
             elif t > prob['until']:                          # served its whole probation: good, whatever marked it bad before
                 self.state['last_good'], self.state['probation'] = prob['release'], None
                 if prob['release'] in (self.state.get('bad') or []):
@@ -802,12 +832,7 @@ class Supervisor:
                 self.save()
         if self.deploy: self.advance()
         live = [w for w in self.workers.values() if w.role in ('serving', 'warming')]
-        if not self.serving() and not self.deploy and t >= self.replace_at and not self.state.get('failopen'):
-            exits = [x for x in self.exits if t - x < 600]
-            d = os.path.join(SHARED, 'releases', self.state['last_good']) if len(exits) >= 3 and self.state.get('last_good') else None
-            target = d or self.release_dir(None)
-            if os.path.basename(target) in (self.state.get('bad') or []): pass   # no release left to try: fail-open comes
-            elif not [w for w in self.workers.values() if w.role == 'warming']: self.begin(target, 'replace', urgent=True)
+        if t >= self.replace_at and not self.state.get('failopen'): self.recover('replace', urgent=True)
         if self.serving(): self.replace_fails = 0
         if live or (self.deploy and self.deploy['state'] == 'waiting-old'): self.no_worker_since = None
         elif self.no_worker_since is None: self.no_worker_since = t
@@ -818,7 +843,7 @@ class Supervisor:
             self.state['failopen'] = dict(fo, tries=tries, retry_at=t + FAILOPEN_RETRY[min(tries, len(FAILOPEN_RETRY) - 1)])
             if self.rebind():
                 self.state['failopen'], self.no_worker_since = None, t
-                self.begin(self.release_dir(None), 'fail-open retry', urgent=True)
+                self.recover('fail-open retry', urgent=True)
 
     def rebind(self):
         """The main listeners again, after fail-open closed them (one try each)."""
@@ -853,7 +878,7 @@ class Supervisor:
         return dict(pid=os.getpid(), started=round(self.started, 1), run=self.run, digest=self.digest(), code_dir=HERE, sock=self.path, port=PORT,
                     listeners={k: dict(addr=self.meta.get(k, {}).get('addr'), link=bool(self.meta.get(k, {}).get('link'))) for k in self.listeners},
                     v6_error=self.v6_error, workers=[w.view() for w in sorted(self.workers.values(), key=lambda w: w.gen or 0)],
-                    deploy=dict(release=os.path.basename(self.deploy['release']), state=self.deploy['state']) if self.deploy else None,
+                    deploy=dict(release=os.path.basename(self.deploy['release']), state=self.deploy['state']) if self.deploy else None, rollback=self.pending_rollback(),
                     **{k: self.state.get(k) for k in ('current', 'last_good', 'bad', 'next_gen', 'probation', 'failopen', 'upgrading')}, at=round(now(), 1))
 
     def save(self):

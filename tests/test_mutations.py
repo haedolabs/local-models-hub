@@ -130,16 +130,20 @@ def run(box):
     from localmodels import deploy
     caller = Mock(PY=sys.executable, LABEL='test.label', PLIST=os.path.join(box, 'agent.plist'))
     caller.supervisor_call.return_value = dict(ok=True)
-    old = dict(pid=100, digest='old-supervisor')
-    restored = dict(pid=102, digest='old-supervisor', workers=[dict(role='serving')])
+    old = dict(pid=100, digest='old-supervisor', current='previous-release')
+    restored = dict(pid=102, digest='old-supervisor', workers=[dict(role='serving', release=old['current'])])
     with patch.object(deploy, 'checks', return_value=None), patch.object(deploy, 'supervisor_state', return_value=old), \
          patch.object(deploy, 'link_hub'), patch.object(deploy, '_detach_marker'), \
-         patch.object(deploy, '_new_supervisor', side_effect=[None, restored]) as new_supervisor:
+         patch.object(deploy, '_new_supervisor', side_effect=[None, restored, None, restored]) as new_supervisor, \
+         patch.object(deploy, 'serving', side_effect=[dict(role='serving'), None]) as serving:
         code, words = deploy.upgrade(caller, release, lambda _: None)
-    swap = [c[0] if c[0] == '_bootout' else f'{c[0]} {c[1][0]}' for c in caller.method_calls if c[0] in ('_bootout', '_launchctl')]
-    t('a failed upgrade explicitly restarts and verifies the old supervisor, not merely the hub symlink (a bootout that '
-      'waits until launchd has let the job go, then a bootstrap)', code == 1 and 'restored' in words
-      and new_supervisor.call_args_list[-1].args[:2] == (100, 'old-supervisor') and swap == ['_bootout', '_launchctl bootstrap'], (code, words, swap))
+        swap = [c[0] if c[0] == '_bootout' else f'{c[0]} {c[1][0]}' for c in caller.method_calls if c[0] in ('_bootout', '_launchctl')]
+        t('a failed upgrade explicitly restarts and verifies the previous supervisor and serving release', code == 1 and 'restored' in words
+          and new_supervisor.call_args_list[-1].args[:2] == (100, 'old-supervisor') and swap == ['_bootout', '_launchctl bootstrap']
+          and serving.call_args.args == (old['current'], deploy.UPGRADE_WAIT, old['digest']), (code, words, swap))
+        code, words = deploy.upgrade(caller, release, None)
+    t('the old supervisor adopting a different release is not reported as a verified restore',
+      code == 1 and 'could not be verified' in words, words)
 
 
 def main():

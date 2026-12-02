@@ -50,14 +50,18 @@ def health(host='127.0.0.1', timeout=3):
     except (OSError, ValueError): return None
 
 
-def serving(code, wait):
-    """Wait until both addresses answer from a serving worker with this code, and the supervisor has no deploy under way
-    (its overlap over): `wait` seconds, STRETCH times that on a saturated CPU. -> the health, or None."""
+def serving(code, wait, supervisor_digest=None):
+    """Wait for this release on both addresses after the overlap. With a supervisor digest, also verify it has a
+    serving worker from this release. -> the health, or None after `wait` seconds (STRETCH times that on a saturated CPU)."""
     patience = routing.Patience(wait)
     while not patience.over():
         a, b = health(), health('::1')
-        if a and b and a.get('role') == 'serving' and a.get('code') == code and b.get('code') == code \
-                and not (supervisor_state() or {}).get('deploy'): return a
+        if all(h and h.get('role') == 'serving' and h.get('code') == code for h in (a, b)):
+            sup = supervisor_state() or {}
+            if not sup.get('deploy'):
+                if supervisor_digest is None: return a
+                if sup.get('digest') == supervisor_digest and any(w.get('role') == 'serving' and w.get('release') == code
+                                                                  for w in sup.get('workers') or []): return a
         time.sleep(0.25)
     return None
 
@@ -308,8 +312,10 @@ def upgrade(cli, d, say, wait=0):
         return 1, f'no supervisor from release {os.path.basename(d)}; restoring the old supervisor failed: {type(e).__name__}: {e}'
     finally: _detach_marker(False)
     restored = _new_supervisor(old.get('pid'), old.get('digest'), wait=UPGRADE_WAIT) if old.get('digest') else None
-    if restored: return 1, f'upgrade to {os.path.basename(d)} failed; the previous supervisor was restored and adopted its serving worker'
-    return 1, f'upgrade to {os.path.basename(d)} failed and the previous supervisor could not be verified: localmodels check'
+    previous = old.get('current') or os.path.basename(was)
+    if restored and serving(previous, UPGRADE_WAIT, old['digest']):
+        return 1, f'upgrade to {os.path.basename(d)} failed; the previous supervisor was restored and release {previous} is serving'
+    return 1, f'upgrade to {os.path.basename(d)} failed; the previous supervisor and release {previous} could not be verified: localmodels check'
 
 
 # ---------------------------------------------------------------- the one-time migration
