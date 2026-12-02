@@ -720,9 +720,14 @@ def run(box):
         print('the door: switched off (POST /hub/off) and on again (POST /hub/on)')
         maint.OFF = os.path.join(box, 'off.json')
         def hub_post(route, body):
-            try: r = urllib.request.urlopen(urllib.request.Request(url + route, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}), timeout=10); return r.status, json.loads(r.read())
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            try: r = urllib.request.urlopen(urllib.request.Request(url + route, data=data, headers={'Content-Type': 'application/json'}), timeout=10); return r.status, json.loads(r.read())
             except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b'{}')
-        code, body = hub_post('/hub/off', {})
+        invalid = (b'{"force":', b'{"why":NaN}', [], None, {'force': 'false'}, {'peers': 1}, {'force': True, 'peers': None})
+        codes = [hub_post('/hub/off', body)[0] for body in invalid]
+        t('invalid switch-off bodies and non-boolean flags return 400 without switching off', codes == [400] * len(invalid)
+          and maint.switched_off() is None, codes)
+        code, body = hub_post('/hub/off', b'')
         if code == 409: code, body = hub_post('/hub/off', {'force': True})        # the sandbox's lms cannot list: a blocker until forced
         t('switched off: 200, and the record says so', code == 200 and maint.switched_off(), (code, body))
         plan()
@@ -886,6 +891,22 @@ def run(box):
             gateway.MAX_CONNECTIONS = was_connections
             with gateway._conns['lock']: gateway._conns['n'] = was_count
             a.close(); b.close()
+        plan()
+        with patch.object(llmshare, 'HUB', url), patch.object(llmshare, 'LMSTUDIO', gateway.UP), patch.dict(llmshare._hub, at=0), \
+                patch.object(gateway, 'MAX_CONNECTIONS', 0):
+            try:
+                llmshare.post('/v1/chat/completions', dict(model=F, messages=[]), 'test', timeout=5)
+                code, retry = 200, None
+            except urllib.error.HTTPError as e:
+                code, retry = e.code, e.headers.get('Retry-After')
+                e.close()
+            t('a health 503 keeps inference at the gateway: the client gets its Retry-After and LM Studio sees nothing',
+              code == 503 and retry == '5' and not Fake.seen, (code, retry, Fake.seen))
+        with patch.object(llmshare, 'HUB', f'http://127.0.0.1:{_sandbox._free_port()}'), \
+                patch.object(llmshare, 'LMSTUDIO', gateway.UP), patch.dict(llmshare._hub, at=0):
+            plan()
+            answer = llmshare.post('/v1/chat/completions', dict(model=F, messages=[]), 'test', timeout=5)
+            t('a refused health connection still permits direct inference', answer.get('choices') and len(Fake.seen) == 1)
         st_ = llmshare.waiting_here()
         t('nobody waits once the queue is empty', st_ == dict(people=0, others=0), st_)
 

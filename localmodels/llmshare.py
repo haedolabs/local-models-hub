@@ -1199,14 +1199,15 @@ def swap_blockers(models):
 
 # ---------------------------------------------------------------- talking to LM Studio: through the hub
 def hub_up(fresh=False):
-    """Whether the hub's door is answering (cached 5 s). A door that is slow to answer is up (something is listening and
-    busy); only a refused connection means it is down."""
+    """Whether to route through the gateway (cached 5 s). A slow or overloaded gateway still owns admission."""
     if fresh or time.time() - _hub['at'] > 5:
         try:
             health = json.load(urlopen(HUB + '/hub/health', timeout=3))
             up = isinstance(health, dict) and health.get('ok') is True
             _hub['health'] = health if up else {}
-        except urllib.error.HTTPError: up = False                # something answered, and it is not the gateway's health
+        except urllib.error.HTTPError as e:
+            up = e.code == 503
+            e.close()
         except urllib.error.URLError as e: up = not isinstance(getattr(e, 'reason', None), ConnectionRefusedError)
         except ConnectionRefusedError: up = False
         except (OSError, ValueError): up = True

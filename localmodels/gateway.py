@@ -624,6 +624,16 @@ class Door(http.server.BaseHTTPRequestHandler):
                     if after is not None and before - after: crashes.unloaded_now(sorted(before - after))
                 llmshare.loaded(fresh=True, force=True)
 
+    def _switch_options(self):
+        def invalid_constant(value):
+            raise ValueError(value)
+        try: options = json.loads(self._body() or b'{}', parse_constant=invalid_constant)
+        except (ValueError, RecursionError): options = None
+        if not isinstance(options, dict): raise InputError(400, 'model switch options must be a JSON object')
+        for flag in ('force', 'peers'):
+            if flag in options and not isinstance(options[flag], bool): raise InputError(400, f'{flag} must be a JSON boolean')
+        return options
+
     def _switch_on_now(self):
         if not maint.switched_off(): return self._send(200, dict(ok=True, note='not switched off', maintenance=maint.view()))
         threading.Thread(target=_switch_on, name='switch-on', daemon=True).start()
@@ -660,14 +670,13 @@ class Door(http.server.BaseHTTPRequestHandler):
                 return self._send(400, dict(error='generation requests require a nonempty model id'))
             self._dialect = dialect(route)
             return self.generate(path.split('?')[0].rstrip('/') + ('?' + path.split('?', 1)[1] if '?' in path else ''), body, j, self.headers.get('X-Project'))
-        if method == 'POST' and route in ('/hub/off', '/hub/on'):           # a front switches this Mac's local models off or on
-            try: j = json.loads(self._body() or b'{}')
-            except ValueError: j = {}
-            if not isinstance(j, dict): j = {}
+        if method == 'POST' and route == '/hub/off':
             from . import models
-            if route == '/hub/off':
-                why = llmshare.clean(j.get('why'), 100)
-                return self._send(*models.switch_off(bool(j.get('force')), f'from {self._link}' + (f': {why}' if why else '')))
+            j = self._switch_options()
+            why = llmshare.clean(j.get('why'), 100)
+            return self._send(*models.switch_off(j.get('force', False), f'from {self._link}' + (f': {why}' if why else '')))
+        if method == 'POST' and route == '/hub/on':
+            self._body()
             return self._switch_on_now()
         return self._send(403, dict(error=f'forbidden on the peer link: only inference endpoints, the model list, /hub/peer, /hub/health and POST /hub/off, /hub/on, {peers.EMBED_ROUTE} are served'))
 
@@ -1164,18 +1173,14 @@ class Door(http.server.BaseHTTPRequestHandler):
                 crashes.nudge()
                 return self._send(200, dict(ok=bool(fam), family=fam, note='an instance past half its recycle threshold is recycled before the batch starts' if fam else 'unknown family, or recycling is disabled for it'))
             if route == '/hub/off' and method == 'POST':                              # switch the local models off (the dashboard's button), or to peers only
-                body = self._body()
-                try: j = json.loads(body) if body else {}
-                except ValueError: j = {}
-                if not isinstance(j, dict): j = {}
                 from . import models
-                return self._send(*models.switch_off(bool(j.get('force')), llmshare.clean(j.get('why'), 100), peers_only=bool(j.get('peers'))))
+                j = self._switch_options()
+                return self._send(*models.switch_off(j.get('force', False), llmshare.clean(j.get('why'), 100), peers_only=j.get('peers', False)))
             if route == '/hub/on' and method == 'POST': return self._switch_on_now()     # and on again: the reload runs in the background
             if route in ('/hub/link/off', '/hub/link/on') and method == 'POST':      # a peer's local models off or on (localmodels peer off|on)
-                try: j = json.loads(self._body() or b'{}')
-                except ValueError: j = {}
-                if not isinstance(j, dict) or not j.get('peer'): return self._send(400, dict(error='the body must be a JSON object: {"peer": <name>, "force"?, "why"?}'))
-                code, out = peers.switch(str(j['peer']), route.endswith('/on'), bool(j.get('force')), j.get('why') or '')
+                j = self._switch_options()
+                if not isinstance(j.get('peer'), str) or not j['peer'].strip(): return self._send(400, dict(error='peer must be a nonempty name'))
+                code, out = peers.switch(j['peer'], route.endswith('/on'), j.get('force', False), j.get('why') or '')
                 if code < 300: peers.LINK.poll(force=True)
                 return self._send(code, out)
             if route in ('/hub/pause', '/hub/resume') and method == 'POST':        # pause a run (or a whole project) at the gateway, or resume it

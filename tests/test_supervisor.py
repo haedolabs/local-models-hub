@@ -207,6 +207,25 @@ def ipv6_adoption_unit():
           s.bind_listeners() and s.v6_error and s.v6_retry_at and not recorded.called, s.v6_error)
 
 
+def pending_rollback_unit():
+    with tempfile.TemporaryDirectory(dir=BOX) as state, patch.object(SUP, 'SHARED', state), patch.object(SUP, 'RUN', state):
+        s = SUP.Supervisor()
+        worker = SUP.Worker(987656, 1, 'failed')
+        worker.role = 'serving'
+        s.workers[worker.pid] = worker
+        s.state.update(current='failed', last_good='good', probation=dict(release='failed', until=time.time() + 60, pid=worker.pid))
+        for gen in range(SUP.MAX_DRAINING):
+            w = SUP.Worker(worker.pid + gen + 1, gen + 2, 'older')
+            w.role = 'draining'; s.workers[w.pid] = w
+        s.gone(worker, 1)
+        with patch.object(s, 'running', return_value=True): s.tick()
+        restored = SUP.Supervisor(); restored.restore()
+        with patch.object(restored, 'handoff') as retry: restored.tick()
+        t('a rollback blocked by draining workers is still pending after a supervisor restart',
+          s.deploy is None and restored.state['current'] == 'failed' and 'failed' in restored.state['bad']
+          and retry.called and retry.call_args.args == ('good',) and retry.call_args.kwargs['why'] == 'rollback')
+
+
 def saturated_install_unit():
     """install's handoff: a deploy this Mac's saturated CPU kept from finishing (the supervisor's answer starts 'busy:' and
     carries `saturated`; nothing was marked bad) is tried again while --wait allows; once it runs out, install says busy
@@ -234,6 +253,7 @@ def run(procs):
     SUP.SHARED, SUP.RUN = STATE, os.path.join(STATE, 'run')
     unresponsive_worker_unit()
     probation_unit()
+    pending_rollback_unit()
     ipv6_adoption_unit()
     saturated_install_unit()
     up = H.http.server.ThreadingHTTPServer(('127.0.0.1', 0), H.Fake); threading.Thread(target=up.serve_forever, daemon=True).start()
@@ -390,6 +410,33 @@ def run(procs):
         stop.set(); sm.join()
         t('release 8 serves; two workers never served at once; every connection waited in the backlog, none refused', r.get('ok')
           and H.health(PORT).get('code') == os.path.basename(r8) and max(seen or [0]) <= 1 and not hm.errors, (r, max(seen or [0]), hm.errors[:3]))
+
+        print('probation after a supervisor upgrade: three internal errors restore the last good release')
+        good = os.path.basename(r8)
+        assert H.wait_for(lambda: status().get('last_good') == good, TIMINGS['PROBATION'] + 10)
+        def broken_release(d):
+            with open(os.path.join(d, 'localmodels', 'supervisor.py'), 'a') as f: f.write('\nPROBATION = 60\n')
+            with open(os.path.join(d, 'localmodels', 'web.py'), 'a') as f:
+                f.write('\n\ndef recent(n):\n    raise RuntimeError("recent unavailable")\n')
+            _sub(os.path.join(d, 'localmodels', 'worker.py'), 'PROGRESS_EVERY = 5', 'PROGRESS_EVERY = 0.1')
+        broken = want[0] = build_from(r8, 'broken-recent', broken_release)
+        code, words = install()
+        assert code == 0, words
+        assert H.wait_for(lambda: [w['release'] for w in status().get('workers', []) if w['role'] == 'serving'] == [os.path.basename(broken)], 10)
+        def recovered():
+            st = status()
+            if st.get('digest') != SUP.supervisor_digest(r8) or st.get('current') != good or st.get('deploy') or st.get('rollback'): return False
+            if os.path.basename(broken) not in st['bad'] or os.path.realpath(deploy.hub_path()) != os.path.realpath(r8): return False
+            if not any(w['release'] == good and w['role'] == 'serving' for w in st['workers']): return False
+            return all(h.get('code') == good and h.get('role') == 'serving' for h in (H.health(PORT), H.health(PORT, '::1')))
+        with H.held_stream(PORT, up) as stream:
+            failures = []
+            for _ in range(3):
+                try: urllib.request.urlopen(f'http://localhost:{PORT}/hub/recent', timeout=5).close()
+                except urllib.error.HTTPError as e: failures.append(e.code); e.close()
+            restored = H.wait_for(recovered, 20)
+        t('probation rollback restores the serving worker on both addresses and its supervisor without cutting an open stream',
+          failures == [500] * 3 and restored and stream['done'] and stream['events'] == 17, (failures, stream, tail() if not restored else ''))
 
         print('stop (bootout, no detach marker): everything ends')
         t0 = time.time(); ld('bootout', 'gui/0/x')

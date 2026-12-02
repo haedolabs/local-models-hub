@@ -963,6 +963,10 @@ def test_two_doors(box):
             except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b'{}')
         t('switch off over the link without the token: 401, nothing switched off', link('/hub/off', token=None, method='POST', body={})[0] == 401 and not os.path.exists(off_file))
         t('switch off over the link from a web page (an Origin): 403', link('/hub/off', method='POST', body={}, headers={'Origin': 'http://example.com'})[0] == 403 and not os.path.exists(off_file))
+        codes = [link('/hub/off', method='POST', body=body)[0] for body in ([], {'force': 'false'})]
+        codes.append(front('/hub/link/off', dict(peer='peer', force=1))[0])
+        t('invalid switch-off options on either side of the peer link return 400 and leave the peer on',
+          codes == [400, 400, 400] and not os.path.exists(off_file), codes)
         code, j = front('/hub/link/off', dict(peer='nobody'))
         t('a peer not in the settings: 404, in words', code == 404 and 'nobody' in (j.get('error') or ''), (code, j))
         code, j = front('/hub/link/off', dict(peer='peer'))
