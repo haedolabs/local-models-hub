@@ -681,8 +681,10 @@ def overview():
     for d in queued():
         try: s = status(d)
         except (OSError, sqlite3.Error, ValueError): continue
-        out.append(dict(project=names.project(s['project']), done=s['done'], total=s['of'], failed=s['failed'],
-                        state=s['state'], reason=s['reason']))
+        project, state, reason = s['project'], s['state'], s['reason']
+        if reason and names.private(project): reason = 'batch ' + state
+        out.append(dict(project=names.project(project), run_id=s['run_id'], done=s['done'], total=s['of'], failed=s['failed'],
+                        state=state, reason=reason, blocked_since=s['blocked_since']))
     return out
 
 

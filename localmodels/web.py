@@ -15,9 +15,9 @@
 Readings are gathered when the page asks (cached 2 s, one computation at a time however many pages ask), so nothing
 runs while nobody looks, except the memory sample.
 """
-import collections, json, os, re, sqlite3, subprocess, threading, time
+import collections, json, os, re, subprocess, threading, time
 
-from . import HOME, NAME, VERSION, admission, crashes, dash, errors, llmshare, maint, names, peers, recycle, routing, sessions
+from . import HOME, NAME, VERSION, admission, batches, crashes, dash, errors, llmshare, maint, names, peers, recycle, routing, sessions
 from . import names as names_mod          # colors() takes a parameter called names
 
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dash.html')
@@ -151,22 +151,6 @@ def _embeddings(rows):
     except Exception as e: errors.record('snapshot: embedding families', e); return []
 
 
-def batch_rows():
-    """The dashboard projection of active durable jobs, keyed to the generation that owns each job."""
-    from . import batches
-    if names.presenting(): return []
-    out = []
-    for path in batches.queued():
-        try: job = batches.status(path)
-        except (OSError, sqlite3.Error, ValueError): continue
-        raw, state = job['project'], job['state']
-        reason = job.get('reason')
-        if reason and names.private(raw): reason = 'batch ' + state
-        out.append(dict(project=names.project(raw), run_id=job.get('run_id'), state=state, done=job['done'], total=job['of'],
-                        failed=job['failed'], reason=reason, blocked_since=job.get('blocked_since')))
-    return out
-
-
 def _snapshot():
     lm, users = dash.lmstudio(), dash.users()
     cs = dash.recent_sessions(users=users)
@@ -197,7 +181,7 @@ def _snapshot():
                door=dict(up=True, port=llmshare.HUB_PORT, queue=llmshare.waiting()),       # every live gateway's queue
                lmstudio=dict(server=lm['server'], families=fams, listing_ok=llmshare.read_ok(), listing_age=round(llmshare.listing_age()),
                              embeddings=_embeddings(lm['models'])),
-               settings_error=llmshare.settings_error(), write_problem=llmshare.write_problem(), batches=batch_rows(),
+               settings_error=llmshare.settings_error(), write_problem=llmshare.write_problem(), batches=batches.overview(),
                crashes=dict(down=crashes.down(), recent=_cached('crash-history', 15, lambda: crashes.history(7)), stalled=crashes.stalled()),
                recycle=dict(job=job, words=recycle.words(job) if job else None, recent=_cached('recycles', 15, lambda: recycle.recent(7)[:10]), held=recycle.held_back()),
                users=[{k: v for k, v in u.items() if k not in ('host_session',)} for u in users],

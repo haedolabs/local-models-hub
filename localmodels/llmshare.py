@@ -1254,14 +1254,15 @@ def post(path, body, project, kind='other', timeout=3600, headers=None):
     data, base = json.dumps(body).encode(), {'Content-Type': 'application/json'}
     from . import ownership
     conversation = path.split('?')[0].rstrip('/').lower() in ownership.ROUTES and (body.get('store') is not False or body.get('previous_response_id') is not None)
-    if conversation or hub_up():
+    gateway_only = conversation or any(k.lower() in ('x-run', 'x-run-id') for k in headers or {})
+    if gateway_only or hub_up():
         hub_headers = dict(base, **{'X-Project': str(project), 'X-Timeout': str(int(timeout))}, **(headers or {}))   # the door bounds its wait by it
         if kind in KINDS and kind != 'other': hub_headers['X-Kind'] = kind   # else the hub reads the kind from the run's lease
         req = urllib.request.Request(HUB + path, data=data, headers=hub_headers)
         try: return json.load(urlopen(req, timeout=timeout))
         except urllib.error.HTTPError: raise
         except urllib.error.URLError as e:
-            if conversation or not isinstance(e.reason, ConnectionRefusedError): raise
+            if gateway_only or not isinstance(e.reason, ConnectionRefusedError): raise
             _hub.update(at=time.time(), up=False)
     req = urllib.request.Request(LMSTUDIO + path, data=data, headers=base)
     with (slot(body['model']) if body.get('model') else contextlib.nullcontext()):

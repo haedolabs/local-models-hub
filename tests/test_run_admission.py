@@ -1,6 +1,7 @@
 """Sandbox checks for local slot wakeups and run validation at grant."""
 import threading
 import unittest
+from urllib.error import URLError
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -93,6 +94,15 @@ class RunAdmission(unittest.TestCase):
         self.assertNotEqual(rid, successor)
         with self.assertRaises(ValueError):
             runs.from_headers(dict(headers, **{'X-Run-ID': rid}), 'legacy')
+
+    def test_sdk_keeps_controlled_requests_at_the_gateway(self):
+        refused = URLError(ConnectionRefusedError())
+        for header in ('X-Run', 'x-run-id'):
+            with self.subTest(header=header), patch.object(L, 'hub_up', return_value=False), \
+                    patch.object(L, 'urlopen', side_effect=refused) as send:
+                with self.assertRaises(URLError):
+                    L.post('/v1/chat/completions', {'model': MODEL}, 'test', headers={header: 'run'})
+                self.assertEqual([c.args[0].full_url for c in send.call_args_list], [L.HUB + '/v1/chat/completions'])
 
     def test_context_backfill_stops_at_reservation(self):
         def fits(copy, load, need):

@@ -137,7 +137,7 @@ def status():
         b = r.get('batch') or {}
         source = r.get('session_source')
         title = r.get('title') or (True if source else None)
-        out['using_now'].append(dict(project=r['project'], run_id=r.get('run_id') or b.get('run_id'), kind=dash.kind_words(r), models=r['models'],
+        out['using_now'].append(dict(project=r['project'], run_id=r.get('run_id'), kind=dash.kind_words(r), models=r['models'],
                                      state=dash.client_state(r), blockers=r.get('blockers', []),
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,

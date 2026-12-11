@@ -602,7 +602,7 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
         if not p: return True
         if p.get('ended'): return False
         if r.get('run_id'): return r['run_id'] == p.get('run_id')
-        return (r.get('since') or (r.get('at') or 0) - (r.get('seconds') or 0)) >= (p.get('since') or 0)
+        return _request_start(r) >= (p.get('since') or 0)
     if declared:
         rows, inflight = [r for r in rows if belongs(r)], [r for r in inflight if belongs(r)]
     out = {}
@@ -654,7 +654,7 @@ def inspect(run_id, project=None):
     def matches(r):
         return (r.get('project') == project and r.get('run') == run and
                 (r['run_id'] == run_id if r.get('run_id') else
-                 (r.get('since') or (r.get('at') or 0) - (r.get('seconds') or 0)) >= p['since']))
+                 _request_start(r) >= p['since']))
     rows = [r for r in llmshare.requests_log(24 * 7) if matches(r)]
     marks = [m for m in llmshare.inflight() if matches(m)]
     jobs = list(batches.run_jobs(run_id))

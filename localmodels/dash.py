@@ -377,6 +377,7 @@ def users(shown=True):
             if rid and not plan: scope = None
         p = runs.paused_for(r['project'], rn, rid) if scope == 'run' else runs.paused_for(r['project'])
         r['pause_scope'] = scope
+        r['run_id'] = rid if scope == 'run' else None
         r['pause_key'] = (rid or runs.pause_key(r['project'], rn)) if scope else None
         r['paused'] = names.pause(p) if p else None
     if shown: out = [names.user(r) for r in out]               # shown=False: the names as seen (localmodels name lists them)

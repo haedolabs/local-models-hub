@@ -772,6 +772,7 @@ def batch(a):
     except batches.SubmissionConflict as e: print(f'conflict (409): {e}', file=sys.stderr); return 1
     except (ValueError, TypeError, OSError) as e: print(e); return 1
     print(f"submitted {len(spec['jobs'])} items as {job}; status: localmodels jobs {job}; results in {d}")
+    print(f'run_id: {batches.identity(d)}')
     return 0
 
 
