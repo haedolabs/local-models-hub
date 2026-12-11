@@ -329,13 +329,18 @@ def plans(now=None):
     return out
 
 
+def _request_start(r):
+    if r.get('since') is not None: return r['since']
+    return (r.get('at') or 0) - (r.get('seconds') or 0)
+
+
 def _events(rows, inflight=()):
     """{(project, name, kind): [event]} where an event is one request: start, end (None while in flight), and what it
     said. kind is 'run' (X-Run) or 'phase' (step words alone): a run and a phase of the same name are counted apart."""
     out = {}
     for r, live in [(r, False) for r in rows] + [(f, True) for f in inflight]:
         project = r.get('project') or '?'
-        start = r.get('since') if live else (r.get('at') or 0) - (r.get('seconds') or 0)
+        start = _request_start(r)
         ev = dict(start=start or 0, end=None if live else r.get('at') or 0, ok=not live and r.get('status') == 200, step=r.get('step'),
                   tokens=0 if live else (r.get('prompt_tokens') or 0) + (r.get('completion_tokens') or 0))
         if r.get('run'):
@@ -429,7 +434,7 @@ def _phase_events(rows, inflight=()):
     out = {}
     for r, live in [(r, False) for r in rows] + [(f, True) for f in inflight]:
         if not r.get('run') or not r.get('phase'): continue
-        start = r.get('since') if live else (r.get('at') or 0) - (r.get('seconds') or 0)
+        start = _request_start(r)
         ev = dict(start=start or 0, end=None if live else r.get('at') or 0, kind='run', done=r.get('phase_done'), total=r.get('phase_total'),
                   tokens=0 if live else (r.get('prompt_tokens') or 0) + (r.get('completion_tokens') or 0))
         out.setdefault((r.get('project') or '?', r['run']), {}).setdefault(r['phase'], []).append(ev)
