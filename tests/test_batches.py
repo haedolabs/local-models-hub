@@ -714,18 +714,33 @@ class Durable(unittest.TestCase):
             spec = dict(jobs=items, parallel=2, peers=['peer'])
             filename = root / 'requests.json'
             filename.write_text(json.dumps(spec))
+            cli_cmd = [sys.executable, str(Path(cli.HOME, 'bin/localmodels'))]
             if endpoint.endswith('embeddings'):
                 cmd = [sys.executable, '-c', 'import json,sys,urllib.request as u; '
                        'r=u.Request(sys.argv[1],data=open(sys.argv[2],"rb").read(),headers={"Content-Type":"application/json","Idempotency-Key":sys.argv[3]}); '
-                       'reply=u.urlopen(r); print(reply.status if len(sys.argv)>4 else json.load(reply)["job"])', api, str(filename), key]
+                       'reply=u.urlopen(r); print(reply.status if len(sys.argv)>4 else json.dumps(json.load(reply)))', api, str(filename), key]
                 lost = subprocess.run(cmd + ['discard-receipt'], cwd=self.project, env=envs['front'], capture_output=True, text=True, check=True, timeout=30)
                 self.assertEqual(lost.stdout.strip(), '202')
-            else: cmd = [sys.executable, str(Path(cli.HOME, 'bin/localmodels')), 'batch', str(filename), '--submission-key', key]
+            else: cmd = cli_cmd + ['batch', str(filename), '--submission-key', key]
             reply = subprocess.run(cmd, cwd=self.project, env=envs['front'], capture_output=True, text=True, timeout=30)
             self.assertEqual(reply.returncode, 0, reply.stderr + reply.stdout)
             job = batches.JOB_ID.search(reply.stdout)[0]        # the submitter has exited
             folder = batches.locate(mcp_server.AGENTS, job, self.scope)
+            def jobs(*args, cwd=self.project, check=True):
+                return subprocess.run(cli_cmd + ['jobs', job, *args], cwd=cwd, env=dict(envs['front'], PWD=str(cwd)),
+                                      capture_output=True, text=True, timeout=30, check=check)
+            def status(): return json.loads(jobs().stdout)
+            def wait_state(expected, seconds):
+                deadline = time.monotonic() + seconds
+                while True:
+                    state = status()
+                    if state['state'] == expected: return state
+                    if time.monotonic() >= deadline: self.fail(f'expected {expected}: {state}')
+                    time.sleep(1)
+            rid = status()['run_id']
+            self.assertTrue(rid)
             if endpoint.endswith('embeddings'):
+                self.assertEqual(json.loads(reply.stdout), dict(ok=True, job=job, run_id=rid))
                 self.assertEqual(list(Path(folder).parent.glob('*/' + batches.DB)), [Path(folder, batches.DB)])
                 filename.write_text(json.dumps(dict(spec, parallel=1)))
                 conflict = subprocess.run(cmd, cwd=self.project, env=envs['front'], capture_output=True, text=True, timeout=30)
@@ -735,15 +750,14 @@ class Durable(unittest.TestCase):
             def saved_counts():
                 ids = (int(r['custom_id'].split('/')[1]) for r in batches.results(folder))
                 return {i: seen['front'][i] + seen['peer'][i] for i in ids}
-            self.assertTrue(blocked['peer'].wait(30), batches.status(folder))
+            self.assertTrue(blocked['peer'].wait(30), status())
             before_loss = saved_counts()
             self.assertTrue(before_loss)
             stop(processes['peer'])
             release['peer'].set()
-            self.assertTrue(_sandbox.until(lambda: batches.status(folder)['state'] == 'waiting', 35), batches.status(folder))
-            self.assertIn('replica', batches.status(folder)['reason'])
+            self.assertIn('replica', wait_state('waiting', 35)['reason'])
             (root / 'front/off.json').unlink()
-            self.assertTrue(blocked['front'].wait(45), batches.status(folder))
+            self.assertTrue(blocked['front'].wait(45), status())
             stop(processes['front'])
             runner = json.loads(Path(folder, 'runner.json').read_text())['pid']
             os.kill(runner, signal.SIGKILL)
@@ -752,10 +766,17 @@ class Durable(unittest.TestCase):
             self.assertTrue(len(before_loss) < len(before_restart) < count)
             release['front'].set()
             start('front')                                     # recovery discovers the run with no client present
-            self.assertTrue(_sandbox.until(lambda: batches.status(folder)['finished'], 1200 if LARGE else 60), batches.status(folder))
+            final = wait_state('completed', 1200 if LARGE else 60)
+            self.assertEqual((final['job'], final['run_id'], final['done'], final['failed']), (job, rid, count, 1))
             replay = subprocess.run(cmd, cwd=self.project, env=envs['front'], capture_output=True, text=True, check=True, timeout=30)
             self.assertEqual(batches.JOB_ID.search(replay.stdout)[0], job)
-            outcomes = list(batches.results(folder))
+            if endpoint.endswith('embeddings'):
+                self.assertEqual(json.loads(replay.stdout), json.loads(reply.stdout))
+            else: self.assertEqual(status()['run_id'], rid)
+            denied = jobs('--results', cwd=root, check=False)
+            self.assertEqual(denied.returncode, 1)
+            self.assertFalse(json.loads(denied.stdout)['ok'])
+            outcomes = [json.loads(line) for line in jobs('--results').stdout.splitlines()]
             self.assertEqual([r['custom_id'] for r in outcomes], [j['custom_id'] for j in items])
             for i, r in enumerate(outcomes[:-1]):
                 self.assertTrue(r['ok'], r.get('error'))
