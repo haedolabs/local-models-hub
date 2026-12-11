@@ -5,6 +5,7 @@ server-start guard, a partial model listing, a client that gives up, the agent e
 so can you: python3 tests/test_rules.py
 """
 import json, os, shutil, socket, stat, subprocess, sys, tempfile, time
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _sandbox  # noqa: E402  (first: the state folder, port, LM Studio and lms point into a temporary folder)
@@ -677,6 +678,15 @@ def test_prune(box):
     f, n, b = cli.prune(30, root)
     t('a job log written straight under the root is pruned by age too', n == 1 and not os.path.exists(os.path.join(root, '20261001-010101-1-ask.json'))
       and os.path.exists(os.path.join(root, '20261106-010101-1-ask.json')), (f, n))
+    for name, pid, stamp in [('interrupted', 99999999, ago40), ('executing', os.getpid(), ago40), ('recent', 99999999, ago2)]:
+        folder = os.path.join(proj, name)
+        os.mkdir(folder)
+        marker = os.path.join(folder, 'ask.running')
+        with open(marker, 'w') as stream: json.dump(dict(pid=pid), stream)
+        os.utime(marker, (stamp, stamp)); os.utime(folder, (ago40, ago40))
+    f, _, _ = cli.prune(30, root)
+    t('only an expired running marker with a dead worker is reclaimed', f == 1 and not os.path.exists(os.path.join(proj, 'interrupted'))
+      and all(os.path.isdir(os.path.join(proj, name)) for name in ('executing', 'recent')))
 
 
 def test_settings(box):
@@ -966,13 +976,66 @@ def test_runs():
       err is None and r.get('kind') == 'run' and (r.get('done'), r.get('total')) == (5, 9), repr(err) if err else r)
 
     from localmodels import dash
+    marks = [dict(state=state, since=10, **extra) for state, extra in (
+        ('queued', {'cands': ['a']}), ('queued', {'wait_for': 'context budget'}), ('held: reloading after a crash', {}),
+        ('paused', {'paused_at': 12}), ('answering', {}))]
+    records = [dash.request_blocker(m) for m in marks]
+    t('admission, recovery, and pauses carry distinct reasons and a resume requirement',
+      [b['reason'] if b else None for b in records] == ['waiting for a slot', 'context budget', 'reloading after a crash', 'paused; resume required', None]
+      and records[3]['automatic'] is False and records[3]['since'] == 12)
+    from localmodels import gateway
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'mark.json')
+        mark = dict(state='queued', since=1)
+        gateway.mark_write(path, mark)
+        first = mark.get('blocker', {}).copy()
+        gateway.mark_write(path, mark)
+        t('admission timestamps persist across writes until the reason changes',
+          first.get('reason') == 'waiting for admission' and first == mark.get('blocker'))
+        mark.update(state='held: instance being recycled')
+        gateway.mark_write(path, mark)
+        t('recovery is timed independently of admission', mark.get('blocker', {}).get('since', 0) > first.get('since', 0))
+        mark.update(state='answering')
+        gateway.mark_write(path, mark)
+        t('an answering request carries no blocker', 'blocker' not in mark)
+        gateway.mark_done(path)
     real = dash.live_runs
     dash.live_runs = lambda: {('lab', 'survey'): dict(kind='run', project='lab', name='survey', done=153, total=842, pct=18, started=100.0,
                                                          job=dict(name='extract files', done=105, total=360))}
     try:
-        rows = [dict(project='lab', batch=dict(name='', done=105, total=360, pct=29, left=None, now=[]), job=None, since=200.0)]
+        rows = [dict(project='lab', lease=True, batch=dict(name='', done=105, total=360, pct=29, left=None, now=[]), job=None, since=200.0)]
         dash.attach_runs(rows)
+        live = dash.live_runs()
+        live['lab', 'second'] = dict(live['lab', 'survey'], name='second')
+        dash.live_runs = lambda: live
+        processes = [dict(project='lab', runs=xs, lease=True) for xs in
+                     (['second'], ['survey'], ['second', None], [None], ['survey', 'second'], [], ['missing'])]
+        dash.attach_runs(processes)
+        t('each process gets only its named run; ambiguous, unnamed, and unmatched processes get none',
+          [(p.get('batch') or {}).get('name') for p in processes] == ['second', 'survey', None, None, None, None, None])
     finally: dash.live_runs = real
+    from unittest.mock import patch
+    from contextlib import ExitStack
+    from localmodels import cli
+    probe = cli.readiness_probe([dict(id='embed', state='IDLE', type='embedding')])
+    t('an embedding-only check probes embeddings instead of sending a chat completion',
+      probe == ('embeddings', dict(model='embed', input='OK'), 'data')
+      and cli.readiness_probe([dict(id='embed', state='LOADING', type='embedding')]) is None)
+    marks = [dict(project='lab', pid=4, state='queued', run='survey'), dict(project='lab', pid=4, state='paused'),
+             dict(project='lab', pid=5, state='held: instance being recycled', run='second'),
+             dict(project='other', pid=4, state='queued', run='other')]
+    with ExitStack() as stack:
+        for owner, name, value in [(dash, 'live_runs', live), (dash, 'lmstudio', dict(models=[])),
+                                   (dash, 'every', {}), (dash, 'gateway_pids', set()), (dash.sessions, 'root_title', (None, None)),
+                                   (llmshare, 'inflight', marks), (llmshare, 'leases', [])]:
+            stack.enter_context(patch.object(owner, name, return_value=value))
+        clients = {(c['project'], c['pid']): c for c in dash.users(shown=False)}
+    mixed, one = clients['lab', 4], clients['lab', 5]
+    t('mixed named and unnamed work on one process gets no pause control', mixed['batch'] is None and mixed['pause_key'] is None)
+    t('a blocked run is not queued and the key targets exactly that project and run',
+      (one['blocked'], one['waiting'], one['pause_key'], one['pause_scope']) == (1, 0, runs.pause_key('lab', 'second'), 'run')
+      and 'instance being recycled' in dash.client_state(one) and 'queued' not in dash.client_state(one))
+    t('one pid can submit for separate projects', clients['other', 4]['pause_key'] == runs.pause_key('other', 'other'))
     b, j = rows[0]['batch'], rows[0]['job']
     t("a step's own lease counts never hide the named run: the run (X-Run) is the batch, the step's phase the job",
       b['name'] == 'survey' and (b['done'], b['total']) == (153, 842) and (j['name'], j['total']) == ('extract files', 360) and rows[0]['since'] == 100.0, rows[0])
@@ -1261,7 +1324,7 @@ def test_stalls(box):
     crashes.stall(B, 'stalled: again')
     words = models.keep()
     t('a fourth stall of a family within an hour: left out of routing, not reloaded, in words for a person', not unloads and B in crashes.stalled_copies()
-      and 'times within 60 min' in (recycle.held_back().get(B) or '') and 'localmodels use' in recycle.held_back()[B], (unloads, recycle.held_back()))
+      and 'times within 60 min' in (recycle.held_back().get(B) or '') and 'hourly reload budget' in recycle.held_back()[B], (unloads, recycle.held_back()))
     crashes.loaded_now([B])
     t('a load of it by anyone ends the stall', not crashes.stalled_copies())
 
@@ -1749,6 +1812,10 @@ def test_run_plans(box):
     b = [rec(now - 7200 + 60 * k + 60, 'B', k, 30, 4_000) for k in range(30)]        # B: 30 items at 4,000 tokens, two hours ago
     c = [rec(now - 1200 + 60 * k + 60, 'C', k, 50, 5_000) for k in range(20)]        # C: now, one item a minute at 5,000 tokens
     costs = runs.costs(earlier + b + c)
+    renewed = dict(p, since=now - 1200, updated=now)
+    fresh = runs.progress(b + c, now=now, plans=[renewed], costs=costs)['proj', 'survey']
+    t('a redeclared run ignores earlier phase requests but retains historical phase costs',
+      fresh['phases'][0]['tokens_per_item'] == costs['proj', 'B'] and fresh['phases'][0]['started'] is None)
     t('the cost of a phase from the records: tokens per item, by project and phase name', abs(costs.get(('proj', 'D'), 0) - 10_000) < 1, costs)
     g = runs.progress(b + c, now=now, plans=runs.plans(now=now), costs=costs)
     r = g.get(('proj', 'survey'), {})
@@ -1794,7 +1861,7 @@ def test_run_plans(box):
     real = dash.live_runs
     dash.live_runs = lambda: {('proj', 'survey'): r}
     try:
-        rows = [dict(project='proj', pid=1, batch=None, since=now - 60)]
+        rows = [dict(project='proj', pid=1, runs=['survey'], batch=None, since=now - 60)]
         dash.attach_runs(rows)
     finally: dash.live_runs = real
     t('the dashboard row: the whole run with its phases, and the phase at work as its job',
@@ -2016,6 +2083,18 @@ elif what == 'ctx':                                       # a gateway's request 
     with L.slot_any(['test/ctx'], wait=5, need=int(arg), fits=lambda m, load, need: load <= 0 or load + need <= 100) as (m, w):
         print('took', flush=True); sys.stdin.read()
     sys.exit(0)
+elif what == 'interactive':
+    reg = L.register(dict(gen=1))
+    print('registered', flush=True); sys.stdin.readline()
+    path = os.path.join(L.INFLIGHT, f'{os.getpid()}-1.json')
+    def publish(cands, until):
+        L._write(path, dict(hub_pid=os.getpid(), kind='chat', state='queued', cands=cands, until=until))
+    def waiting(unfit):
+        print('queued', flush=True); sys.stdin.readline()
+    L.parallel_of = lambda m: 1
+    with L.slot_any([arg], kind='chat', publish=publish, waiting=waiting):
+        print('granted', flush=True)
+    sys.exit(0)
 print(out, flush=True)
 if what != 'start': sys.stdin.read()                      # hold what it took until the test lets go
 """
@@ -2039,7 +2118,7 @@ def stop(p, kill=False):
 
 def fresh():
     """Forget what llmshare cached about the registry (it keeps each answer for a second)."""
-    llmshare._live.clear(); llmshare._gw['at'] = 0.0; llmshare._fq['at'] = 0.0
+    llmshare._live.clear(); llmshare._gw['at'] = 0.0
 
 
 def test_shared(box):
@@ -2092,6 +2171,20 @@ def test_shared(box):
 
         L.parallel_of = lambda m: 1
         M = 'test/one'
+        chat, _ = helper(state, 'interactive', M); procs.append(chat)
+        with L.slot(M):                                   # let the other worker publish before a slot becomes free
+            with patch.object(time, 'time', return_value=now):
+                assert not L._ahead_elsewhere((1, now, os.getpid(), 0))
+                chat.stdin.write('\n'); chat.stdin.flush()
+                assert chat.stdout.readline().strip() == 'queued'
+        with patch.object(time, 'time', return_value=now + 0.01):
+            try:
+                with L.slot_any([M], wait=-1, kind='batch', publish=lambda *args: None): overtook = True
+            except TimeoutError: overtook = False
+        chat.stdin.write('\n'); chat.stdin.flush()
+        t('a published interactive ticket wins the grant even just after another worker read the queue',
+          not overtook and chat.stdout.readline().strip() == 'granted')
+        stop(chat); procs.remove(chat)
         mark(f'{a.pid}-10.json', hub_pid=a.pid, state='queued', prio=1, t0=now - 10, cands=[M], until=now + 60, n=10)
         mark(f'{b.pid}-11.json', hub_pid=b.pid, state='queued', prio=0, t0=now - 5, cands=[M], until=now + 60, n=11)
         def turn(kind, since=None, wait=0.6):

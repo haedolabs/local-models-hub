@@ -203,8 +203,10 @@ def test_units(box):
     t('4 slots, 3 busy of which 1 from this Mac: this Mac may have 2 in flight there', peers.capacity_for(fam, 'front') == 2)
     t('4 slots, all busy with its own work: none', peers.capacity_for(dict(slots=4, busy=4, answering={}), 'front') == 0)
     draining = dict(slots=4, busy=2, answering={'front': 3}, answering_usable={'front': 1})
-    t('requests finishing on draining copies do not inflate the front\'s allowance on the usable copies',
-      peers.capacity_for(draining, 'front') == 3, peers.capacity_for(draining, 'front'))
+    t('three counted requests, two free sibling slots: the front may hold five across all copies',
+      peers.capacity_for(draining, 'front') == 5, peers.capacity_for(draining, 'front'))
+    t('a legacy report gives no extra allowance for requests that might be draining',
+      peers.capacity_for(dict(slots=4, busy=2, answering={'front': 3}), 'front') == 4)
     t('a garbled report counts as none', peers.capacity_for(dict(slots='x'), 'front') == 0 and peers.capacity_for(None, 'front') == 0)
     marks = [dict(copy=F, state='answering', ctx=50, **{'from': 'front'})]
     with patch.object(llmshare, 'loaded', return_value=rows), patch.object(llmshare, 'inflight', return_value=marks), \
@@ -554,6 +556,11 @@ def test_link_rules(box):
         h = L.take(c)
         t('a peer up with its family matched and free slots is a copy', L.replicas(F) == [c] and h is not None, L.replicas(F))
         L.give(c, h)
+        p.cap['other'] = 1
+        for code in [429, 503] * peers.STRIKES:
+            L.failed(c, code, '', {'X-Hub-Admission': 'capacity'})
+        t('repeated admission refusals repoll only the refused family without strikes against the peer',
+          p.state == 'up' and p.cap == {F: 0, 'other': 1} and not p.strikes and p.next_at == 0)
         L.failed(c, 503, 'no free slot'); L.failed(c, 503, 'no free slot')
         t('two requests it could not take: still up, but nothing more until the next look', p.state == 'up' and not L.take(c), (p.state, p.cap))
         L.answered(c); p.cap = {F: 2}

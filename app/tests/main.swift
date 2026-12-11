@@ -61,6 +61,12 @@ let justDown = glance(snap(#"{"door": {"queue": {}}, "maintenance": null, "lmstu
 t("a peer down for 30 s: no notification yet", justDown.events.isEmpty)
 
 let peerOff = #"{"name": "m4pro", "state": "maintenance", "off": true, "families": {}}"#
+let embeddings = glance(snap(#"{"lmstudio":{"families":[{"kind":"embedding","copies":[{"state":"IDLE"}]}]}}"#), now: now)
+t("embedding service is ready without chat slots", embeddings.icon == .serving && embeddings.summary.contains("embedding"))
+let drainingEmbedding = glance(snap(#"{"lmstudio":{"families":[{"kind":"embedding","copies":[{"state":"IDLE","recycling":"draining"}]}]}}"#), now: now)
+t("an embedding being recycled does not count as ready", drainingEmbedding.icon == .idle)
+let failedOn = glance(snap(#"{"peers":[{"name":"test","state":"maintenance","off":true,"switching":{"phase":"done","ok":false,"words":"load failed"}}]}"#), now: now)
+t("the failed peer load is visible while switched off", failedOn.attention && failedOn.lines.contains { $0.title.contains("load failed") })
 let pOff = glance(snap(#"{"door": {"queue": {}}, "maintenance": null, "lmstudio": {"families": [\#(fam)]}, "peers": [\#(peerOff)], "crashes": {"down": []}}"#), now: now)
 t("a peer switched off: not an alert; its switch turns it on", !pOff.attention && pOff.lines.contains(Line(title: "Turn m4pro on", action: .peer(name: "m4pro", on: true))), "\(pOff.lines.map(\.title))")
 

@@ -152,16 +152,29 @@ def user(r):
     """A program using the models, for a screen: the project, script, step, batch and job as shown."""
     raw = r.get('project') or '?'
     out = dict(r, project=project(raw), app=label(raw, r.get('app')), step=step(raw, r.get('step')))
-    if 'runs' in out: out['runs'] = [label(raw, n) for n in out['runs']]
-    if private(raw) or presenting(): out['title'] = None
+    if 'runs' in r: out['runs'] = [label(raw, name) if name else None for name in r['runs']]
+    if private(raw) or presenting():
+        out['title'] = None
+    if r.get('blockers'): out['blockers'] = blockers(raw, r['blockers'])
+    if isinstance(r.get('pid'), tuple): out['pid'] = None
     if isinstance(r.get('batch'), dict):
         b = dict(r['batch'], name=label(raw, r['batch'].get('name')), phase=label(raw, r['batch'].get('phase')))
         if isinstance(b.get('job'), dict): b['job'] = dict(b['job'], name=label(raw, b['job'].get('name')))
-        if b.get('now'): b['now'] = [dict(j, step=step(raw, j.get('step'))) for j in b['now']]
+        if 'project' in b: b['project'] = out['project']
+        if b.get('now'): b['now'] = [dict(j, job=label(raw, j.get('job')), step=step(raw, j.get('step'))) for j in b['now']]
         if b.get('phases'): b['phases'] = phases(raw, b['phases'])
         out['batch'] = b
-    if isinstance(r.get('job'), dict): out['job'] = dict(r['job'], name=label(raw, r['job'].get('name')))
+    if isinstance(r.get('job'), dict):
+        out['job'] = dict(r['job'], name=label(raw, r['job'].get('name')))
+        if 'project' in out['job']: out['job']['project'] = out['project']
     return out
+
+
+def blockers(raw_project, records):
+    if not records or not (private(raw_project) or presenting()): return records
+    safe = {'waiting for admission', 'waiting for a slot', 'paused; resume required', 'reloading after a crash',
+            'instance being recycled', 'instance stalled, being reloaded', 'waiting for the first model listing'}
+    return [b if b['reason'] in safe else dict(b, reason='waiting for capacity') for b in records]
 
 
 def phases(raw_project, ps):

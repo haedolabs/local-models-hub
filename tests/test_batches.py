@@ -235,6 +235,85 @@ class Durable(unittest.TestCase):
             self.assertNotIn(migrated['run_id'], (None, successor))
             self.assertEqual(batches.identity(d), migrated['run_id'])
 
+    def test_legacy_receipt_and_pause_migrate_together(self):
+        from localmodels import runs
+        spec = dict(jobs=[item(1, '/v1/embeddings')], submission_key='before-upgrade')
+        def post(): return batches.api('POST', '/hub/batches', json.dumps(spec), 'application/json', self.project)
+        with patch.object(batches, '_bind'), patch.object(batches, 'identity', return_value=None), \
+             patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)):
+            code, receipt = post()
+        self.assertEqual(code, 202)
+        job = receipt['job']
+        folder = batches.locate(mcp_server.AGENTS, job)
+        with batches.database(folder) as db:
+            old = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+        project, name = old['project'], job.rsplit('/', 1)[1]
+        runs.pause(project, name)
+        self.addCleanup(runs.resume, project)
+        with ThreadPoolExecutor(3) as pool:
+            states = list(pool.map(batches.status, [folder] * 3))
+        self.assertEqual(len({s['run_id'] for s in states}), 1)
+        rid = states[0]['run_id']
+        self.assertTrue(all(s['state'] == 'paused' for s in states))
+        self.assertEqual(runs.paused_for(project, name, rid)['run_id'], rid)
+        self.assertEqual([s['job'] for s in batches.run_jobs(rid)], [job])
+        runs.resume(project, name, run_id=rid)
+        with patch.dict(os.environ, self.env), patch.object(batches, 'request', synthetic): batches.run(folder)
+        saved = list(batches.results(folder))
+        runs.declare(project, name, end=True, run_id=rid)
+        runs.declare(project, name)
+        self.assertEqual(post(), (202, dict(ok=True, job=job, run_id=rid)))
+        self.assertEqual(list(batches.results(folder)), saved)
+
+    def test_ended_generation_preserves_pending_items(self):
+        from localmodels import runs
+        job, folder = self.submit([item(i, '/v1/embeddings') for i in range(2)], parallel=1)
+        state = batches.status(folder)
+        rid, project, name = state['run_id'], state['project'], job.rsplit('/', 1)[1]
+        def answer(spec, path, body, headers):
+            self.assertEqual(headers['X-Run-ID'], rid)
+            runs.declare(project, name, end=True, run_id=rid)
+            return dict(data=[dict(index=0, embedding=[1])])
+        with patch.object(batches, 'request', side_effect=answer) as send:
+            batches.run(folder)
+        self.assertEqual(send.call_count, 1)
+        successor = runs.declare(project, name)['run_id']
+        runs.pause(project, name, run_id=successor)
+        self.addCleanup(runs.resume, project)
+        with patch.object(batches, 'perform') as perform:
+            batches.run(folder)
+            perform.assert_not_called()
+        s = batches.status(folder)
+        self.assertEqual((s['run_id'], s['state'], s['done'], s['failed']), (rid, 'ended', 1, 0))
+        self.assertEqual([r['custom_id'] for r in batches.results(folder)], ['record/0'])
+
+    def test_partially_committed_legacy_job_after_label_reuse(self):
+        from localmodels import runs
+        spec = dict(run='shared', parallel=1, jobs=[item(i, '/v1/embeddings') for i in range(2)], submission_key='original')
+        def post(): return batches.api('POST', '/hub/batches', json.dumps(spec), 'application/json', self.project)
+        with patch.object(batches, '_bind'), patch.object(batches, 'identity', return_value=None), \
+             patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)):
+            code, receipt = post()
+        self.assertEqual(code, 202)
+        folder = batches.locate(mcp_server.AGENTS, receipt['job'])
+        with batches.database(folder, True) as db, db:
+            project = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])['project']
+            db.execute('UPDATE item SET ok=1,result=? WHERE seq=1', ('{"ok":true,"response":{"saved":1}}',))
+        successor = runs.declare(project, spec['run'])['run_id']
+        runs.pause(project, spec['run'], run_id=successor)
+        self.addCleanup(runs.resume, project)
+        state = batches.status(folder)
+        rid = state['run_id']
+        self.assertNotEqual(rid, successor)
+        self.assertEqual((state['state'], state['done']), ('ended', 1))
+        self.assertEqual([s['job'] for s in batches.run_jobs(rid)], [receipt['job']])
+        self.assertFalse(list(batches.run_jobs(successor)))
+        with patch.object(batches, 'perform') as perform:
+            batches.run(folder)
+            perform.assert_not_called()
+        self.assertEqual(post(), (202, dict(ok=True, job=receipt['job'], run_id=rid)))
+        self.assertEqual(list(batches.results(folder))[0]['response'], {'saved': 1})
+
     def test_interrupted_key_publication(self):
         spec = dict(submission_key='weekly', jobs=[item(1, '/v1/embeddings')])
         def submit(): return batches.api('POST', '/hub/batches', json.dumps(spec), 'application/json', self.project)
@@ -289,6 +368,42 @@ class Durable(unittest.TestCase):
             send.assert_not_called()
         self.assertEqual(json.loads(Path(failed, 'digest-001.json').read_text())['error'], 'ValueError: invalid test item')
         self.assertEqual(json.loads(Path(failed, 'summary.json').read_text())['ok'], 0)
+
+    def test_structured_item_requires_a_complete_answer(self):
+        choices = [
+            dict(finish_reason='length', message=dict(content='{"records":[{"id":7},')),
+            dict(finish_reason='stop', message=dict(content='{"records":[{"id":7},')),
+            dict(finish_reason='length', message=dict(content='{"id":7}')),
+            dict(finish_reason='stop', message=dict(content='{"id":7} trailing text')),
+            dict(finish_reason='stop', message=dict(content='{"id":', reasoning_content='{"id":8}')),
+            dict(finish_reason='stop', message=dict(content='{"id":NaN}')),
+            dict(finish_reason='stop', message=dict(content='', reasoning_content='{"id":9}')),
+        ]
+        _, folder = self.submit([item(i, '/v1/chat/completions') for i in range(len(choices))], parallel=1)
+        with patch.object(batches, 'request', side_effect=[dict(choices=[c]) for c in choices]):
+            batches.run(folder)
+        rows = list(batches.results(folder))
+        self.assertEqual([r['ok'] for r in rows], [False] * 6 + [True])
+        self.assertEqual(rows[-1]['result'], {'id': 9})
+        self.assertEqual(batches.retry(folder), 6)
+        good = dict(choices=[dict(finish_reason='stop', message=dict(content='{"id":10}'))])
+        with patch.object(batches, 'request', return_value=good) as send:
+            batches.run(folder)
+            self.assertEqual(send.call_count, 6)
+        self.assertEqual([r['result']['id'] for r in batches.results(folder)], [10] * 6 + [9])
+
+    def test_structured_item_validates_all_requested_choices(self):
+        task = item(1, '/v1/chat/completions')
+        task['body']['n'] = 2
+        _, folder = self.submit([task])
+        first = dict(finish_reason='stop', message=dict(content='{"id":7}'))
+        cut = dict(finish_reason='length', message=dict(content='{"id":'))
+        for choices in ([first, cut], [first]):
+            with patch.object(batches, 'request', return_value=dict(choices=choices)): batches.run(folder)
+            self.assertFalse(next(iter(batches.results(folder)))['ok'])
+            self.assertEqual(batches.retry(folder), 1)
+        with patch.object(batches, 'request', return_value=dict(choices=[first, first])): batches.run(folder)
+        self.assertEqual(next(iter(batches.results(folder)))['result'], {'id': 7})
 
     def test_wait_prune_and_privacy(self):
         job, folder = self.submit([item(2, '/v1/embeddings')])
@@ -365,6 +480,150 @@ class Durable(unittest.TestCase):
             for copy in peer['families'][MODEL]['copies']: copy['stalled'] = True
             with self.assertRaisesRegex(ValueError, 'cannot pin'):
                 batches.model_info(MODEL, ['peer'])
+
+    def test_pause_releases_runner_budget(self):
+        from localmodels import runs
+        folders = []
+        for i in range(5):
+            project = Path(self.project, str(i))
+            project.mkdir()
+            spec = dict(run='shared', jobs=[item(i, '/v1/embeddings')], parallel=16, submission_key='daily')
+            with patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)):
+                code, receipt = batches.api('POST', '/hub/batches', json.dumps(spec), 'application/json', str(project))
+            self.assertEqual(code, 202)
+            folder = batches.locate(mcp_server.AGENTS, receipt['job'])
+            folders.append(folder)
+            if i < 4:
+                project_name = batches.status(folder)['project']
+                runs.pause(project_name, 'shared' if i % 2 else None)
+                self.addCleanup(runs.resume, project_name)
+        stop = threading.Event()
+        with patch.object(batches, 'queued', return_value=folders), patch.object(stop, 'wait', side_effect=lambda _: stop.set()), \
+             patch.object(batches.subprocess, 'Popen') as spawn:
+            batches.recover(stop)
+        self.assertEqual([c.args[0][-1] for c in spawn.call_args_list], folders[-1:])
+        with patch.dict(os.environ, self.env), patch.object(batches, 'request', synthetic):
+            batches.run(folders[-1])
+            self.assertTrue(batches.status(folders[-1])['finished'])
+            for folder in folders[:-1]:
+                batches.run(folder)
+                self.assertEqual(batches.status(folder)['state'], 'paused')
+                runs.resume(batches.status(folder)['project'])
+                batches.run(folder)
+                self.assertTrue(batches.status(folder)['finished'])
+
+    def test_pause_during_admission(self):
+        from localmodels import gateway, runs
+        job, folder = self.submit([item(i, '/v1/embeddings') for i in range(2)], parallel=1)
+        server = gateway.Server(('127.0.0.1', 0), gateway.Door)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        seen, waiting = [], threading.Event()
+        def fits(*args):
+            if seen: waiting.set()
+            return not seen
+        def infer(door, method, path, data, *args, **kwargs):
+            seen.append(json.loads(data)['input'])
+            return (*door._send(200, dict(data=[dict(index=0, embedding=[1])])), None)
+        project = batches.status(folder)['project']
+        with patch.object(llmshare, 'HUB', 'http://127.0.0.1:%d' % server.server_port), \
+             patch.object(gateway, 'PORT', server.server_port), patch.object(gateway.whois, 'peer_pid', return_value=0), \
+             patch.object(llmshare, 'loaded', return_value=[dict(ROW, parallel=1)]), patch.object(llmshare, 'read_ok', return_value=True), \
+             patch.object(gateway.Door, 'forward', infer):
+            with patch.object(gateway.admission, 'fits', side_effect=fits):
+                runner = threading.Thread(target=batches.run, args=(folder,), daemon=True)
+                runner.start()
+                try:
+                    self.assertTrue(waiting.wait(5), batches.status(folder))
+                    runs.pause(project, job.rsplit('/', 1)[1])
+                    runner.join(4)
+                    self.assertFalse(runner.is_alive())
+                    self.assertEqual((batches.status(folder)['done'], batches.status(folder)['state']), (1, 'paused'))
+                finally: runs.resume(project)
+            batches.run(folder)
+        self.assertEqual(seen, ['0', '1'])
+        self.assertTrue(batches.status(folder)['finished'])
+
+    def test_pause_preserves_retry_deadline(self):
+        from localmodels import runs
+        job, folder = self.submit([item(1, '/v1/embeddings')])
+        batches._runner_failed(folder, -9)
+        state = batches.status(folder)
+        run = job.rsplit('/', 1)[1]
+        project = state['project']
+        self.addCleanup(runs.resume, project)
+        runs.pause(project, run + '-other')
+        self.assertEqual(batches.status(folder)['state'], 'waiting')
+        runs.pause(project, run)
+        self.assertEqual(batches.status(folder)['state'], 'paused')
+        runs.resume(project, run)
+        with patch.object(batches, 'perform') as perform:
+            batches.run(folder)
+            perform.assert_not_called()
+        self.assertEqual(batches.status(folder), state)
+
+    def test_saved_agent_context_on_wire(self):
+        from localmodels import gateway
+        job = dict(label='one', prompt='answer')
+        _, folder = self.submit([job])
+        server = gateway.Server(('127.0.0.1', 0), gateway.Door)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        rows = [dict(ROW, context=1024, parallel=1), dict(ROW, id=MODEL + ':2', parallel=1)]
+        seen = []
+        def infer(door, method, path, data, *args, **kwargs):
+            seen.append(json.loads(data)['model'])
+            return (*door._send(200, dict(choices=[dict(message=dict(content='done'))])), None)
+        with patch.object(llmshare, 'HUB', 'http://127.0.0.1:%d' % server.server_port), \
+             patch.object(gateway, 'PORT', server.server_port), patch.object(gateway.whois, 'peer_pid', return_value=0), \
+             patch.object(llmshare, 'loaded', return_value=rows), patch.object(llmshare, 'read_ok', return_value=True), \
+             patch.object(gateway.Door, 'forward', infer):
+            batches.run(folder)
+            self.assertEqual(seen, [rows[1]['id']])
+            request = batches.urllib.request.Request(llmshare.HUB + batches.ROUTES['/v1/chat/completions'],
+                        data=json.dumps(dict(model=MODEL, messages=[])).encode(),
+                        headers={'X-Batch-Pin': batches.status(folder)['pin'], 'X-Step': 'batch item'})
+            with self.assertRaises(HTTPError) as legacy: llmshare.urlopen(request)
+            self.assertEqual(legacy.exception.code, 503)
+            legacy.exception.close()
+        self.assertEqual(batches.status(folder)['failed'], 0)
+
+    def test_agent_context_at_destination(self):
+        from localmodels import gateway, peers
+        door = object.__new__(gateway.Door)
+        door._batch_pin = batches.pin(peers.fingerprint(ROW))
+        small = dict(ROW, context=1024)
+        large = dict(ROW, id=MODEL + ':2')
+        with patch.object(llmshare, 'loaded', return_value=[small, large]), patch.object(llmshare, 'read_ok', return_value=True), \
+             patch.object(llmshare, 'copies', return_value=[small['id'], large['id']]), patch.object(peers.LINK, 'replicas', return_value=[]):
+            door._batch_context = 4096
+            self.assertEqual(door._candidates(MODEL), [large['id']])
+            door._batch_context = 0
+            self.assertEqual(set(door._candidates(MODEL)), {large['id'], small['id']})
+
+        fingerprint = peers.fingerprint(ROW)
+        family = dict(fingerprint=fingerprint, copies=[dict(small, fingerprint=fingerprint)])
+        report = dict(batch_inference=1, families={MODEL: family})
+        from types import SimpleNamespace
+        link = peers.Link()
+        link.peers['approved'] = SimpleNamespace(report=report)
+        replica = peers.cid(MODEL, 'approved')
+        with patch.object(peers, 'LINK', link), patch.object(llmshare, 'copies', return_value=[]), \
+             patch.object(link, 'replicas', return_value=[replica]), patch.object(link, 'first_free', return_value=True):
+            door._batch_peers = {'approved'}
+            self.assertEqual(door._candidates(MODEL), [replica])  # raw batches may use older peers
+            door._batch_context = 4096
+            self.assertEqual(door._candidates(MODEL), [])
+            report['batch_context'] = 1
+            self.assertEqual(door._candidates(MODEL), [])
+            family['copies'].append(dict(large, fingerprint=dict(fingerprint, bytes=2048)))
+            self.assertEqual(door._candidates(MODEL), [])
+            family['copies'][-1]['fingerprint'] = fingerprint
+            self.assertEqual(door._candidates(MODEL), [replica])
+            door._batch_peers = set()
+            self.assertEqual(door._candidates(MODEL), [])
 
     def test_two_gateways(self):
         for endpoint in batches.ROUTES:

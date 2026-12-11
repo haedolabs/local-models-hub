@@ -193,7 +193,19 @@ def probation_unit():
     s = SUP.Supervisor()
     s.replace_at = time.time() + 3600                          # this tick starts no replacement
     s.state.update(bad=['r-marked-wrongly', 'r-really-bad', 'r-marked-wrongly'], probation=dict(release='r-marked-wrongly', until=time.time() - 1, pid=987655))
-    with patch.object(s, 'save'): s.tick()
+    with patch.object(s, 'save'):
+        s.tick()
+        t('an expired probation without a serving worker cannot pass', s.state['last_good'] is None)
+        w = SUP.Worker(987656, 2, 'r-marked-wrongly')
+        w.role, w.accepting, w.conn = 'serving', True, object()
+        s.workers[w.pid] = w
+        s.state['current'] = 'r-marked-wrongly'
+        s.tick()
+        t('the replacement must report its health before probation passes', s.state['last_good'] is None)
+        w.progress = dict(internal=0)
+        s.tick()
+        t('a worker which died before its exit notification cannot pass probation', s.state['last_good'] is None)
+        with patch.object(s, 'running', return_value=True): s.tick()
     t('a release marked bad that passes its probation is the last good one and leaves the bad list; the others stay',
       s.state.get('last_good') == 'r-marked-wrongly' and s.state.get('bad') == ['r-really-bad'] and s.state.get('probation') is None, s.state)
 
@@ -213,7 +225,7 @@ def pending_rollback_unit():
         worker = SUP.Worker(987656, 1, 'failed')
         worker.role = 'serving'
         s.workers[worker.pid] = worker
-        s.state.update(current='failed', last_good='good', probation=dict(release='failed', until=time.time() + 60, pid=worker.pid))
+        s.state.update(current='failed', last_good='good', probation=dict(release='failed', until=time.time() + 60, pid=worker.pid - 10))
         for gen in range(SUP.MAX_DRAINING):
             w = SUP.Worker(worker.pid + gen + 1, gen + 2, 'older')
             w.role = 'draining'; s.workers[w.pid] = w
@@ -223,7 +235,25 @@ def pending_rollback_unit():
         with patch.object(restored, 'handoff') as retry: restored.tick()
         t('a rollback blocked by draining workers is still pending after a supervisor restart',
           s.deploy is None and restored.state['current'] == 'failed' and 'failed' in restored.state['bad']
-          and retry.called and retry.call_args.args == ('good',) and retry.call_args.kwargs['why'] == 'rollback')
+           and retry.called and retry.call_args.args == ('good',) and retry.call_args.kwargs['why'] == 'rollback')
+
+
+def probation_generations_unit():
+    with tempfile.TemporaryDirectory(dir=BOX) as state, patch.object(SUP, 'SHARED', state), patch.object(SUP, 'RUN', state):
+        s = SUP.Supervisor()
+        s.state.update(current='candidate', last_good='good', probation=dict(release='candidate', until=time.time() + 600, pid=1))
+        for pid, op, errors in ((1, 'progress', 1), (1, 'progress', 1), (1, 'draining', 2), (2, 'progress', 1)):
+            w = SUP.Worker(pid, pid, 'candidate')
+            w.role, w.conn, w.accepting = 'serving', SUP.Conn(None), True
+            w.conn.pid = pid
+            s.workers[pid] = w
+            s.message(w.conn, dict(op=op, internal=errors))
+            with patch.object(s, 'recover'): s.tick()
+            if pid == 1: assert sum(s.state['probation']['internal'].values()) == errors
+            s.save()
+            s = SUP.Supervisor()
+            s.restore()
+        t('internal errors follow a release across workers and supervisor adoption', s.pending_rollback() == 'good')
 
 
 def saturated_install_unit():
@@ -253,6 +283,7 @@ def run(procs):
     SUP.SHARED, SUP.RUN = STATE, os.path.join(STATE, 'run')
     unresponsive_worker_unit()
     probation_unit()
+    probation_generations_unit()
     pending_rollback_unit()
     ipv6_adoption_unit()
     saturated_install_unit()
@@ -325,10 +356,19 @@ def run(procs):
 
         print('install: the LaunchAgent changed (a detach marker, bootout, bootstrap; the workers keep serving)')
         os.makedirs(os.path.join(BOX, 'logs2')); os.environ['LMSTUDIO_LOGS'] = os.path.join(BOX, 'logs2')
-        p0 = sup_pid()
-        with H.Hammer(PORT) as hm: code, words = install()
+        p0, old_worker = sup_pid(), H.health(PORT)['pid']
+        call = cli.supervisor_call
+        def refuse_deploy(op, **kw):
+            if op == 'deploy': return dict(ok=False, why='busy: workers draining')
+            return call(op, **kw)
+        with H.Hammer(PORT) as hm, H.held_stream(PORT, up) as stream:
+            with patch.object(cli, 'supervisor_call', refuse_deploy): busy, _ = install(wait=0)
+            t('a refused settings handoff leaves the adopted worker serving and is retryable',
+              busy == 3 and H.health(PORT)['pid'] == old_worker and 'deploy path' in install(dry=True)[1])
+            code, words = install()
         t('plist: a new supervisor adopted the serving worker; nothing refused; the marker removed', code == 0 and sup_pid() not in (None, p0)
-          and not hm.errors and plistlib.load(open(cli.PLIST, 'rb'))['EnvironmentVariables'].get('LMSTUDIO_LOGS', '').endswith('logs2')
+          and stream['done'] and stream['events'] == 17 and H.health(PORT)['pid'] != old_worker and not hm.errors
+          and plistlib.load(open(cli.PLIST, 'rb'))['EnvironmentVariables'].get('LMSTUDIO_LOGS', '').endswith('logs2')
           and not os.path.exists(os.path.join(STATE, 'run', 'detach.json')), (code, words, hm.errors[:3], tail() if code else ''))
         procs.append(ld.job)
 
@@ -451,11 +491,15 @@ def run(procs):
             return all(h.get('code') == good and h.get('role') == 'serving' for h in (H.health(PORT), H.health(PORT, '::1')))
         with H.held_stream(PORT, up) as stream:
             failures = []
-            for _ in range(3):
+            for i in range(3):
+                if i == 2:
+                    assert H.wait_for(lambda: sum(((status().get('probation') or {}).get('internal') or {}).values()) == 2, 10)
+                    pid = H.health(PORT)['pid']
+                    assert cli.supervisor_call('restart').get('ok') and H.health(PORT)['pid'] != pid
                 try: urllib.request.urlopen(f'http://localhost:{PORT}/hub/recent', timeout=5).close()
                 except urllib.error.HTTPError as e: failures.append(e.code); e.close()
             restored = H.wait_for(recovered, 20)
-        t('probation rollback restores the serving worker on both addresses and its supervisor without cutting an open stream',
+        t('errors across a same-release restart restore the last good worker on both addresses and its supervisor without cutting an open stream',
           failures == [500] * 3 and restored and stream['done'] and stream['events'] == 17, (failures, stream, tail() if not restored else ''))
 
         print('stop (bootout, no detach marker): everything ends')

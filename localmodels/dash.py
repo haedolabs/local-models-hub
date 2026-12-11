@@ -14,7 +14,7 @@ SESSIONS       Claude Code and OpenCode sessions of the last three hours, by pro
 LAST HOUR      requests through the gateway by project: count, tokens, time queued
 THE MAC        the programs using the most processor and memory; the bar: time, memory, load, free disk
 """
-import glob, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.request
+import collections, glob, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.request
 
 from . import HOME, llmshare, maint, names, runs, sessions, whois
 
@@ -250,21 +250,57 @@ def attach_runs(out):
     words, "check 10 of 50") the job; a phase read from step words alone is a job with no batch size known. The row's
     'since' becomes when the batch (or the job) began, not when the program first used a model. Progress that cannot be
     read is recorded and leaves the rows as they are: it never takes the client list with it."""
-    try: live = sorted(live_runs().values(), key=lambda g: (g['kind'] != 'run', -g['started']))
+    try: live = live_runs()
     except Exception as e:
         from . import errors; errors.record('dash: run progress', e); return
+    processes = collections.Counter(r['project'] for r in out)
+    by_project = collections.defaultdict(list)
+    for g in live.values(): by_project[g['project']].append(g)
     for r in out:
         r.setdefault('job', None)
-        mine = [g for g in live if g['project'] == r['project']]
-        candidates = [g for g in mine if g['kind'] == 'run' and (not r.get('runs') or g['name'] in r['runs'])]
-        run = candidates[0] if len(candidates) == 1 else None
-        if run:                                  # the named run (X-Run) is the batch; counts a step's own lease carries are its job
+        project = r['project']
+        observed = r.get('runs') or []
+        ids = r.get('run_ids', [])
+        match = None
+        if len(ids) > 1: continue
+        if len(observed) == 1 and observed[0]:
+            candidate = live.get((project, observed[0]))
+            if candidate and candidate['kind'] == 'run' and (not ids or candidate.get('run_id') == ids[0]):
+                match = candidate
+        elif observed == [None] and processes[project] == 1:
+            phase = runs.parse_step(r.get('step'))
+            candidate = live.get((project, phase[0])) if phase else None
+            if candidate and candidate['kind'] == 'phase': match = candidate
+        elif not observed and r.get('lease') and processes[project] == 1 and len(by_project[project]) == 1:
+            candidate = by_project[project][0]
+            if not candidate.get('run_id'): match = candidate
+        if not match: continue
+        if match['kind'] == 'run':
             own = r.get('batch') if r.get('batch') and not r['batch'].get('name') else None
-            r['batch'] = dict(run, now=(own or {}).get('now') or [])
-            r['job'] = run.get('job') or (dict(own, name=own.get('phase') or None) if own else None)
-            r['since'] = run['started']
-        elif not r.get('batch') and mine:
-            r['job'], r['since'] = dict(mine[0]), mine[0]['started']
+            r['batch'] = dict(match, now=(own or {}).get('now') or [])
+            r['job'] = match.get('job') or (dict(own, name=own.get('phase') or None) if own else None)
+            r['since'] = match['started']
+        elif not r.get('batch'):
+            r['job'], r['since'] = dict(match), match['started']
+
+
+def request_blocker(mark, now=None):
+    """The mark's current wait. Older gateways recorded only request and pause start times."""
+    state = mark.get('state') or ''
+    if state == 'answering': return None
+    if state == 'paused': reason = 'paused; resume required'
+    elif state == 'queued': reason = mark.get('wait_for') or ('waiting for a slot' if mark.get('cands') else 'waiting for admission')
+    else: reason = state.removeprefix('held: ') or 'waiting for admission'
+    previous = mark.get('blocker')
+    if previous and previous['reason'] == reason: return previous
+    return dict(reason=reason, since=mark.get('paused_at') or now or mark.get('since'), automatic=state != 'paused')
+
+
+def client_state(row):
+    parts = [f"{row[k]} {label}" for k, label in (('answering', 'active'), ('waiting', 'queued'), ('blocked', 'blocked'), ('held', 'paused'),
+             ('direct', 'direct to LM Studio (bypassing the gateway)')) if row.get(k)]
+    reasons = dict.fromkeys(b['reason'] for b in row.get('blockers', []))
+    return ' · '.join(parts + list(reasons)) or 'idle (lease held)'
 
 
 def users(shown=True):
@@ -273,9 +309,9 @@ def users(shown=True):
     rows = {}
 
     def row(pid, project=None):
-        r = rows.get(pid)
+        r = rows.get((pid, project))
         if r is None:
-            r = rows[pid] = dict(pid=pid, project=project, app=None, session=None, host_session=None, kind=None, models=[], since=time.time(),
+            r = rows[pid, project] = dict(pid=pid, project=project, app=None, session=None, host_session=None, kind=None, models=[], since=time.time(), blocked=0, blockers=[],
                                  answering=0, waiting=0, held=0, direct=0, via=None, step=None, batch=None, lease=False)
         return r
     for d in llmshare.leases():                      # a front's requests over the link: one row per front and project
@@ -296,8 +332,11 @@ def users(shown=True):
     for f in llmshare.inflight():
         r = row(('link', f['from'], f.get('project')) if f.get('from') else f.get('pid') or ('hub', f.get('project')), f.get('project'))
         r['via'] = 'hub'
-        r['answering' if f.get('state') == 'answering' else 'held' if f.get('state') == 'paused' else 'waiting'] += 1   # held: its run paused
-        if f.get('run') and f['run'] not in r.setdefault('runs', []): r['runs'].append(f['run'])   # the runs its requests name (X-Run)
+        r[{'queued': 'waiting', 'paused': 'held', 'answering': 'answering'}.get(f.get('state'), 'blocked')] += 1
+        blocker = request_blocker(f)
+        if blocker: r['blockers'].append(blocker)
+        if f.get('run') not in r.setdefault('runs', []): r['runs'].append(f.get('run'))
+        if f.get('run_id') not in r.setdefault('run_ids', []): r['run_ids'].append(f.get('run_id'))
         if f.get('model') and f['model'] not in r['models']: r['models'].append(f['model'])
         for x in ('session', 'host_session', 'app', 'project', 'step'): r[x] = r[x] or f.get(x)
         r['since'] = min(r['since'], f.get('since') or time.time())
@@ -325,12 +364,23 @@ def users(shown=True):
     else: _cache.pop('own', None)
     attach_runs(out)                                            # matched on the names as seen; then shown as the person named them
     for r in out:                                               # its pause control: the key names the run (or the project) without the names
-        rn = (r.get('batch') or {}).get('name') or (r['runs'][0] if len(r.get('runs') or []) == 1 else None)
-        rid = (r.get('batch') or {}).get('run_id') or ((runs.current(r['project'], rn) or {}).get('run_id') if rn else None)
-        p = runs.paused_for(r['project'], rn, rid)
-        r['pause_key'], r['paused'] = rid or runs.pause_key(r['project'], rn), names.pause(p) if p else None
+        observed, batch = r.get('runs') or [], r.get('batch') or {}
+        rn = observed[0] if len(observed) == 1 else None
+        if not observed and batch.get('kind') == 'run': rn = batch['name']
+        ids = r.get('run_ids') or []
+        rid = ids[0] if len(ids) == 1 else None
+        scope = 'run' if rn else 'project'
+        if len(observed) > 1 or len(ids) > 1 or (batch and not rn): scope = None
+        if scope == 'run':
+            plan = runs.current(r['project'], rn)
+            if plan and (plan.get('ended') or plan.get('run_id') != rid): scope = None
+            if rid and not plan: scope = None
+        p = runs.paused_for(r['project'], rn, rid) if scope == 'run' else runs.paused_for(r['project'])
+        r['pause_scope'] = scope
+        r['pause_key'] = (rid or runs.pause_key(r['project'], rn)) if scope else None
+        r['paused'] = names.pause(p) if p else None
     if shown: out = [names.user(r) for r in out]               # shown=False: the names as seen (localmodels name lists them)
-    return sorted(out, key=lambda r: (-(r['answering'] + r['direct'] + r['waiting'] + r['held'] > 0), r['since']))
+    return sorted(out, key=lambda r: (-(r['answering'] + r['direct'] + r['waiting'] + r['held'] + r.get('blocked', 0) > 0), r['since']))
 
 
 def _procs():
@@ -556,8 +606,7 @@ def running(s=None):
     for r in s['users']:
         b = r.get('batch') or {}
         by = sessions.SOURCES.get(sessions.source_of(r.get('session'), r.get('host_session')))
-        state = 'direct to LM Studio' if r['direct'] and not r['answering'] else \
-            f"{r['answering']} active" + (f", {r['waiting']} queued" if r['waiting'] else '') if r['answering'] or r['waiting'] else 'idle (lease held)'
+        state = client_state(r)
         what = f"{r['project']}: {kind_words(r)} on {', '.join(short(m) for m in r['models'][:2]) or 'a model'} · {state}" + pause_note(r) + (f" · {r['step']}" if r.get('step') else '')
         rows.append(dict(kind=r.get('kind') if r.get('kind') in ('batch', 'chat') else 'local', what=what, since=r['since'],
                          pct=b.get('pct'), left=b.get('left'), by=by))
@@ -630,10 +679,7 @@ def show(s, w=80, h=24):
     L = []
     for r in s['users']:
         b = r.get('batch') or {}
-        if r['answering'] or r['waiting']:
-            state = k(f"{r['answering']} active", 'y', 'B') + (k(f" · {r['waiting']} queued", 'y') if r['waiting'] else '')
-        elif r['direct']: state = k(f"{r['direct']} direct connections", 'y')
-        else: state = k('idle (lease held)', 'd')
+        state = client_state(r)
         lines = []                                  # the batch and the job, each a bar with its time left and finish
         for word, p in (('batch', b if b.get('total') else None), ('job', r.get('job'))):
             if not p or not p.get('total'): continue

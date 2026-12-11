@@ -116,7 +116,34 @@ class Fake(http.server.BaseHTTPRequestHandler):
         except OSError: pass                                  # the door hung up on us (its program left)
 
 
+def transport_frames():
+    cases = [('openai', b'data: [DONE]\r\n\r\n', 'done'),
+             ('openai', b'data:[DONE]\r\r', 'done'),
+             ('openai', b'\xef\xbb\xbfdata:[DONE]\n\n', 'done'),
+             ('openai', b'data: [DONE]suffix\n\n', None),
+             ('openai', b'data: [DONE]\n', None),
+             ('native', b'event: chat.end\n\n', None),
+             ('native', b'event: chat.end\ndata: {\n\n', None),
+             ('responses', b'event: response.completed\ndata: {"type":"response.completed"}\n', None),
+             ('responses', b'data: {"type":"message_stop"}\n\n', None),
+             ('anthropic', b'event:message_stop\ndata: {"type":\ndata:"message_stop"}\n\n', 'message_stop')]
+    for api, wire, expected in cases:
+        frames = list(gateway.stream_lines(io.BytesIO(wire), api, None))
+        t(f'{api} terminal frame {wire!r}', [term for _, _, term in frames if term] == ([expected] if expected else []))
+        if wire.endswith((b'\n\n', b'\r\n\r\n')):
+            t('unmodified frame bytes', b''.join(data for data, _, _ in frames) == wire)
+    t('MCP approval resumes server execution without a fresh tool declaration',
+      gateway.backend_tools('responses', dict(input=[dict(type='mcp_approval_response', approve=True)])))
+    t('namespaced client functions need no backend replay restriction',
+      not gateway.backend_tools('responses', dict(tools=[dict(type='namespace', tools=[dict(type='function')])])))
+    with patch.object(gateway.peers, 'LinkConnection'):
+        headers = {}
+        gateway.Upstream('POST', '/v1/responses', b'{}', headers, base='http://peer', until=time.monotonic() + 0.3)
+        t('the peer receives at most the unused admission budget', 0 < float(headers.get('X-Timeout', 0)) <= 0.3)
+
+
 def main():
+    transport_frames()
     box = tempfile.mkdtemp(prefix='localmodels-doortest-')
     try: run(box, transport_only='--transport-only' in sys.argv)
     finally: shutil.rmtree(box, ignore_errors=True)
@@ -126,7 +153,7 @@ def main():
 
 
 @patch.object(gateway.whois, 'peer_pid', lambda *a: 0)  # requests in this suite supply their own attribution
-def run(box):
+def run(box, transport_only=False):
     for name in ('SLOTS', 'LEASES', 'INFLIGHT'): setattr(llmshare, name, os.path.join(box, name.lower()))
     from localmodels import names as _names, peers as _peers           # never this Mac's live settings, names or peers
     llmshare.MODELS, _names.FILE = os.path.join(box, 'models.json'), os.path.join(box, 'names.json')   # (the repo's defaults apply)
@@ -170,6 +197,69 @@ def run(box):
         return s
 
     try:
+        for route, extra, failure in [('/api/v1/chat', dict(integrations=['mcp/tool']), 'reset'),
+                                      ('/v1/responses', dict(tools=[dict(type='mcp')]), 'short-body')]:
+            plan(failure, 'ok')
+            req = urllib.request.Request(url + route, data=json.dumps(dict(model=F, **extra)).encode(),
+                                         headers={'Content-Type': 'application/json'})
+            try: urllib.request.urlopen(req, timeout=10); error = {}
+            except urllib.error.HTTPError as e:
+                error = json.load(e)['error']
+                t('unknown outcomes suppress SDK retries', e.code == 422 and e.headers.get('x-should-retry') == 'false' and not e.headers.get('Retry-After'))
+            t('a lost response from a backend tool is never replayed',
+              isinstance(error, dict) and error.get('code') == 'outcome_unknown'
+              and error.get('retryable') is False and len(Fake.seen) == 1)
+        plan('reset', 'ok')
+        req = urllib.request.Request(url + '/v1/responses', data=json.dumps(dict(model=F, tools=[dict(type='function', name='client')])).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        with patch.object(gateway, 'RESEND_WAIT', 0):
+            t('client-executed functions permit transport recovery', urllib.request.urlopen(req, timeout=10).status == 200 and len(Fake.seen) == 2)
+        plan('reset', 'ok')
+        t0 = time.monotonic()
+        code, _, h = ask(headers={'X-Timeout': '0.8'})
+        t('the original deadline also bounds crash recovery before a resend',
+          code == 503 and time.monotonic() - t0 < 1.5 and len(Fake.seen) == 1 and h.get('X-Hub-Admission') != 'capacity')
+        plan('slow')
+        with patch.object(Fake, 'slow', 0.8):
+            code, _, _ = ask(headers={'X-Timeout': '0.5'})
+            t('a valid generation can complete after its admission deadline', code == 200)
+        req = urllib.request.Request(url + '/api/v1/chat', data=json.dumps(dict(model=F, integrations=['mcp/tool'])).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        upstream = gateway.Upstream
+        attempts = []
+        def refused_once(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1: raise gateway.BeforeDispatch('connection refused')
+            return upstream(*args, **kwargs)
+        plan('ok')
+        with patch.object(gateway, 'Upstream', refused_once), patch.object(gateway, 'start_lmstudio', return_value=True):
+            t('a proven connect refusal may retry a backend tool', urllib.request.urlopen(req, timeout=10).status == 200 and len(Fake.seen) == 1)
+        with patch.object(gateway, 'Upstream', side_effect=BrokenPipeError()) as send, patch.object(gateway, 'start_lmstudio') as start:
+            try: urllib.request.urlopen(req, timeout=10); error = {}
+            except urllib.error.HTTPError as e: error = json.load(e)['error']
+            t('an ambiguous request write never restarts and resends', error.get('code') == 'outcome_unknown' and send.call_count == 1 and not start.called)
+        plan('body-hang', 'ok')
+        with patch.object(crashes, 'stalled_copies', side_effect=lambda model: {model} if Fake.seen else set()):
+            try: urllib.request.urlopen(req, timeout=10); error = {}
+            except urllib.error.HTTPError as e: error = json.load(e)['error']
+            t('the watchdog never replays a tool whose body stalled', error.get('code') == 'outcome_unknown' and len(Fake.seen) == 1)
+        req = urllib.request.Request(url + '/v1/responses', data=json.dumps(dict(model=F, tools=[dict(type='mcp')], stream=True)).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        plan('sse-cut', 'ok')
+        with urllib.request.urlopen(req, timeout=10) as response:
+            frames = list(gateway.stream_lines(response, 'responses', None))
+        error = frames[-1][1]
+        t('a truncated backend tool stream ends with a nonretryable error event',
+          frames[-1][2] == 'error' and error.get('code') == 'outcome_unknown' and error.get('retryable') is False and len(Fake.seen) == 1)
+        plan('oom500', 'ok')
+        forward = gateway.Door.forward
+        def through_peer(handler, method, path, body, stream, rename=None, model=None, **kwargs):
+            return forward(handler, method, path, body, stream, rename, model, peer=F + ' on test-peer')
+        with patch.object(gateway.Door, 'forward', through_peer), patch.object(_peers.LINK, 'target', return_value=(gateway.UP, {})), \
+                patch.object(_peers, 'LinkConnection', http.client.HTTPConnection), patch.object(_peers.LINK, 'failed') as failed:
+            code, _, _ = ask()
+            t('a peer HTTP error without an admission marker passes through once', code == 500 and len(Fake.seen) == 1 and not failed.called)
+        if transport_only: return
         print("the door: a crash-shaped failure is held and resent")
         plan('crash', 'ok')
         code, r, h = ask(tag='a')
@@ -334,6 +424,15 @@ def run(box):
         for r in rows: r['bytes'] -= 1
         t('a queued pinned request reports the loss of its eligible replicas without waiting for a slot timeout',
           lost and lost[0][0] == 503 and lost[0][2].get('Retry-After') and not any(s[1] == 'lost-replica' for s in Fake.seen))
+        lost.clear()
+        waiter = threading.Thread(target=lambda: lost.append(ask(tag='lost-ordinary')))
+        waiter.start()
+        assert until(lambda: llmshare.waiting_here()['others'] == 1, 10)
+        saved = rows[:]; rows.clear()
+        try: waiter.join(5)
+        finally: rows.extend(saved)
+        t('an ordinary waiter leaves admission when the last replica disappears',
+          lost and lost[0][0] == 503 and not lost[0][2].get('X-Hub-Admission'))
         batch = threading.Thread(target=lambda: ask(tag='batch', kind='ask', path=path,
                                                    headers={'X-Batch-Pin': pinned})); batch.start()
         assert until(lambda: llmshare.waiting_here()['others'] == 1, 10)
@@ -344,7 +443,7 @@ def run(box):
         Fake.gates['slow1'].set()
         for x in ths + [batch, chat]: x.join(30)
         tags = [s_[1] for s_ in Fake.seen]
-        ghost_rows = [r_ for r_ in rows_logged(6) if r_.get('status') == 499]
+        ghost_rows = [r_ for r_ in rows_logged(7) if r_.get('status') == 499]
         t('a program that hung up while waiting is dropped, not sent', 'ghost' not in tags and len(ghost_rows) == 1 and 'client closed' in ghost_rows[0].get('note', ''), (tags, [g.get('note') for g in ghost_rows]))
         t('the chat request got the next free slot before the earlier pinned batch, even with an interactive header', tags.index('chat') < tags.index('batch'), tags)
         plan('slow'); Fake.slow = 8.0; t_leave = time.time()
@@ -393,7 +492,7 @@ def run(box):
         except OSError: kinds = []
         t('a 5 s client budget gets 503 with Retry-After before the deadline; nothing is forwarded and the row records the wait',
           code == 503 and h.get('Retry-After') and 4.4 <= took < 5 and 'budget' not in [s_[1] for s_ in Fake.seen] and row_.get('status') == 503 and 4.4 <= (row_.get('waited') or 0) < 5
-          and 'slot timeout' in kinds, (code, round(took, 1), row_.get('waited'), kinds[-1:]))
+          and h.get('X-Hub-Admission') == 'capacity' and 'slot timeout' in kinds, (code, round(took, 1), row_.get('waited'), kinds[-1:]))
         Fake.slow = 3.0
 
         print('the door: requests as programs send them')
@@ -658,6 +757,10 @@ def run(box):
         t('ID-only inference is attributed to the declared generation', code == 200 and hdr.get('X-Run-ID') == identity
           and rows_logged()[0].get('run_id') == identity and inspect_run()['done'] == 2)
         t('a different project cannot control a generation', hub_call('/hub/pause', dict(selector, project='different'))[0] >= 400)
+        for bad in (dict(project='local-models', key=''), dict(project='local-models', run=''),
+                    dict(project='different', key=runs.pause_key('local-models')), dict(selector, key='different')):
+            t('an invalid or conflicting control cannot pause a wider scope',
+              hub_call('/hub/pause', bad)[0] >= 400 and not runs.pauses(), bad)
         t('ID pause is visible immediately', hub_call('/hub/pause', dict(selector, why='operator hold'))[0] == 200
           and inspect_run()['blockers'][0]['reason'] == 'operator hold')
         t('ID resume removes the blocker', hub_call('/hub/resume', selector)[0] == 200 and not inspect_run()['blockers'])
@@ -667,7 +770,18 @@ def run(box):
         with contextlib.redirect_stdout(output):
             result = cli.pause_cmd('inspect', ['--run-id', identity])
         t('CLI reads the same generation and progress', result == 0 and json.loads(output.getvalue())['done'] == 2)
-        runs_post(dict(selector, project='local-models', run='generation', end=True))
+        t('an invalid end flag cannot close a run', runs_post(dict(selector, project='local-models', end='false'))[0] == 400
+          and not inspect_run()['ended'])
+        take = llmshare._take_fitting
+        def end_at_grant(*args):
+            held, copy = take(*args)
+            if held is not None:
+                runs.declare('local-models', 'generation', end=True, run_id=identity)
+            return held, copy
+        plan()
+        with patch.object(llmshare, '_take_fitting', end_at_grant):
+            t('an end committed at slot reservation prevents dispatch and releases the slot',
+              ask(tag='ended-at-grant', headers={'X-Run-ID': identity})[0] == 400 and not Fake.seen and not llmshare.busy_slots())
         successor = runs_post({'project': 'local-models', 'run': 'generation'})[1]['plan']['run_id']
         t('control of an old ID cannot affect its successor', successor != identity and hub_call('/hub/pause', selector)[0] >= 400)
         t('inference and plan updates reject an old ID', ask(tag='stale', headers={'X-Run-ID': identity})[0] == 400

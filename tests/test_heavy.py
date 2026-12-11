@@ -4,7 +4,7 @@ taken back from a holder that is gone, a shell script's hold for its own pid, re
 the command's priority and exit status, and what the screens show. It runs short sleeps as its heavy jobs and never
 touches the hub's real records. `localmodels check` runs it; so can you: python3 tests/test_heavy.py
 """
-import json, os, subprocess, sys, threading, time
+import json, os, signal, subprocess, sys, threading, time
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -59,6 +59,78 @@ def main():
     p = lm('run', '--', sys.executable, '-c', 'import sys; print(sys.argv[1:]); sys.exit(7)', '--help', '--x=1'); out, _ = p.communicate(timeout=20)
     t("the command's exit status is the run's", p.returncode == 7, p.returncode)
     t("the command's own flags reach it", "['--help', '--x=1']" in out, out.strip())
+
+    from localmodels import timings
+    marker = os.path.join(_sandbox.BOX, 'child-finished')
+    action = ("import os, sys, time; print(os.environ['LOCALMODELS_RUN'], flush=True); "
+              "time.sleep(2); open(sys.argv[1], 'w').close()")
+    p = lm('run', '--', sys.executable, '-c', action, marker)
+    label = p.stdout.readline().strip()
+    t('default label in the environment and holder is the executable basename',
+      label == os.path.basename(sys.executable) and heavy.view(raw=True)['what'] == label)
+    p.kill(); p.wait()
+    after = lm('run', '--', sys.executable, '-c', 'import os,sys; sys.exit(not os.path.exists(sys.argv[1]))', marker)
+    t('another heavy job cannot start while a killed wrapper’s command still executes', after.wait(10) == 0)
+    t('default timing labels contain no command arguments', timings.history()[-1]['step'] == os.path.basename(sys.executable))
+
+    heavy.take('occupied', os.getpid())
+    try:
+        queued = lm('run', '--', sys.executable, '-c', 'print("queue argument")')
+        t('default waiter label omits inline arguments', until(lambda: heavy.waiting(raw=True))[0]['what'] == os.path.basename(sys.executable))
+    finally:
+        heavy.release(os.getpid())
+    queued.communicate(timeout=10)
+    named = lm('run', '--name', 'intentional name', '--', sys.executable, '-c', 'import os; print(os.environ["LOCALMODELS_RUN"])')
+    out, _ = named.communicate(timeout=10)
+    t('explicit name reaches both the environment and timing history', out.strip() == timings.history()[-1]['step'] == 'intentional name')
+
+    # Stop the wrapper after fork, before Popen returns the pid to its caller.
+    race = """
+import os, sys, time
+from localmodels import heavy
+spawn = heavy.subprocess.Popen
+def pause(*args, **kwargs):
+    child = spawn(*args, **kwargs)
+    print(child.pid, flush=True)
+    time.sleep(30)
+    return child
+heavy.subprocess.Popen = pause
+heavy.run([sys.executable, '-c', 'print("executed")'])
+"""
+    wrapper = subprocess.Popen([sys.executable, '-c', race], env=ENV, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    try:
+        assert wrapper.stdout.readline().strip().isdigit()
+    finally:
+        wrapper.kill()
+    out, _ = wrapper.communicate(timeout=10)
+    t('wrapper death during spawn cancels the unadmitted child', 'executed' not in out and not heavy.holder())
+
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        action = ("import signal,sys,time; signal.signal(int(sys.argv[1]), lambda *_: sys.exit(77)); "
+                  "print('ready',flush=True); time.sleep(30)")
+        wrapper = lm('run', '--', sys.executable, '-c', action, str(int(sig)))
+        assert wrapper.stdout.readline().strip() == 'ready'
+        wrapper.send_signal(sig)
+        t(f'{sig.name} reaches the command and the turn is reclaimed',
+          wrapper.wait(5) == (77 if sig == signal.SIGINT else 128 + sig) and not heavy.holder())
+
+    script = f'"{sys.executable}" "{BIN}" heavy hold --for $$ && "{sys.executable}" "{BIN}" heavy release --for $$; echo ready; read x'
+    wrapper = lm('run', '--', '/bin/sh', '-c', script, stdin=subprocess.PIPE)
+    try:
+        assert wrapper.stdout.readline().strip() == 'ready'
+        t('a nested shell’s cooperating hold/release leaves the enclosing run held', bool(heavy.holder()))
+    finally:
+        wrapper.communicate('done\n', timeout=5)
+
+    # Stamp the pid file before this process exists, as with a recycled pid.
+    os.mkdir(heavy._lock())
+    pid_file = os.path.join(heavy._lock(), 'pid')
+    with open(pid_file, 'w') as f: f.write(str(os.getpid()))
+    from types import SimpleNamespace
+    if sys.platform == 'darwin':
+        with patch.object(heavy.os, 'stat', return_value=SimpleNamespace(st_ctime_ns=0)):
+            t('a reused pid cannot keep a stale turn', not heavy._owner_alive(str(os.getpid()), pid_file))
+    heavy.release(os.getpid())
 
     # a heavy run inside one runs at once; so does any with HEAVY=off
     p = lm('run', '--name', 'outer', '--', sys.executable, BIN, 'heavy', 'run', '--', sys.executable, '-c', 'print("inner ran")')

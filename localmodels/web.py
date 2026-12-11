@@ -15,7 +15,7 @@
 Readings are gathered when the page asks (cached 2 s, one computation at a time however many pages ask), so nothing
 runs while nobody looks, except the memory sample.
 """
-import collections, json, os, re, subprocess, threading, time
+import collections, json, os, re, sqlite3, subprocess, threading, time
 
 from . import HOME, NAME, VERSION, admission, crashes, dash, errors, llmshare, maint, names, peers, recycle, routing, sessions
 from . import names as names_mod          # colors() takes a parameter called names
@@ -131,7 +131,8 @@ def pauses_view(marks=None):
     gateway now) and finishing (its requests still answering). One view for /hub/snapshot and /hub/runs."""
     from . import runs
     marks = llmshare.inflight() if marks is None else marks
-    ps, held, finishing = runs.pauses(), collections.Counter(), collections.Counter()
+    ps = sorted(runs.pauses(), key=lambda p: not p.get('run'))
+    held, finishing = collections.Counter(), collections.Counter()
     for f in marks:
         for p in ps:
             if (f.get('project') == p['project'] and (not p.get('run') or f.get('run') == p['run'])
@@ -150,8 +151,23 @@ def _embeddings(rows):
     except Exception as e: errors.record('snapshot: embedding families', e); return []
 
 
-def _snapshot():
+def batch_rows():
+    """The dashboard projection of active durable jobs, keyed to the generation that owns each job."""
     from . import batches
+    if names.presenting(): return []
+    out = []
+    for path in batches.queued():
+        try: job = batches.status(path)
+        except (OSError, sqlite3.Error, ValueError): continue
+        raw, state = job['project'], job['state']
+        reason = job.get('reason')
+        if reason and names.private(raw): reason = 'batch ' + state
+        out.append(dict(project=names.project(raw), run_id=job.get('run_id'), state=state, done=job['done'], total=job['of'],
+                        failed=job['failed'], reason=reason, blocked_since=job.get('blocked_since')))
+    return out
+
+
+def _snapshot():
     lm, users = dash.lmstudio(), dash.users()
     cs = dash.recent_sessions(users=users)
     holders = collections.defaultdict(collections.Counter)          # copy -> {project: answering}
@@ -181,7 +197,7 @@ def _snapshot():
                door=dict(up=True, port=llmshare.HUB_PORT, queue=llmshare.waiting()),       # every live gateway's queue
                lmstudio=dict(server=lm['server'], families=fams, listing_ok=llmshare.read_ok(), listing_age=round(llmshare.listing_age()),
                              embeddings=_embeddings(lm['models'])),
-               settings_error=llmshare.settings_error(), write_problem=llmshare.write_problem(), batches=batches.overview(),
+               settings_error=llmshare.settings_error(), write_problem=llmshare.write_problem(), batches=batch_rows(),
                crashes=dict(down=crashes.down(), recent=_cached('crash-history', 15, lambda: crashes.history(7)), stalled=crashes.stalled()),
                recycle=dict(job=job, words=recycle.words(job) if job else None, recent=_cached('recycles', 15, lambda: recycle.recent(7)[:10]), held=recycle.held_back()),
                users=[{k: v for k, v in u.items() if k not in ('host_session',)} for u in users],
@@ -279,16 +295,15 @@ def _history(minutes):
         p, since = names.project(f.get('project')), (f.get('since') or now) + (f.get('paused') or 0)
         if f.get('state') == 'answering':
             a0 = f.get('answering_since') or since
-            spread(since, a0, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+            spread(f.get('queued_since') or since, a0, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
             spread(a0, now, lambda i, s, p=p: answering[p].__setitem__(i, answering[p][i] + s)); live += 1
             if f.get('ep') == 'embeddings': continue    # no completion tokens
             k = rate.get(f.get('copy'))                 # its copy's measured rate (rates()): an estimate until it finishes
             if not k: unmeasured += 1; continue
             asked = f.get('answer') or 0                # its max_tokens: never counted past what it may write
             spread(a0, min(now, a0 + asked / k) if asked else now, lambda i, s, k=k: inflight.__setitem__(i, inflight[i] + s * k)); estimated += 1
-        else:
-            end = (f.get('paused_at') or since) if f.get('state') == 'paused' else now
-            spread(since, end, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+        elif f.get('state') == 'queued':
+            spread(f.get('queued_since') or since, now, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
     under_way = (now - (t0 + (n - 1) * step)) / step    # the last bucket has only begun: its average over the part elapsed,
     if 0 < under_way < 1:                               # so the right edge reads the present instead of dipping
         for xs in (*answering.values(), waiting, tokens, inflight): xs[-1] /= under_way

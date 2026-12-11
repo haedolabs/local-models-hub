@@ -632,11 +632,17 @@ def _load_at_start(b, f):
 def end_maintenance():
     """Maintenance is over: skip what LM Studio logged meanwhile, clear the record, then load again each model that was
     loaded when it began (its first copy; the keeper adds the other copies on its next pass). -> what it did, in words."""
-    rows = llmshare.loaded(fresh=True, force=True)
-    crashes.after_maintenance(rows)                          # before the record goes, so no keeper pass reads the restart as crashes
-    prev = maint.end()
-    if not prev: return ['no maintenance was set']
-    return _load_back(prev.get('before') or [], {r['id'] for r in rows}, 'maintenance')
+    with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')), maint.ending() as prev:
+        if not prev: return ['no maintenance was set']
+        if maint.switched_off(): return ['maintenance ended; local models remain switched off']
+        if prev.get('start') is None or prev['start'] > time.time(): return ['scheduled maintenance cancelled']
+        rows = llmshare.loaded(fresh=True, force=True)
+        if not llmshare.read_ok():
+            ensure_server('after maintenance')
+            rows = llmshare.loaded(fresh=True, force=True)
+            if not llmshare.read_ok(): return ['maintenance ended; could not verify the loaded instances for restore']
+        crashes.after_maintenance(rows)
+        return _load_back(prev.get('before') or [], {r['id'] for r in rows}, 'maintenance')
 
 
 def _load_back(families, have, after):
@@ -753,7 +759,7 @@ def switch_on():
         with llmshare.swapping(wait=120) as got:             # an unload under way finishes first; then no pass reads the record
             if not got: return ['a swap or an unload is under way: retry in a moment (localmodels on)']
             rows = llmshare.loaded(fresh=True, force=True)
-            crashes.after_maintenance(rows)
+            crashes.after_maintenance(rows, switch_on=True)
         fams = rec.get('before')
         if fams is None: fams = list(llmshare.settings().get('families') or {})
         maint.on_started([b for b in fams if b not in {r['id'] for r in rows}])
@@ -827,12 +833,12 @@ def _recycle(job, fams):
     return [f"{copy} recycled in {time.time() - t0:.0f} s: {job['why']}" if ok else f'{copy}: reload after recycle failed: {refused(out) or out[-200:]}']
 
 
-def plan(ident, context=None, parallel=None):
+def plan(ident, context=None, parallel=None, rows=None):
     """What a swap to this model would do, including context or slot-count drift: (copies wanted, models to unload)."""
     fams = llmshare.settings().get('families') or {}
     f = fams.get(llmshare.family(ident)) or {}
     want = llmshare.copy_ids(ident, f.get('copies', 1)) if f and llmshare.family(ident) == ident else [ident]
-    rows = llmshare.loaded(fresh=True, force=True)
+    if rows is None: rows = llmshare.loaded(fresh=True, force=True)
     if f.get('kind') == 'embedding':                        # loading the embedding model unloads nothing else
         context, parallel = context or f.get('context'), parallel or f.get('parallel')
         return want, [r['id'] for r in rows if llmshare.family(r['id']) == llmshare.family(ident)
@@ -853,17 +859,27 @@ def use(key, ident=None, context=None, parallel=None, dry=False):
     else: context, parallel = int(context or f.get('context') or 32768), int(parallel or f.get('parallel') or 4)
     with llmshare.swapping(wait=120) as got:
         if not got: return 3, 'another swap is under way: try again in a moment'
-        want, drop = plan(ident, context, parallel)
+        rows = llmshare.loaded(fresh=True, force=True)
         if not llmshare.read_ok(): return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
+        want, drop = plan(ident, context, parallel, rows)
         with llmshare.swap_guard(drop, loading=want) as why:
             if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done.'
+            stalled = set(crashes._read(fresh=True).get('stalled') or {})
+            blocked = stalled.intersection(want + drop, (r['id'] for r in rows))
+            if blocked: return 3, f"waiting for stalled instance recovery: {', '.join(sorted(blocked))}"
             if dry:
                 have = {r['id'] for r in llmshare.loaded()}
                 add = [c for c in want if c not in have or c in drop]
                 return 0, f"would unload {', '.join(drop) or 'nothing'}; would load {', '.join(add) or 'nothing'}"
             remaining = sorted(drop, key=lambda i: llmshare.family(i) == i)   # :N before a bare key
             for _ in range(2):
-                for i in remaining: unload(i)
+                for i in remaining:
+                    rows = llmshare.loaded(fresh=True, force=True)
+                    if not llmshare.read_ok(): return 1, 'could not verify the loaded instances before unload'
+                    if not any(r['id'] == i for r in rows): continue
+                    older = recycle.oldest_first(rows, i)
+                    if older: return 3, f'cannot unload {i}: LM Studio would unload {older}'
+                    unload(i)
                 now = _listed()
                 if now is None: return 1, 'could not verify the loaded instances after unload'
                 gone = [i for i in remaining if i not in now]
@@ -882,6 +898,6 @@ def use(key, ident=None, context=None, parallel=None, dry=False):
             if missing: return 1, f"not loaded after swap: {', '.join(sorted(missing))}"
             if kept: return 1, f"still loaded after swap: {', '.join(sorted(kept))}"
             llmshare.loaded(fresh=True, force=True)               # publish the new listing before admissions resume
-            crashes.swapped(ident)
+            if not crashes.swapped(ident, want): return 3, 'a requested instance stalled during the swap; awaiting recovery'
     n = len(want)
     return 0, f"{ident} loaded" + (f" as {n} replicas" + (f", {n * parallel} slots" if parallel else '') if n > 1 else '')

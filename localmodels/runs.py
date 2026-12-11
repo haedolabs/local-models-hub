@@ -55,12 +55,11 @@ def from_headers(h, project=None):
     plan = None
     if project:
         if h.get('X-Run-ID') is not None:
-            plan = resolve(h.get('X-Run-ID'), project, name)
-            if plan.get('ended'): raise ValueError('run has ended')
+            plan = active(h.get('X-Run-ID'), project, name)
             name = plan['run']
         elif name:
             plan = current(project, name)
-            if plan and plan.get('ended'):
+            if not plan or plan.get('ended'):
                 plan = declare(project, name)
     if not name: return {}
     out = dict(run=name)
@@ -143,6 +142,17 @@ def resolve(run_id, project=None, run=None, namespace=None):
     if (not plan or plan.get('run_id') != run_id or (project and plan['project'] != project)
             or (run and plan['run'] != run) or (namespace and plan.get('namespace') not in (None, namespace))):
         raise ValueError('unknown or superseded run_id in this project')
+    return plan
+
+
+class InactiveRun(ValueError):
+    """The generation is unknown, ended, or no longer matches the request."""
+
+
+def active(run_id, project, run):
+    try: plan = resolve(run_id, project, run)
+    except ValueError as e: raise InactiveRun(str(e)) from e
+    if plan.get('ended'): raise InactiveRun('run has ended')
     return plan
 
 
@@ -568,7 +578,7 @@ def stats(rows, inflight, project, run, started, now=None, window=3600, run_id=N
                 median_s=_median(llmshare.answer_seconds(r) for r in ok),
                 median_wait=_median(r.get('waited') or 0 for r in ok), failed=len(failed),
                 failed_by={str(k): v for k, v in collections.Counter(r.get('status') for r in failed).items()},
-                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') not in ('answering', 'paused')),
+                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') == 'queued'),
                 where=dict(where))
 
 
@@ -627,13 +637,13 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
         if evs or (plan and plan['phases']) or key not in out:
             out[key] = phased(key[0], key[1], plan, evs, now, costs)
     for key, g in out.items():
-        if key in declared: g['run_id'] = declared[key].get('run_id')
+        if key in declared and g['kind'] == 'run': g['run_id'] = declared[key].get('run_id')
     return out
 
 
 def inspect(run_id, project=None):
     """Read the current generation directly, including inactive plans omitted by the dashboard."""
-    from . import batches, names
+    from . import batches, dash, names
     p = resolve(run_id, project)
     project, run = p['project'], p['run']
     def matches(r):
@@ -671,11 +681,8 @@ def inspect(run_id, project=None):
             whole = names.pause(whole)
             blockers.append(dict(reason=whole['why'] or 'project paused by operator', since=whole['at'], automatic=False))
     waiting = {}
-    for m in marks:
-        if m.get('state') in ('answering', 'paused'): continue
-        reason = m.get('wait_for') or m.get('state') or 'queued'
-        if names.private(project) and m.get('wait_for'): reason = 'waiting for capacity'
-        since = m.get('blocked_since') or m.get('t0') or m['since']
+    for b in names.blockers(project, [dash.request_blocker(m) for m in marks if m.get('state') not in ('answering', 'paused')]):
+        reason, since = b['reason'], b['since']
         waiting[reason] = min(since, waiting.get(reason, since))
     for j in jobs:
         if j['state'] not in ('waiting', 'queued') or paused or not j['blocked_since']: continue

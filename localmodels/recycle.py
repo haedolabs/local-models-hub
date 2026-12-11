@@ -255,7 +255,7 @@ def _stall_job(rows, stalled, seen, down, have, retry, now, held):
         n = len(watchdog.recent(base, now))
         if n > watchdog.CAP:
             held[base] = (f'{copy} stalled {n} times within {watchdog.WINDOW // 60} min: left out of routing, not reloaded again '
-                           f'until the hour has passed; reload by hand: localmodels use {base}')
+                           'until its hourly reload budget is available')
             continue
         why, target, stall = (s or {}).get('why') or 'stalled', copy, True
         older = oldest_first(rows, copy)

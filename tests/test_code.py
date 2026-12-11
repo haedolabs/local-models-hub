@@ -469,6 +469,25 @@ def test_receipts(box):
     finally: cli.HOME, cli.TESTS, cli.swiftc = saved
 
 
+def dashboard_generations():
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from localmodels import dash, runs
+    old, current = '1' * 32, '2' * 32
+    marks = [dict(project='lab', run='nightly', run_id=rid, pid=pid, state='queued')
+             for pid, rid in [(1, old), (2, current), (3, old), (3, current), (4, None), (5, current), (5, None)]]
+    plan = dict(project='lab', name='nightly', kind='run', started=100, run_id=current)
+    with ExitStack() as stack:
+        for owner, name, result in [(dash, 'live_runs', {('lab', 'nightly'): plan}), (dash, 'lmstudio', dict(models=[])),
+                                    (dash, 'every', {}), (dash, 'gateway_pids', set()), (dash.sessions, 'root_title', (None, None)),
+                                    (llmshare, 'inflight', marks), (llmshare, 'leases', []), (runs, 'current', plan), (runs, 'pauses', [])]:
+            stack.enter_context(patch.object(owner, name, return_value=result))
+        rows = {u['pid']: u for u in dash.users(shown=False)}
+    t('only the process with the exact current generation gets its progress and run control',
+      rows[2]['batch']['run_id'] == rows[2]['pause_key'] == current and rows[2]['pause_scope'] == 'run'
+      and all(rows[i]['batch'] is None and rows[i]['pause_key'] is None for i in (1, 3, 4, 5)))
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-codetest-')
     try:
@@ -486,6 +505,7 @@ def main():
                                 os.path.join(ROOT, 'localmodels')], capture_output=True, text=True, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONPYCACHEPREFIX=os.path.join(box, 'pyc')))
             t(f'every module compiles under {py39} (the oldest Python the hub supports)', r.returncode == 0, (r.stdout + r.stderr)[-300:])
         print("the dashboard's script")
+        dashboard_generations()
         page = open(os.path.join(ROOT, 'localmodels', 'dash.html')).read()
         missing = js_undefined(page)
         t('every name it calls or passes as a callback is defined in the page or by the browser', not missing, ', '.join(missing))
@@ -496,7 +516,7 @@ def main():
           and "localStorage.setItem('lm-accent'" in page and 'style="fill: var(--brand)"' in page)
         t('a run is a block of the Runs panel, under the tiles: who sent it (its program and process, its session), when it started and how long it has run, '
           'its items by phase and when it is done, and its work over the last hour (per item, per request, where it answers, failures, its pace)',
-          'id="runs-card"' in page and "guard('Runs', renderRuns)" in page and 'function runBlock(u)' in page and "'sent by'" in page and "'session'" in page
+          'id="runs-card"' in page and "guard('Runs', renderRuns)" in page and 'function runBlock(u, batches)' in page and "'sent by'" in page and "'session'" in page
           and "'started'" in page and "stat('items / hour'" in page and "stat('time / item'" in page and "stat('requests / item'" in page
           and "stat('tokens / item'" in page and "stat('answering on'" in page and "stat('failed'" in page and 'function paceSpark(s)' in page
           and "phaseBar(b, 'segbar')" in page and 'id="users"' not in page and 'id="run-tile"' not in page)
@@ -526,14 +546,14 @@ def main():
         t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a pause with no request now from its own line): '
           'POST /hub/pause or /hub/resume with the opaque key, the button busy until the snapshot shows the change, the run marked paused with its requests finishing and held',
           'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and 'JSON.stringify({key})' in page
-          and "pauseButton(u.pause_key, u.paused, 'run')" in page and "pauseButton(u.pause_key, u.paused, 'project')" in page and '(S.paused || [])' in page
+          and page.count("pauseButton(u.pause_key, u.paused, u.pause_scope)") == 2 and '(S.paused || [])' in page
           and "el('span', {class: 'ptag'}, 'paused')" in page and 'held at the gateway' in page and "'runrow paused'" in page)
         t("the Runs panel holds runs only (and submitted batches, and pauses with no request now); a client with no run is a row of Sessions and clients, "
           "bottom right: its program, project, the kind in words (an ask is a local agent) with its session, and what it is doing (an idle one: listed until "
           "its lease ends); it offers \"pause project\" only while it has requests answering or queued, and a press that spans a redraw still counts",
           '<h2>Sessions and clients</h2>' in page and 'function clientRow(u)' in page and '...clients.map(clientRow)' in page and 'rest.map(line)' not in page
-          and "ask: 'local agent (ask)'" in page and 'const active = u.answering || u.waiting || u.held;' in page
-          and "...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, 'project')] : [])" in page
+          and "ask: 'local agent (ask)'" in page and 'const active = u.answering || u.waiting || u.held || u.blocked;' in page
+          and "...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : [])" in page
           and "what === 'project' ? 'pause project' : 'pause'" in page and 'listed until its lease ends, 2 min after its last request' in page
           and "'idle (lease held)'" not in page and 'function keepButtons(box, draw)' in page and "keepButtons($('sessions')" in page
           and "for (const id of ['runs', 'sessions']) $(id).addEventListener('click', pauseClick);" in page)

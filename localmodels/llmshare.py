@@ -43,6 +43,7 @@ The rules every project follows:
   python3 llmshare.py          what is using LM Studio now: models, runs by project, requests running, the last week
 """
 import contextlib, fcntl, glob, itertools, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request
+from pathlib import Path
 
 STATE_PROTOCOL = 2     # slot and family-swap locks; the names and fields of marks, leases, registry rows, roles,
                        # peer slots and listing.json; keeper.json keys; link.json. Gateways of two protocols never serve at once.
@@ -77,7 +78,7 @@ def use_state(root):
     old = SHARED
     _paths(root)
     for fn in _on_state: fn(root)
-    _live.clear(); _gw.update(at=0.0, rows=[]); _fq.update(at=0.0, rows=[]); _listing.update(checked=0.0, mtime=None)
+    _live.clear(); _gw.update(at=0.0, rows=[]); _listing.update(checked=0.0, mtime=None)
     return old
 
 
@@ -96,10 +97,11 @@ _ps_lock = threading.Lock()
 _api = {'at': 0.0, 'ids': None}
 _hub = {'at': 0.0, 'up': False}
 _q, _q_lock, _seq = {}, threading.Lock(), itertools.count()   # this process's waiters for a slot: ticket -> the copies it may take
+_q_changed = threading.Condition(_q_lock)
+_q_epoch = 0
 MARK_STALE = 300                                         # seconds: a registered gateway touches its marks every BEAT; untouched this long, one is dead
 _live = {}                                               # pid -> (checked at, True/False/None): gateway_live, cached 1 s
 _gw = {'at': 0.0, 'rows': []}                            # live_gateways(), cached 1 s
-_fq = {'at': 0.0, 'rows': []}                            # other gateways' queued marks, read at most every 0.25 s
 _listing = {'checked': 0.0, 'mtime': None}               # listing.json, looked at (a stat) at most every second
 
 
@@ -942,8 +944,20 @@ def load_here(copies=None):
     return out
 
 
+class SlotTimeout(TimeoutError):
+    """No slot with sufficient context became available before the queue deadline."""
+
+
+def _wake_waiters():
+    """Called with the queue lock when a release or a withdrawn ticket may allow another grant."""
+    global _q_epoch
+    _q_epoch += 1
+    if _q: _q_changed.notify_all()
+
+
 @contextlib.contextmanager
-def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, fits=None, waiting=None, cancelled=None, ticket=None):
+def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, fits=None, waiting=None,
+             cancelled=None, ticket=None, validate_grant=None):
     """Hold one prediction slot on the first of these models that has one free: a model's copies, in order, so the first
     copy's slots fill before the second's (two on each measured slower than four on one). models: a list, or a function
     that gives the list each time it is tried, so a copy that comes back or is being drained counts at once. Waiters in
@@ -958,13 +972,16 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
     one lock with the slot and the copy's load, so two waiters never both take the last room. A waiter that fits no copy
     yet leaves those copies to later waiters that fit (backfilling) until it has waited RESERVE seconds; then it keeps its
     place on every copy it wants, so a long request is never starved by short ones. waiting(copies) hears, whenever it
-    changes, which copies it is waiting on for room rather than for a slot."""
+    changes, which copies it is waiting on for room rather than for a slot. validate_grant(), if supplied, checks the
+    request's run generation under the grant lock with the slot reserved. Raise to release it without dispatch; the
+    callback must be quick and must not reenter the slot queue."""
     pick = models if callable(models) else (lambda: list(models))
     t0 = time.time()
     if ticket is None: ticket = (0 if kind in PEOPLE else 1, float(since) if since else t0, os.getpid(), next(_seq))
     until, held, got, shown, said = t0 + wait, None, None, None, None
     try:
         while held is None:
+            with _q_lock: epoch = _q_epoch
             if cancelled and cancelled(): raise ConnectionAbortedError('client closed the connection while queued')
             cands = list(pick() or [])
             if fits is None: room = cands
@@ -973,19 +990,29 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
                 room = [m for m in cands if fits(m, loads.get(m, 0), need)]    # a first look; the take checks again under the copy's mutex
             reserve = fits is not None and time.time() - t0 >= RESERVE
             want = cands if reserve or fits is None else room                    # the copies it holds its place on
-            if publish is not None and want != shown:
-                shown = want
-                try: publish(want, until)
-                except Exception as e: _error('slot_any: publish the queued mark', e)
-            with _q_lock:
+            # Publishing a ticket and checking earlier tickets through the slot grant share one order across workers.
+            grant = flocked(os.path.join(RUN, 'queue.lock')) if publish is not None else contextlib.nullcontext()
+            with grant, _q_lock:
+                if publish is not None and want != shown:
+                    publish(want, until)
+                    shown = want
+                if ticket in _q and any(m not in want for m in _q[ticket]):
+                    _wake_waiters()
                 _q[ticket] = want
                 ahead = {m for t, ms in _q.items() if t < ticket for m in ms}
-            if publish is not None: ahead |= _ahead_elsewhere(ticket)
-            mine = [m for m in room if m not in ahead]
-            if mine:                                         # the check again with the take: no other waiter, in any gateway, takes the room meanwhile
-                held, got = _take(mine) if fits is None else _take_fitting(mine, need, fits)
-                if held is not None and need:
-                    with _load_lock: _load[got] = _load.get(got, 0) + need
+                mine = [m for m in room if m not in ahead]
+                if mine and publish is not None:
+                    earlier = _ahead_elsewhere(ticket)
+                    mine = [m for m in mine if m not in earlier]
+                if mine:
+                    held, got = _take(mine) if fits is None else _take_fitting(mine, need, fits)
+                    if held is not None and validate_grant is not None:
+                        try: validate_grant()
+                        except BaseException:
+                            _release(held)
+                            raise
+                    if held is not None and need:
+                        with _load_lock: _load[got] = _load.get(got, 0) + need
             if held is None:
                 unfit = tuple(m for m in cands if m not in room)
                 if waiting and unfit != said:
@@ -994,10 +1021,14 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
                     except Exception as e: _error('slot_any: waiting', e)
                 if time.time() - t0 > wait:
                     _note('slot timeout', family(cands[0]) if cands else '?', time.time() - t0)
-                    raise TimeoutError(f"no free LM Studio slot for {', '.join(cands) or 'the model'} after {wait:.0f} s")
-                time.sleep(0.2 if time.time() - t0 < 10 else 0.5)
+                    raise SlotTimeout(f"no free LM Studio slot for {', '.join(cands) or 'the model'} after {wait:.0f} s")
+                # Other processes and external context changes cannot signal this condition.
+                fallback = 0.2 if time.time() - t0 < 10 else 0.5
+                with _q_changed:
+                    _q_changed.wait_for(lambda: _q_epoch != epoch, timeout=min(fallback, until - time.time()))
     finally:
-        with _q_lock: _q.pop(ticket, None)
+        with _q_lock:
+            if _q.pop(ticket, None): _wake_waiters()
     waited = time.time() - t0
     if waited > 2: _note('slot wait', family(got), waited)
     try: yield got, waited
@@ -1005,6 +1036,7 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
         _release(held)
         if need:
             with _load_lock: _load[got] = max(0, _load.get(got, 0) - need)
+        with _q_lock: _wake_waiters()
 
 
 def _mark_key(d, path=''):
@@ -1019,24 +1051,22 @@ def _mark_key(d, path=''):
 
 
 def _ahead_elsewhere(ticket):
-    """The copies earlier waiters in other live gateways may take (their queued marks; one whose until has passed by
-    5 s is ignored), read at most every 0.25 s, and only while two gateways or more are live."""
-    if len(live_gateways()) < 2: return set()
-    now = time.time()
-    if now - _fq['at'] >= 0.25:
-        rows, me = [], os.getpid()
-        for f in glob.glob(os.path.join(INFLIGHT, '*.json')):
-            try: d = json.load(open(f))
-            except (OSError, ValueError): continue
-            if not isinstance(d, dict) or d.get('state') != 'queued': continue
-            hp = _int(d.get('hub_pid'))
-            if hp == me or gateway_live(hp) is not True: continue
-            try: until = float(d.get('until') or 0)
-            except (TypeError, ValueError): until = 0.0
-            if now > until + 5: continue
-            rows.append((_mark_key(d, f), list(d.get('cands') or [])))
-        _fq.update(at=now, rows=rows)
-    return {m for k, ms in _fq['rows'] if k < ticket for m in ms}
+    """Read competing tickets at grant time, skipping the marks entirely when this worker serves alone."""
+    me = os.getpid()
+    others = {int(p.stem) for p in Path(GATEWAYS).glob('*.lock') if p.stem.isdigit() and int(p.stem) != me}
+    if not others: return set()
+    ahead, now = set(), time.time()
+    for f in glob.glob(os.path.join(INFLIGHT, '*.json')):
+        try:
+            with open(f) as mark: d = json.load(mark)
+        except (OSError, ValueError): continue
+        if not isinstance(d, dict) or d.get('state') != 'queued' or _mark_key(d, f) >= ticket: continue
+        hp = _int(d.get('hub_pid'))
+        if hp not in others or _flock_test(os.path.join(GATEWAYS, f'{hp}.lock')) is not True: continue
+        try: until = float(d.get('until') or 0)
+        except (TypeError, ValueError): continue
+        if now <= until + 5: ahead.update(d.get('cands') or [])
+    return ahead
 
 
 def waiting():
@@ -1222,14 +1252,16 @@ def post(path, body, project, kind='other', timeout=3600, headers=None):
     """One request to the local model, by the rules: through the hub, which names the project, takes a slot and logs
     it; or, when the hub is down, straight to LM Studio holding a slot here. headers: more for the hub (X-Step, X-Session)."""
     data, base = json.dumps(body).encode(), {'Content-Type': 'application/json'}
-    if hub_up():
+    from . import ownership
+    conversation = path.split('?')[0].rstrip('/').lower() in ownership.ROUTES and (body.get('store') is not False or body.get('previous_response_id') is not None)
+    if conversation or hub_up():
         hub_headers = dict(base, **{'X-Project': str(project), 'X-Timeout': str(int(timeout))}, **(headers or {}))   # the door bounds its wait by it
         if kind in KINDS and kind != 'other': hub_headers['X-Kind'] = kind   # else the hub reads the kind from the run's lease
         req = urllib.request.Request(HUB + path, data=data, headers=hub_headers)
         try: return json.load(urlopen(req, timeout=timeout))
         except urllib.error.HTTPError: raise
-        except urllib.error.URLError as e:                 # the door is restarting (refused: the request never reached the
-            if not isinstance(e.reason, ConnectionRefusedError): raise    # model), so this once go straight to LM Studio
+        except urllib.error.URLError as e:
+            if conversation or not isinstance(e.reason, ConnectionRefusedError): raise
             _hub.update(at=time.time(), up=False)
     req = urllib.request.Request(LMSTUDIO + path, data=data, headers=base)
     with (slot(body['model']) if body.get('model') else contextlib.nullcontext()):

@@ -5,7 +5,7 @@ per line; tool calls run in threads, so a long `ask` never blocks a session's ot
 
   localmodels mcp              # started by Claude Code, which talks to it over stdin/stdout
 
-Tools: status, guide, ask, batch, job_status, name, swap_check. ask runs a detached local agent.
+Tools: status, guide, ask, batch, job_status, run_control, name, swap_check. ask runs a detached local agent.
 batch submits agent jobs or inference requests to the serving gateway's recoverable queue. File tools
 can only read the session's own project folder.
 """
@@ -22,7 +22,7 @@ INSTRUCTIONS = (
     "never directly to LM Studio's port 1234: the gateway runs admission control across all clients, attributes each request to its project and session, and "
     "logs metadata only (never content). The project's name on the hub's screens is set once with the name tool. Optional headers: X-Project (a name), X-Kind (batch, chat, ask, eval, test) and "
     "X-Step (what the request is for); a batch adds X-Run, X-Run-Total and X-Run-Done for a progress bar and ETA, and a run in phases X-Phase, X-Phase-Total and X-Phase-Done (its plan: POST /hub/runs) for an estimate per phase and for the whole run. The status tool lists the loaded models and their total concurrent slots (at_once): "
-    "a batch should keep that many requests in flight (the gateway queues the rest; 0 while this Mac's local models are switched off and requests get 503). For bulk read-only jobs, use ask and batch here "
+    "a batch should keep that many requests in flight (the gateway queues the rest; 0 while this Mac's local models are switched off and requests get 503). Use the returned run_id with run_control to inspect, pause, or resume its generation. For bulk read-only jobs, use ask and batch here "
     "(local agents with read-only tools scoped to your project's folder) instead of Claude multi-agent workflows. "
     "Treat their answers as leads to verify, not verdicts. Never stop LM Studio's server; before unloading or reloading a model, call "
     "swap_check, and if it names anyone, do not swap. Report briefly.")
@@ -137,8 +137,8 @@ def status():
         b = r.get('batch') or {}
         source = r.get('session_source')
         title = r.get('title') or (True if source else None)
-        out['using_now'].append(dict(project=r['project'], run_id=b.get('run_id'), kind=dash.kind_words(r), models=r['models'],
-                                     state=f"{r['answering']} active, {r['waiting']} queued" + (f", {r['direct']} direct to LM Studio (bypassing the gateway)" if r['direct'] else ''),
+        out['using_now'].append(dict(project=r['project'], run_id=r.get('run_id') or b.get('run_id'), kind=dash.kind_words(r), models=r['models'],
+                                     state=dash.client_state(r), blockers=r.get('blockers', []),
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,
                                      step=r.get('step'), progress=f"{b['done']} of {b['total']}" if b.get('total') else None,

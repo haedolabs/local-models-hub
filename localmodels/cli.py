@@ -143,7 +143,7 @@ _HOME_SHOWN = '~' + HOME[len(os.path.expanduser('~')):] if HOME.startswith(os.pa
 SIGNPOST = (f"Local models on this Mac (LM Studio) are shared through the local-models hub: its rules live in {_HOME_SHOWN}/GUIDE.md "
             f"(or the local-models tools' guide). Send requests to {llmshare.HUB}/v1, never directly to LM Studio's port 1234. "
             "<!-- local-models hub signpost -->")
-TESTS = ('test_crashes.py', 'test_rules.py', 'test_mutations.py', 'test_gateway.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
+TESTS = ('test_crashes.py', 'test_rules.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
 
 
 def ago(t): return time.strftime('%H:%M', time.localtime(t))
@@ -220,6 +220,8 @@ def status():
           + ('' if llmshare.read_ok() else ' · (lms ps failed: showing the previous listing)'))
     if not (mt and mt.get('off')):
         for w in dash.embedding_words(lm['models']): print('  ' + w)
+        if lm['families'] and all(f.get('kind') == 'embedding' for f in lm['families']):
+            print('  no local chat model loaded; local chat capacity 0')
     if mt and mt.get('off'):
         n = llmshare.at_once()
         print(f"  requests: sent to peers only, {n} slot{'s' if n != 1 else ''} free for this gateway (at_once)" if mt.get('peers') else
@@ -256,8 +258,7 @@ def status():
     print('clients:' if users else 'clients: none')
     for r in users:
         b = r.get('batch') or {}
-        state = (f"{r['answering']} active" + (f", {r['waiting']} queued" if r['waiting'] else '')) if r['answering'] or r['waiting'] else \
-            f"{r['direct']} direct connections to LM Studio (bypassing the gateway)" if r['direct'] else 'idle (lease held)'
+        state = dash.client_state(r)
         client = r.get('session_source') or r.get('app')
         who = f" · {client}" if client else ''
         if r.get('title'): who += f": {r['title']}"
@@ -349,7 +350,11 @@ def peer_lines(door_up=True):
     from . import peers, routing
     out, seen = [], set()
     for p in peers.view():
-        seen.add(p['name']); out.append('  ' + p['words'])                      # (the words begin 'peer <name>: ...')
+        seen.add(p['name'])
+        switch = p.get('switching') or {}
+        if switch.get('phase') == 'done' and switch.get('ok') is False:
+            out.append(f"  peer {p['name']}: switch-on failed: {switch.get('words') or 'load failed'}")
+        out.append('  ' + p['words'])
     for name in peers.configured():
         if name not in seen: out.append(f"  peer {name}: not polled yet" + ('' if door_up else ' (gateway not running)'))
     if seen or peers.configured():
@@ -684,6 +689,18 @@ def jobs(n=8, args=()):
     return 0
 
 
+def _keep_running_marker(path, cutoff):
+    import stat
+    try:
+        with open(path, opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            info = os.fstat(f.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mtime >= cutoff: return True
+            pid = json.load(f).get('pid')
+        return type(pid) is not int or not 0 < pid < 2**31 or llmshare._alive(pid)
+    except FileNotFoundError: return False
+    except (OSError, ValueError, AttributeError): return True
+
+
 def prune(days=30, root=None):
     """Remove local-agent job folders and loose job logs older than `days` under ~/Library/Logs/LocalModels/agents (the
     one place the hub keeps prompts and answers, as each project's own record). A folder whose runner is alive, or with
@@ -707,7 +724,8 @@ def prune(days=30, root=None):
                         try:
                             with open(os.path.join(p, 'runner.json')) as f: pid = json.load(f).get('pid')
                         except (OSError, ValueError): pid = None
-                        if (pid and llmshare._alive(pid) and not os.path.exists(os.path.join(p, 'summary.json'))) or glob.glob(os.path.join(p, '*.running')): continue
+                        if pid and llmshare._alive(pid) and not os.path.exists(os.path.join(p, 'summary.json')): continue
+                        if any(_keep_running_marker(mark, cutoff) for mark in glob.glob(os.path.join(p, '*.running'))): continue
                     for d, _, fs in os.walk(p):
                         for f in fs:
                             try: size += os.path.getsize(os.path.join(d, f))
@@ -1713,6 +1731,15 @@ def lmstudio_up():
     except Exception: return False                         # not recorded: the check prints what it finds
 
 
+def readiness_probe(rows):
+    ready = [r for r in rows if r['state'] != 'LOADING']
+    chat = llmshare.chat_rows(ready)
+    if chat:
+        return 'chat/completions', dict(model=chat[0]['id'], messages=[{'role': 'user', 'content': 'Say OK.'}], max_tokens=5), 'choices'
+    if ready: return 'embeddings', dict(model=ready[0]['id'], input='OK'), 'data'
+    return None
+
+
 def check():
     from . import crashes, dash, mcp_server, whois
     ok = []
@@ -1763,19 +1790,21 @@ def check():
     me = whois.identity(os.getpid())
     t('whois identifies the client process', me.get('project') is not None, f"{me.get('project')} · {me.get('app')}")
     # A model may have been swapped or switched off while the sandbox suites ran.
-    loaded = [r['id'] for r in llmshare.chat_rows(llmshare.loaded(fresh=True)) if r['state'] != 'LOADING']
+    probe = readiness_probe(llmshare.loaded(fresh=True))
     busy = sum(llmshare.busy_slots().values())
-    if not loaded and not maint.on():
-        t('a chat model is loaded for client traffic', False,
+    if probe and probe[0] == 'embeddings' and not maint.on():
+        t('embedding service loaded', True, 'embedding requests only; no local chat capacity')
+    elif not probe and not maint.on():
+        t('a model is loaded for client traffic', False,
           'installed but not serving: choose the configured model and load it with localmodels use <model>, then run check again')
-    if loaded and not maint.on() and llmshare.hub_up() and busy < llmshare.at_once():
+    if probe and not maint.on() and llmshare.hub_up() and busy < llmshare.at_once(probe[1]['model']):
         step = f'gateway check {os.getpid()}-{time.monotonic_ns()}'
-        body = dict(model=loaded[0], messages=[{'role': 'user', 'content': 'Say OK.'}], max_tokens=5)
-        req = urllib.request.Request(llmshare.HUB + '/v1/chat/completions', data=json.dumps(body).encode(),
+        endpoint, body, result_key = probe
+        req = urllib.request.Request(llmshare.HUB + '/v1/' + endpoint, data=json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json', 'X-Project': 'local-models', 'X-Kind': 'test', 'X-Step': step, 'X-Timeout': '300'})
         try:
-            with llmshare.urlopen(req, timeout=300) as reply: got = bool(json.load(reply).get('choices'))
-            note = 'response had no choices' if not got else 'request completed but no matching log record appeared'
+            with llmshare.urlopen(req, timeout=300) as reply: got = bool(json.load(reply).get(result_key))
+            note = f'response had no {result_key}' if not got else 'request completed but no matching log record appeared'
         except (OSError, ValueError) as e: got, note = False, str(e)
         mine = []
         end = time.monotonic() + 10
@@ -1787,7 +1816,7 @@ def check():
             row = mine[0]
             note = f"{row['project']} · {row['kind']} · {row.get('seconds')} s" + (f" (queued {row['waited']} s)" if (row.get('waited') or 0) > 2 else '')
         t('test request through the gateway completed and logged', got and bool(mine), note)
-    else: print('  skip test request (no loaded chat model, maintenance, gateway down, or every slot busy)')
+    else: print('  skip test request (no loaded model, maintenance, gateway down, or slots busy)')
     p = subprocess.run([PY, os.path.join(HOME, 'bin', 'localmodels'), 'mcp'], input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
                        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n', capture_output=True, text=True, timeout=30)
     names = []
