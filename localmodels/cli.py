@@ -30,6 +30,7 @@
                                  503 "run paused" with Retry-After; the hub's agents wait as long as the pause lasts).
                                  No arguments: the pauses in force. The dashboard's Runs panel has the same buttons
   localmodels resume <project> [<run>]   resume it; a project resumes every run of it
+  localmodels inspect|pause|resume --run-id ID   inspect progress and blockers or control one generation
   localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy job at a time on
                                  this Mac (a test suite, an app build, a run of checks), first come, first served; COMMAND
                                  runs in its turn at nice 10 or more (--nice 0 keeps its priority), with HEAVY_HELD=1 (a
@@ -265,8 +266,8 @@ def status():
     from . import names, runs
     shown = {(r.get('paused') or {}).get('key') for r in users}
     for p in runs.pauses():                                  # a pause whose run is not using the models now still holds its next request
-        if runs.pause_key(p['project'], p.get('run')) not in shown:
-            print(f"paused: {names.pause_words(p)} · no request of it now (localmodels resume {p['project']}{' ' + p['run'] if p.get('run') else ''})")
+        if names.pause(p)['key'] not in shown:
+            print(f"paused: {names.pause_words(p)} · no request of it now")
     for b in batches.overview():
         print(f"batch: {b['project']} · {b['state']} · {b['done']} of {b['total']} done, {b['failed']} failed" + (f" · {b['reason']}" if b['reason'] else ''))
     for source, group in sessions.by_source(cs).items():
@@ -748,7 +749,7 @@ def batch(a):
         parallel = a.get('parallel') if a.get('parallel') is not None else spec.get('parallel')
         job, d = mcp_server.start('batch', spec['jobs'], parallel, a.get('dir') or spec.get('folder'), spec.get('read_files', True),
                                   within=None if a.get('dir') else mcp_server._session_folder(), run=spec.get('run'), phase=spec.get('phase'),
-                                  model=a.get('model') or spec.get('model'), peers=allowed,
+                                  model=a.get('model') or spec.get('model'), peers=allowed, run_id=spec.get('run_id'),
                                   submission_key=batches.submission_key(spec, a.get('submission_key')))
     except batches.SubmissionConflict as e: print(f'conflict (409): {e}', file=sys.stderr); return 1
     except (ValueError, TypeError, OSError) as e: print(e); return 1
@@ -1356,6 +1357,18 @@ def pause_cmd(verb, a):
     """localmodels pause [<project> [<run>]] [--why reason] | resume <project> [<run>]: the record the gateway reads (runs.py),
     written here, so it works with the gateway down too."""
     from . import names, runs
+    if '--run-id' in a or verb == 'inspect':
+        import argparse
+        parser = argparse.ArgumentParser(prog='localmodels ' + verb)
+        parser.add_argument('--run-id', required=True)
+        if verb == 'pause': parser.add_argument('--why', default='')
+        args = parser.parse_args(a)
+        try:
+            if verb == 'pause': runs.pause(None, why=args.why, run_id=args.run_id)
+            if verb == 'resume': runs.resume(None, run_id=args.run_id)
+            print(json.dumps(runs.inspect(args.run_id), indent=2))
+            return 0
+        except ValueError as e: print(e); return 2
     why = a[a.index('--why') + 1] if '--why' in a and a.index('--why') + 1 < len(a) else ''
     words = [x for i, x in enumerate(a) if not x.startswith('--') and not (i and a[i - 1] == '--why')]
     if not words:
@@ -2220,7 +2233,9 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'errors': (('--minutes',), ('--trace',)), 'ask': (('--dir', '--schema', '--max-turns', '--model'), ('--no-files', '--no-think')),
     'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ()), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
-    'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')), 'pause': (('--why',), ()), 'resume': ((), ()), 'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
+    'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')),
+    'pause': (('--why', '--run-id'), ()), 'resume': (('--run-id',), ()), 'inspect': (('--run-id',), ()),
+    'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
     'commit': (('--version',), ('--dry',)), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
 }
 LEAST = {'--hours': 0, '--days': 0, '--wait': 0, '--minutes': 0, '--max-turns': 1, '--parallel': 0, '--context': 1}
@@ -2286,7 +2301,7 @@ def main(argv):
     if verb == 'app': return app_cmd(a)
     if verb == 'ext': return ext_cmd(a)
     if verb == 'on': return on_cmd()
-    if verb in ('pause', 'resume'): return pause_cmd(verb, a)
+    if verb in ('pause', 'resume', 'inspect'): return pause_cmd(verb, a)
     if verb == 'present': return present_cmd(a)
     if verb == 'demo': return demo_cmd(a)
     if verb == 'pictures':

@@ -1712,6 +1712,8 @@ def test_run_plans(box):
     os.makedirs(runs.PLANS, exist_ok=True)
     legacy = dict(v=1, project='build', run='nightly build', phases=[dict(name='prepare')], since=now, updated=now)
     llmshare._write(os.path.join(runs.PLANS, 'build--nightly_build.json'), legacy)
+    migrated = next(p for p in runs.plans(now) if p['project'] == 'build')
+    t('a legacy plan receives a durable current generation', runs.resolve(migrated['run_id'])['since'] == now)
     runs.declare('build', 'nightly_build', [dict(name='publish')], now=now)
     runs.declare('build', 'nightly build', [dict(name='compile')], now=now)
     phases = {p['run']: [v['name'] for v in p['phases']] for p in runs.plans(now) if p['project'] == 'build'}

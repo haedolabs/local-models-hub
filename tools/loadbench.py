@@ -6,6 +6,7 @@ thinking on and off, in both layouts (two replicas, 8 slots; one instance, 4 slo
                              [--smoke] [--anyway]
   python3 tools/loadbench.py --url http://localhost:2234 --model <id> [--at-once 4] [--n 16] [--think both|on|off] [--label name]
                              one LM Studio directly, bypassing the gateway: another Mac's, through an SSH tunnel
+  python3 tools/loadbench.py mixed {measure,compare,controls} --help
 
 Each request: a system prompt naming 40 quantities to extract, a made-up memo of about 9,000 characters with some 55 of
 them planted (dates and amounts; the generator knows the answers), and a strict JSON schema for the list of items; up to
@@ -33,6 +34,10 @@ so the numbers compare with the one-instance cells of a run through the gateway.
                              Report: ~/Library/Logs/LocalModels/loadbench-memory-<time>.json.
 """
 import argparse, concurrent.futures as cf, contextlib, http.client, json, os, random, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
+
+if __name__ == '__main__' and sys.argv[1:2] == ['mixed']:
+    from mixed_load import main as mixed_main
+    sys.exit(mixed_main(sys.argv[2:]))
 
 HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HOME)

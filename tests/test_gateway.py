@@ -118,7 +118,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-doortest-')
-    try: run(box)
+    try: run(box, transport_only='--transport-only' in sys.argv)
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')
@@ -649,6 +649,29 @@ def run(box):
             try: r = urllib.request.urlopen(urllib.request.Request(url + route, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}), timeout=10); return r.status, json.loads(r.read())
             except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b'{}')
         RUN = {'X-Run': 'pausetest', 'X-Run-Total': '10', 'X-Run-Done': '1'}
+        identity = runs_post({'project': 'local-models', 'run': 'generation'})[1]['plan']['run_id']
+        selector = {'run_id': identity}
+        def inspect_run():
+            return json.loads(urllib.request.urlopen(url + '/hub/runs?run_id=' + identity).read())
+        plan()
+        code, _, hdr = ask(tag='identified', headers={'X-Run-ID': identity, 'X-Run-Done': '2', 'X-Run-Total': '7'})
+        t('ID-only inference is attributed to the declared generation', code == 200 and hdr.get('X-Run-ID') == identity
+          and rows_logged()[0].get('run_id') == identity and inspect_run()['done'] == 2)
+        t('a different project cannot control a generation', hub_call('/hub/pause', dict(selector, project='different'))[0] >= 400)
+        t('ID pause is visible immediately', hub_call('/hub/pause', dict(selector, why='operator hold'))[0] == 200
+          and inspect_run()['blockers'][0]['reason'] == 'operator hold')
+        t('ID resume removes the blocker', hub_call('/hub/resume', selector)[0] == 200 and not inspect_run()['blockers'])
+        from localmodels import cli
+        import contextlib
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = cli.pause_cmd('inspect', ['--run-id', identity])
+        t('CLI reads the same generation and progress', result == 0 and json.loads(output.getvalue())['done'] == 2)
+        runs_post(dict(selector, project='local-models', run='generation', end=True))
+        successor = runs_post({'project': 'local-models', 'run': 'generation'})[1]['plan']['run_id']
+        t('control of an old ID cannot affect its successor', successor != identity and hub_call('/hub/pause', selector)[0] >= 400)
+        t('inference and plan updates reject an old ID', ask(tag='stale', headers={'X-Run-ID': identity})[0] == 400
+          and runs_post(dict(selector, project='local-models', run='generation', end=True))[0] == 400)
         code, body = hub_call('/hub/pause', {'project': 'local-models', 'run': 'pausetest', 'why': 'test'})
         t('pause: 200, and the record names the project and the run', code == 200 and (runs.paused_for('local-models', 'pausetest') or {}).get('run') == 'pausetest', (code, body))
         plan()

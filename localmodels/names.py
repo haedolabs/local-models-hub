@@ -134,7 +134,10 @@ def step(raw_project, words):
 def request(rec):
     """A request record for a screen: the project as shown, the step as shown."""
     raw = rec.get('project') or '?'
-    return dict(rec, project=project(raw), step=step(raw, rec.get('step')))
+    out = dict(rec, project=project(raw), step=step(raw, rec.get('step')))
+    for key in ('run', 'phase'):
+        if key in out: out[key] = label(raw, out[key])
+    return out
 
 
 def session(c):
@@ -149,6 +152,7 @@ def user(r):
     """A program using the models, for a screen: the project, script, step, batch and job as shown."""
     raw = r.get('project') or '?'
     out = dict(r, project=project(raw), app=label(raw, r.get('app')), step=step(raw, r.get('step')))
+    if 'runs' in out: out['runs'] = [label(raw, n) for n in out['runs']]
     if private(raw) or presenting(): out['title'] = None
     if isinstance(r.get('batch'), dict):
         b = dict(r['batch'], name=label(raw, r['batch'].get('name')), phase=label(raw, r['batch'].get('phase')))
@@ -170,7 +174,7 @@ def pause(rec):
     """A pause (runs.pause) for a screen: the project and run as shown, when, why, and the key that resumes it."""
     from . import runs
     raw = rec.get('project') or '?'
-    return dict(key=runs.pause_key(rec.get('project'), rec.get('run')), project=project(raw), run=label(raw, rec.get('run')) if rec.get('run') else None,
+    return dict(key=rec.get('run_id') or runs.pause_key(raw, rec.get('run')), run_id=rec.get('run_id'), project=project(raw), run=label(raw, rec.get('run')) if rec.get('run') else None,
                 scope='run' if rec.get('run') else 'project', at=rec.get('at'), why=None if private(raw) or presenting() else rec.get('why') or None)
 
 

@@ -160,6 +160,7 @@ class Durable(unittest.TestCase):
                 receipts = list(pool.map(post, [spec] * 4))
             code, receipt = receipts[0]
             self.assertEqual(code, 202)
+            self.assertTrue(receipt['run_id'])
             self.assertEqual(receipts, [(202, receipt)] * 4)
             self.assertEqual(pin.call_count, 1)
             other = Path(self.project, 'independent')
@@ -177,6 +178,7 @@ class Durable(unittest.TestCase):
             batches.run(folder)
         self.assertEqual(post(spec), (202, receipt))
         self.assertEqual(batches.status(folder)['done'], 1)
+        self.assertEqual(batches.status(folder)['run_id'], receipt['run_id'])
         os.utime(folder, (1, 1))
         self.assertEqual(cli.prune()[0], 1)
         self.assertFalse(list(Path(folder).parent.glob('.submission-*')))
@@ -184,6 +186,54 @@ class Durable(unittest.TestCase):
             code, fresh = post(dict(spec, parallel=2))
             self.assertEqual(code, 202)
             self.assertEqual(batches.status(batches.locate(mcp_server.AGENTS, fresh['job']))['done'], 0)
+
+    def test_generation_control(self):
+        from localmodels import runs
+        scope = self.scope
+        project = mcp_server.whois.project_of(scope.main) or os.path.basename(scope.main)
+        rid = runs.declare(project, 'shared')['run_id']
+        options = dict(jobs=[item(1, '/v1/embeddings')], run_id=rid, submission_key='retry')
+        def post():
+            return batches.api('POST', '/hub/batches', json.dumps(options), 'application/json', self.project)
+        with patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)), patch.object(mcp_server, '_session_folder', return_value=scope):
+            code, receipt = post()
+            self.assertEqual((code, receipt['run_id']), (202, rid))
+            d = batches.locate(mcp_server.AGENTS, receipt['job'], scope)
+            def control(action):
+                return mcp_server.call('run_control', dict(action=action, run_id=rid, why='review'))
+            for verb in ('pause', 'inspect', 'resume'):
+                command = [sys.executable, os.path.join(mcp_server.HOME, 'bin', 'localmodels'), verb, '--run-id', rid]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                state = json.loads(result.stdout)
+                self.assertEqual(state['run_id'], rid)
+                self.assertEqual(bool(state['paused']), verb != 'resume')
+            held = control('pause')
+            self.assertEqual(held['blockers'], [dict(automatic=False, reason='review', since=held['paused']['at'])])
+            with patch.object(batches, 'perform', side_effect=AssertionError('paused item started')):
+                batches.run(d)
+            self.assertEqual(batches.status(d)['done'], 0)
+            self.assertIsNone(control('resume')['paused'])
+            with batches.database(d, True) as db, db: db.execute('UPDATE run SET wake=0')
+            with patch.dict(os.environ, self.env), patch.object(batches, 'request', wraps=synthetic) as transport:
+                batches.run(d)
+            self.assertEqual(transport.call_args.args[-1]['X-Run-ID'], rid)
+            self.assertEqual(control('inspect')['done'], 1)
+            runs.declare(project, 'shared', end=True, run_id=rid)
+            successor = runs.declare(project, 'shared')['run_id']
+            self.assertNotEqual(successor, rid)
+            self.assertEqual(post(), (202, receipt))
+            self.assertFalse(control('pause')['ok'])
+            self.assertIsNone(runs.inspect(successor)['paused'])
+            # A 3.x job has the same durable job ID and no generation in its saved spec.
+            with batches.database(d, True) as db, db:
+                spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+                spec.pop('run_id')
+                db.execute('UPDATE run SET spec=?', (json.dumps(spec),))
+            migrated = batches.status(d)
+            self.assertEqual(migrated['job'], receipt['job'])
+            self.assertNotIn(migrated['run_id'], (None, successor))
+            self.assertEqual(batches.identity(d), migrated['run_id'])
 
     def test_interrupted_key_publication(self):
         spec = dict(submission_key='weekly', jobs=[item(1, '/v1/embeddings')])
@@ -344,9 +394,12 @@ class Durable(unittest.TestCase):
                 if n >= (8 if host == 'peer' else 24) and not release[host].is_set():
                     blocked[host].set()
                     release[host].wait(60)
-                if self.path == '/v1/embeddings': out = dict(data=[dict(index=0, embedding=[n, 1])])
-                else: out = dict(choices=[dict(message=dict(content=json.dumps(dict(number=n))))])
-                if n == count - 1: out = {}               # one terminal, private item error
+                if self.path == '/v1/embeddings':
+                    out = {} if n == count - 1 else dict(data=[dict(index=0, embedding=[n, 1])])
+                else:
+                    content = json.dumps(dict(number=n))
+                    if n == count - 1: content = '{"shipment":' + content
+                    out = dict(choices=[dict(message=dict(content=content), finish_reason='stop')])
                 data = json.dumps(out).encode()
                 try:
                     self.send_response(200); self.send_header('Content-Length', str(len(data))); self.end_headers(); self.wfile.write(data)
@@ -446,11 +499,15 @@ class Durable(unittest.TestCase):
             outcomes = list(batches.results(folder))
             self.assertEqual([r['custom_id'] for r in outcomes], [j['custom_id'] for j in items])
             for i, r in enumerate(outcomes[:-1]):
+                self.assertTrue(r['ok'], r.get('error'))
                 response = r['response']
                 n = response['data'][0]['embedding'][0] if 'data' in response else r['result']['number']
                 self.assertEqual(n, i)
             self.assertFalse(outcomes[-1]['ok'])
             self.assertTrue(outcomes[-1]['error'])
+            if endpoint.endswith('completions'):
+                self.assertIn('structured answer', outcomes[-1]['error'])
+                self.assertNotIn('result', outcomes[-1])
             for saved in (before_loss, before_restart):
                 self.assertEqual(saved, {i: seen['front'][i] + seen['peer'][i] for i in saved})
             for path in root.glob('*/requests.jsonl*'):

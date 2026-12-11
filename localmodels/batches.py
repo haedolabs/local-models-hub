@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import HOME, agent, llmshare, peers
+from . import HOME, agent, llmshare, peers, runs
 
 DB = 'batch.sqlite3'
 JOB_ID = re.compile(r'project-[0-9a-f]{32}/[0-9]{8}-[0-9]{6}-batch(?:-[0-9]+)?')
@@ -155,11 +155,12 @@ def _private_json(path):
     except FileNotFoundError: return None
 
 
-def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed, submission_key=None):
+def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed, submission_key=None, run_id=None):
     namespace = os.path.join(base, scope.namespace)
     if os.path.islink(namespace): raise ValueError('invalid project job directory')
     options = dict(root=root, parallel=parallel, read_files=read_files, run=run, phase=phase, model=model,
                    allowed=[] if allowed is None else allowed)
+    if run_id is not None: options['run_id'] = run_id
     if submission_key is None: return _create(namespace, scope, project, jobs, **options)
     if not isinstance(submission_key, str) or not submission_key.strip() or len(submission_key) > 256:
         raise ValueError('submission_key must be a nonempty string of at most 256 characters')
@@ -182,7 +183,23 @@ def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, m
         return _create(namespace, scope, project, jobs, submission=signature, **options)
 
 
-def _create(namespace, scope, project, jobs, root, parallel, read_files, run, phase, model, allowed, submission=None):
+def _bind(spec, run_id=None, legacy=False):
+    namespace, default = spec['job'].split('/')
+    name = spec.get('run') or (None if run_id else default)
+    phases = [dict(name=spec['phase'], items=spec['total'])]
+    try:
+        p = runs.declare(spec['project'], name, phases, run_id=run_id, namespace=namespace,
+                         legacy_started=spec['started'] if legacy else None)
+    except runs.LegacyGenerationEnded:
+        # A surviving legacy job cannot join the next execution of its old label.
+        p = runs.declare(spec['project'], default + '-' + namespace[-8:], phases, namespace=namespace)
+    spec.update(run=p['run'], run_id=p['run_id'])
+    folder = os.path.join(runs.PLANS, 'ids', p['run_id'] + '.jobs')
+    os.makedirs(folder, exist_ok=True)
+    llmshare._write(os.path.join(folder, hashlib.sha256(spec['job'].encode()).hexdigest()), spec['job'])
+
+
+def _create(namespace, scope, project, jobs, root, parallel, read_files, run, phase, model, allowed, submission=None, run_id=None):
     configured = peers.configured() if allowed else {}
     if not isinstance(allowed, list) or not all(isinstance(n, str) and n in configured for n in allowed):
         raise ValueError('peers must be a list of configured peer names; [] keeps every request on this Mac')
@@ -202,6 +219,7 @@ def _create(namespace, scope, project, jobs, root, parallel, read_files, run, ph
     spec = dict(job=job, project=project, project_root=scope.main, checkout=scope.checkout, root=root, model=model, pin=fingerprint,
                 context=context, endpoint=endpoint, peers=list(dict.fromkeys(allowed)), parallel=parallel,
                 read_files=read_files, run=llmshare.clean(run, 80), phase=llmshare.clean(phase, 60) or 'all', started=time.time(), total=len(items))
+    _bind(spec, run_id)
     # Recovery requires the queue entry AND the final database. Publish the latter in one rename.
     with lock(d) as acquired:
         if not acquired: raise ValueError('batch folder is in use; submit again')
@@ -235,9 +253,18 @@ def prune_lock(d):
         if not index: yield None; return
         with lock(d) as acquired:
             signature = _private_json(Path(d, '.submission')) if acquired else None
+            rid = None
+            if acquired and Path(d, DB).is_file():
+                try:
+                    with database(d) as db: rid = json.loads(db.execute('SELECT spec FROM run').fetchone()[0]).get('run_id')
+                except (ValueError, sqlite3.Error): pass
             yield acquired
             if not acquired or os.path.exists(d): return
             dequeue(d)
+            if rid and re.fullmatch('[0-9a-f]{32}', rid):
+                refs = Path(runs.PLANS, 'ids', rid + '.jobs')
+                job = namespace.name + '/' + os.path.basename(d)
+                (refs / hashlib.sha256(job.encode()).hexdigest()).unlink(missing_ok=True)
             if isinstance(signature, dict) and re.fullmatch('[0-9a-f]{64}', str(signature.get('key'))):
                 receipt = namespace / ('.submission-' + signature['key'])
                 if _private_json(receipt) == namespace.name + '/' + os.path.basename(d): receipt.unlink()
@@ -260,7 +287,15 @@ def _status(d, db):
     if state == 'running' and not llmshare._flock_test(os.path.join(d, 'batch.lock')):
         state, reason = 'queued', 'waiting for the batch runner to restart'
     elif state == 'queued': reason = 'waiting for the gateway to start the batch runner'
-    return dict(ok=True, job=spec['job'], project=spec['project'], of=spec['total'], done=counts.get(1, 0) + failed,
+    paused = runs.paused_for(spec['project'], spec.get('run'), spec.get('run_id')) if state != 'completed' else None
+    since = None
+    if state == 'waiting': since = spec.get('blocked_since')
+    if state == 'queued': since = spec['started']
+    if paused:
+        state, reason, since = 'paused', 'paused by operator', paused['at']
+    return dict(ok=True, job=spec['job'], project=spec['project'], run_id=spec.get('run_id'), phase=spec['phase'],
+                blocked_since=since,
+                of=spec['total'], done=counts.get(1, 0) + failed,
                 failed=failed, finished=state == 'completed', state=state, reason=reason, retry_at=wake or None,
                 model=spec['model'], pin=spec['pin'], peers=spec['peers'], dimensions=dimensions)
 
@@ -268,7 +303,33 @@ def _status(d, db):
 def status(d):
     with database(d) as db:
         db.execute('BEGIN')
-        return _status(d, db)
+        out = _status(d, db)
+    if not out['run_id']: out['run_id'] = identity(d)
+    return out
+
+
+def identity(d):
+    with database(d) as db:
+        spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+        if spec.get('run_id'): return spec['run_id']
+    with database(d, True) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+        if not spec.get('run_id'):
+            _bind(spec, legacy=True)
+            db.execute('UPDATE run SET spec=?', (json.dumps(spec),))
+        return spec['run_id']
+
+
+def run_jobs(run_id):
+    from . import mcp_server
+    folder = os.path.join(runs.PLANS, 'ids', run_id + '.jobs')
+    for ref in glob.iglob(os.path.join(folder, '*')):
+        try:
+            d = locate(mcp_server.AGENTS, _private_json(ref))
+            s = status(d) if d else None
+        except (OSError, ValueError, sqlite3.Error): continue
+        if s and s['run_id'] == run_id: yield s
 
 
 def _rows(db, after=0, limit=-1, label=None):
@@ -295,6 +356,7 @@ class Unfinished(ValueError):
 def page(d, label=None, include=False, after=0, limit=100, cap=200000):
     if type(after) is not int or type(limit) is not int or not (0 <= after and 1 <= limit <= 1000):
         raise ValueError('after must be nonnegative and limit between 1 and 1000')
+    identity(d)
     with database(d) as db:
         db.execute('BEGIN')
         out = _status(d, db)
@@ -333,11 +395,11 @@ def api(method, path, data, content_type, cwd, key=None):
             if method != 'POST': return 405, dict(error='use POST to submit a batch')
             options = decode(data, content_type in ('application/x-ndjson', 'application/jsonl'))
             folder = os.path.join(cwd, options.get('folder') or '.')
-            job, _ = mcp_server.start('batch', options['jobs'], options.get('parallel'), folder, within=scope,
+            job, d = mcp_server.start('batch', options['jobs'], options.get('parallel'), folder, within=scope,
                                       read_files=options.get('read_files', True), model=options.get('model'),
                                       peers=options.get('peers'), run=options.get('run'), phase=options.get('phase'),
-                                      submission_key=submission_key(options, key))
-            return 202, dict(ok=True, job=job)
+                                      submission_key=submission_key(options, key), run_id=options.get('run_id'))
+            return 202, dict(ok=True, job=job, run_id=identity(d))
         job = route[len('/hub/batches/'):]
         parts = job.split('/')
         action = parts.pop() if len(parts) == 3 else ''
@@ -440,7 +502,7 @@ def api_item(spec, body, headers):
 
 
 def perform(spec, task, progress):
-    headers = agent.phase_headers(spec['run'] or spec['job'].split('/')[-1], spec['phase'], spec['total'], progress)
+    headers = agent.phase_headers(spec['run'] or spec['job'].split('/')[-1], spec['phase'], spec['total'], progress, spec.get('run_id'))
     if spec['endpoint']: return api_item(spec, task['body'], headers)
     files = agent.Files([spec['root']], where=f"the {spec['project']} project's folder")
     if spec['read_files'] and files.base != spec['root']: raise agent.Deferred('waiting for the original project folder', 30)
@@ -462,6 +524,8 @@ def execute_items(db, d, spec):
     pending, last, delay = {}, 0, None
     with cf.ThreadPoolExecutor(max_workers=spec['parallel']) as pool:
         while True:
+            if not delay and runs.paused_for(spec['project'], spec['run'], spec.get('run_id')):
+                delay = agent.Deferred('paused by operator', 1)
             if not delay:
                 for seq, data in db.execute('SELECT seq,task FROM item WHERE ok IS NULL AND seq>? ORDER BY seq LIMIT ?',
                                             (last, spec['parallel'] - len(pending))).fetchall():
@@ -512,7 +576,7 @@ def run(d):
     with lock(d) as acquired:
         if not acquired or not os.path.isfile(marker(d)): return 0
         with database(d, True) as db:
-            data, state, wake = db.execute('SELECT spec,state,wake FROM run').fetchone()
+            data, state, wake, previous_reason = db.execute('SELECT spec,state,wake,reason FROM run').fetchone()
             spec = json.loads(data)
             if state == 'completed':
                 # A retry may have stopped after removing exports but before committing its transaction.
@@ -520,10 +584,12 @@ def run(d):
                 dequeue(d)
                 return 0
             if wake > time.time(): return 0
+            if not spec.get('run_id'):
+                identity(d)
+                spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
             llmshare._write(os.path.join(d, 'runner.json'), dict(pid=os.getpid(), started=time.time()))
             if state == 'queued' and not spec['endpoint'] and spec['total'] > 1:
                 llmshare.hub_post('/hub/recycle', dict(model=spec['model']))
-                if spec['run']: agent.plan_run(spec['run'], [dict(name=spec['phase'], items=spec['total'])], spec['project'])
             with db: db.execute("UPDATE run SET state='running',reason=NULL,wake=0")
             delay = None
             if not spec['endpoint'] and spec['read_files']:
@@ -536,7 +602,10 @@ def run(d):
                 with llmshare.lease(spec['project'], [spec['model']], 'batch'):
                     delay = execute_items(db, d, spec)
             if delay:
-                with db: db.execute("UPDATE run SET state='waiting',reason=?,wake=?", (str(delay), time.time() + delay.seconds))
+                if previous_reason != str(delay) or not spec.get('blocked_since'):
+                    spec['blocked_since'] = time.time()
+                with db: db.execute("UPDATE run SET spec=?,state='waiting',reason=?,wake=?",
+                                    (json.dumps(spec), str(delay), time.time() + delay.seconds))
                 return 0
             if not spec['endpoint']: agent_files(db, d, spec)
             with db: db.execute("UPDATE run SET state='completed',reason=NULL,wake=0")
@@ -577,6 +646,7 @@ def _runner_failed(d, code):
                 spec = json.loads(data)
                 fails = int(spec.get('runner_fails') or 0) + 1
                 spec['runner_fails'] = fails
+                spec['blocked_since'] = time.time()
                 pause = RUNNER_BACKOFF[min(fails - 1, len(RUNNER_BACKOFF) - 1)]
                 reason = f'batch runner exited {code}; retry in {pause} s'
                 db.execute("UPDATE run SET spec=?,state='waiting',reason=?,wake=?",
@@ -616,6 +686,7 @@ def recover(stop=None):
                     wake, raw = db.execute('SELECT wake,spec FROM run').fetchone()
                     spec = json.loads(raw)
                 if wake > time.time(): continue
+                if runs.paused_for(spec['project'], spec.get('run'), spec.get('run_id')): continue
                 parallel = max(1, min(MAX_PARALLEL, int(spec.get('parallel') or 1)))
                 if used + parallel > MAX_RUNNER_THREADS: continue
                 # The reservation is visible across handoff even before the child opens its database.

@@ -584,18 +584,21 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
     return out
 
 
-def phase_headers(run, phase, total=None, done=None):
+def phase_headers(run, phase, total=None, done=None, run_id=None):
     """The headers that put a request in a run's phase (X-Run, X-Phase, X-Phase-Total, X-Phase-Done), for run_job's headers."""
     h = {'X-Run': str(run)[:80], 'X-Phase': str(phase)[:60]}
+    if run_id: h['X-Run-ID'] = run_id
     if total is not None: h['X-Phase-Total'] = str(int(total))
     if done is not None: h['X-Phase-Done'] = str(int(done))
     return h
 
 
-def plan_run(run, phases, project, end=False):
+def plan_run(run, phases, project, end=False, run_id=None):
     """Declare a run's phases to the hub, in order: [{"name", "items", "approx"}] (POST /hub/runs); again to update them,
     end=True when the run is over. -> the hub's answer, or None when the hub does not answer."""
-    return llmshare.hub_post('/hub/runs', dict(run=run, phases=phases, project=project, end=end))
+    body = dict(run=run, phases=phases, project=project, end=end)
+    if run_id: body['run_id'] = run_id
+    return llmshare.hub_post('/hub/runs', body)
 
 
 def new_dir(logs, kind):
@@ -624,9 +627,10 @@ def batch(jobs, model, defs, call, project, parallel=1, out_dir=None, logs=None,
               open(os.path.join(out_dir, 'plan.json'), 'w'))
     if kind == 'batch' and len(jobs) > 1: llmshare.hub_post('/hub/recycle', dict(model=model))
     t0, results = time.time(), []
-    if run: plan_run(run, [dict(name=phase or 'all', items=len(jobs))], project)
+    declared = plan_run(run, [dict(name=phase or 'all', items=len(jobs))], project) if run else None
+    run_id = (declared or {}).get('run_id')
     finished, flock = [0], threading.Lock()             # counted in the worker, before it takes its next job: the
-    more = (lambda: phase_headers(run, phase or 'all', len(jobs), finished[0])) if run else None   # main thread's results lag behind it
+    more = (lambda: phase_headers(run, phase or 'all', len(jobs), finished[0], run_id)) if run else None
     try:
         with llmshare.lease(project, [model], kind, log_dir=out_dir), cf.ThreadPoolExecutor(max_workers=max(1, int(parallel))) as ex:
             def once_more(j):                                   # a local model sometimes ends with no answer: one retry

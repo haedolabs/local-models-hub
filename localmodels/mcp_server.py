@@ -12,7 +12,7 @@ can only read the session's own project folder.
 import collections, concurrent.futures as cf, hashlib, json, os, re, shutil, subprocess, sys, threading, time, traceback
 from typing import NamedTuple
 
-from . import HOME, VERSION, agent, batches, dash, llmshare, whois
+from . import HOME, VERSION, agent, batches, dash, llmshare, runs, whois
 
 AGENTS = os.path.expanduser('~/Library/Logs/LocalModels/agents')
 GUIDE = os.path.join(HOME, 'GUIDE.md')
@@ -29,6 +29,9 @@ INSTRUCTIONS = (
 _o = lambda props, req=(): {'type': 'object', 'properties': props, 'required': list(req)}
 FOLDER = {'type': 'string', 'description': "a folder inside this session's project (default: the session's working folder)"}
 TOOLS = [
+    {'name': 'run_control', 'description': "Inspect progress and blockers, pause, or resume one generation in this project.",
+     'inputSchema': _o({'run_id': {'type': 'string'}, 'action': {'enum': ['inspect', 'pause', 'resume']},
+                        'why': {'type': 'string'}}, ['run_id'])},
     {'name': 'status', 'description': 'What is using the local models now: LM Studio and its loaded models (each instance\'s tokens since load against its '
      'recycle threshold), the gateway, its peers (replicas on other hosts that take requests when local slots are full) and link state (RTT, interface), every client using a model by '
      'project and session (Claude Code or OpenCode), batch progress, crashes, stalled instances and recycles, the switched-off state (peers only: requests go to the peers), load-aware routing (peers first while this Mac\'s CPU is saturated, and why), and the last hour by project.',
@@ -56,7 +59,7 @@ TOOLS = [
                           'model': {'type': 'string'}, 'peers': {'type': 'array', 'items': {'type': 'string'}},
                           'submission_key': {'type': 'string', 'minLength': 1, 'maxLength': 256},
                          'read_files': {'type': 'boolean'}, 'parallel': {'type': 'integer', 'minimum': 1, 'maximum': batches.MAX_PARALLEL}, 'folder': FOLDER,
-                        'run': {'type': 'string', 'maxLength': 80}, 'phase': {'type': 'string', 'maxLength': 60}}, ['jobs'])},
+                        'run': {'type': 'string', 'maxLength': 80}, 'run_id': {'type': 'string'}, 'phase': {'type': 'string', 'maxLength': 60}}, ['jobs'])},
     {'name': 'job_status', 'description': 'Progress of an ask or batch job this project started: done, running, failed, and when finished a line per job. '
      'results=true returns outcomes; label selects one custom_id. For a finished durable batch, pass next as after for the next page. '
      'retry_failed=true queues only failed items.',
@@ -134,7 +137,7 @@ def status():
         b = r.get('batch') or {}
         source = r.get('session_source')
         title = r.get('title') or (True if source else None)
-        out['using_now'].append(dict(project=r['project'], kind=dash.kind_words(r), models=r['models'],
+        out['using_now'].append(dict(project=r['project'], run_id=b.get('run_id'), kind=dash.kind_words(r), models=r['models'],
                                      state=f"{r['answering']} active, {r['waiting']} queued" + (f", {r['direct']} direct to LM Studio (bypassing the gateway)" if r['direct'] else ''),
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,
@@ -212,7 +215,7 @@ def _root(folder=None, within=None):
     return root, None
 
 
-def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, run=None, phase=None, model=None, peers=None, submission_key=None):
+def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, run=None, phase=None, model=None, peers=None, submission_key=None, run_id=None):
     """Submit a durable batch or start a detached ask. within scopes the root to the calling project.
     Return (job id, private folder) or raise ValueError before acknowledging submission."""
     root, err = _root(folder, within)
@@ -220,7 +223,7 @@ def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, 
     scope = within or _project(root)
     project = whois.project_of(scope.main) or os.path.basename(scope.main)
     if kind == 'batch':
-        return batches.submit(AGENTS, scope, root, project, jobs, parallel, read_files, run, phase, model, peers, submission_key)
+        return batches.submit(AGENTS, scope, root, project, jobs, parallel, read_files, run, phase, model, peers, submission_key, run_id)
     m, err = agent.loaded_model()
     if err: raise ValueError(err)
     d = agent.new_dir(os.path.join(AGENTS, scope.namespace), kind)
@@ -332,6 +335,17 @@ def name_project(shown, formerly=(), private=None):
 
 def call(name, a):
     a = a or {}
+    if name == 'run_control':
+        scope = _session_folder()
+        project = whois.project_of(scope.main) or os.path.basename(scope.main)
+        rid, action = a.get('run_id'), a.get('action', 'inspect')
+        try:
+            runs.resolve(rid, project, namespace=scope.namespace)
+            if action == 'pause': runs.pause(project, why=a.get('why'), run_id=rid)
+            elif action == 'resume': runs.resume(project, run_id=rid)
+            elif action != 'inspect': raise ValueError('unknown action')
+            return dict(ok=True, **runs.inspect(rid, project))
+        except ValueError as e: return dict(ok=False, error=str(e))
     if name == 'status': return status()
     if name == 'guide': return guide(a.get('section'))
     if name == 'swap_check':
@@ -351,10 +365,10 @@ def call(name, a):
         scope = _session_folder()
         try: job, d = start(name, jobs, a.get('parallel'), a.get('folder'), a.get('read_files', True), within=scope,
                                 run=a.get('run') if name == 'batch' else None, phase=a.get('phase'), model=a.get('model'), peers=a.get('peers'),
-                                submission_key=batches.submission_key(a) if name == 'batch' else None)
+                                submission_key=batches.submission_key(a) if name == 'batch' else None, run_id=a.get('run_id'))
         except batches.SubmissionConflict as e: return dict(ok=False, status=409, error=str(e))
         except (ValueError, TypeError) as e: return dict(ok=False, error=str(e))
-        if name == 'batch': return dict(ok=True, job=job, jobs=len(jobs), note='follow it with job_status')
+        if name == 'batch': return dict(ok=True, job=job, run_id=batches.identity(d), jobs=len(jobs), note='follow it with job_status')
         t0, wait = time.time(), int(a.get('wait_seconds') if a.get('wait_seconds') is not None else 120)
         while time.time() - t0 < wait:
             if os.path.exists(os.path.join(d, 'summary.json')): break

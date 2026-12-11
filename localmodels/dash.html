@@ -1098,6 +1098,8 @@ function stat(k, v, title, small, wide) {  // one figure of a run's work: a trac
 const el2 = (words, n) => n ? words : '';   // words only when the count is not zero
 
 function pauseButton(key, paused, what) {   // pause or resume a run (or a project) at the gateway; busy until the snapshot shows it
+  if (what === 'run' && paused && paused.scope === 'project')
+    return el('span', {class: 'ptag', title: 'Resume the project to release this run'}, 'project paused');
   if (paused && paused.key) key = paused.key;             // resume the pause that holds it: the run's own, or its project's
   if (!key) return '';
   const p = pend['pause:' + key], want = paused ? 'resume' : 'pause';
@@ -1120,7 +1122,8 @@ function runBlock(u) {             // a run: who sent it | how far it is, by pha
   const where = Object.entries(s.where || {}).map(([h, n]) => `${h} ${n}`).join(' · ');
   const who = el('div', {class: 'rwho'},
     el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn'}, u.project), pauseButton(u.pause_key, u.paused, 'run')),
-    el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`),
+    el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`,
+      b.run_id ? el('a', {href: '/hub/runs?run_id=' + encodeURIComponent(b.run_id)}, ' · inspect') : ''),
     el('div', {class: 'rsub', title: typeof u.pid === 'number' ? `process ${u.pid}` : ''}, el('span', {class: 'k'}, 'sent by'),
       (u.app || 'a program') + (typeof u.pid === 'number' ? ` · pid ${u.pid}` : '')),
     el('div', {class: 'rsub', title: u.title || ''}, el('span', {class: 'k'}, 'session'), u.session_source || (u.session ? 'Claude Code' : '–'), u.title ? ` · ${u.title}` : ''),
@@ -1204,7 +1207,13 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
   const runs = us.filter(u => u.batch && u.batch.total).sort((a, b) => end(b) - end(a)), rest = us.filter(u => !(u.batch && u.batch.total));
   const out = runs.map(runBlock);
+  const visible = new Set(runs.map(u => u.batch.run_id));
+  const remaining = (S.declared || []).filter(p => !visible.has(p.run_id));
+  for (const p of remaining)
+    out.push(el('div', {class: 'oth'}, pauseButton(p.run_id, p.paused, 'run'), ' ', el('b', {}, p.project),
+      p.name ? ` · ${p.name}` : ' · run', el('a', {href: '/hub/runs?run_id=' + encodeURIComponent(p.run_id)}, ' · inspect')));
   const keys = new Set(us.flatMap(u => [u.pause_key, u.paused && u.paused.key]).filter(Boolean));
+  for (const p of remaining) keys.add(p.run_id);
   const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
   if (subs.length || idle.length) out.push(el('div', {class: 'others'},
     ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),

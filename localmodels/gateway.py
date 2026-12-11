@@ -493,6 +493,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         self._reserved = 0
 
     def end_headers(self):
+        if getattr(self, '_run_id', None): self.send_header('X-Run-ID', self._run_id)
         try:                                                 # every answer says when maintenance is announced or on
             h = maint.header(maint.read())
             if h: self.send_header('X-Hub-Maintenance', h)
@@ -590,6 +591,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self): self._send(403, dict(error='forbidden: local clients only (Host must be localhost; cross-origin browser requests are rejected)'))
 
     def any(self, method):
+        self._run_id = None
         route = self.path.split('?', 1)[0]
         if route.startswith('/hub/'): route = route.rstrip('/')
         self._operator = not self.server.link and ((method == 'GET' and route in OPERATOR_READS)
@@ -769,7 +771,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         """Wait while this request's run (or its project) is paused (runs.pause): out of the queue, its mark 'paused', so no
         request waits behind it; requests already answering are not touched. -> seconds held. PausedOut when the program's own
         budget runs out first; ConnectionAbortedError when the program hangs up."""
-        p = runs.paused_for(project, run)
+        p = runs.paused_for(project, run, rec.get('run_id'))
         if not p: return 0.0
         h0 = time.time()
         rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0); mark_write(mark, rec)
@@ -777,7 +779,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
             if until and time.time() >= until: raise PausedOut(p, time.time() - h0)
             time.sleep(min(runs.PAUSE_LOOK, max(0.05, until - time.time())) if until else runs.PAUSE_LOOK)
-            p = runs.paused_for(project, run)
+            p = runs.paused_for(project, run, rec.get('run_id'))
         resumed = time.time()
         rec.pop('paused_at', None)
         rec.update(state='queued', t0=resumed, paused=rec.get('paused', 0) + resumed - h0)
@@ -797,7 +799,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             elif llmshare.listing_age() > 1e8 and time.time() - h0 < 30: state = 'held: waiting for the first model listing'   # a gateway just started
             else: break                                   # nothing loaded and nothing on the way: generate answers at once
             if rec.get('state') != state:
-                rec.update(state=state); mark_write(mark, rec)
+                rec.update(state=state, blocked_since=time.time()); mark_write(mark, rec)
             if client_gone(self.connection): break
             time.sleep(1)
         return time.time() - h0
@@ -816,7 +818,16 @@ class Door(http.server.BaseHTTPRequestHandler):
         kind = 'batch' if self._batch_pin else llmshare.clean(self.headers.get('X-Kind'), 20).lower()
         if kind not in llmshare.KINDS: kind = (own_kind(pid) if pid else None) or 'other'
         step = llmshare.clean(self.headers.get('X-Step'), 120) or None
-        run = runs.from_headers(self.headers)                                  # X-Run, X-Run-Total, X-Run-Done: the whole run; X-Phase...: its phase
+        # The authenticated front owns the plan; a peer need not share its state directory.
+        try:
+            if front and self.headers.get('X-Run-ID'):
+                run = runs.from_headers(self.headers)
+                rid = self.headers['X-Run-ID']
+                if not run or not re.fullmatch('[0-9a-f]{32}', rid): raise ValueError('invalid linked run')
+                run['run_id'] = rid
+            else: run = runs.from_headers(self.headers, project)
+        except ValueError as e: return self._send(400, dict(error=str(e)))
+        self._run_id = run.get('run_id')
         model = llmshare.clean(j.get('model'), 200)
         try: xt = float(self.headers.get('X-Timeout') or 0)
         except ValueError: xt = 0
@@ -851,6 +862,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                 rec.update(state='queued', copy=None, cands=list(cands), until=round(u, 1)); mark_write(mark, rec)
             sent_along = {k: llmshare.clean(v, 120) for k, v in ((k, self.headers.get(k)) for k in LINK_PASS) if v}
             sent_along.update({'X-Project': project, 'X-Kind': kind, **({'X-Session': who['session']} if who.get('session') else {})})
+            if runname: sent_along['X-Run'] = runname
+            if self._run_id: sent_along['X-Run-ID'] = self._run_id
             embeds = path.split('?')[0].rstrip('/').endswith('embeddings')
             need = admission.estimate(body, j, admission.window(model), not embeds)   # its context; room[0]: why it last waited for room
             akey = None if embeds else affinity.key(j, model)                       # its conversation: back to the copy that served it
@@ -862,6 +875,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 words = admission.why_waiting(unfit, llmshare.load_here(unfit), need) if unfit else None
                 if words: room[0] = words
                 if rec.get('wait_for') != words:
+                    rec['blocked_since'] = time.time()
                     if words: rec['wait_for'] = words
                     else: rec.pop('wait_for', None)
                     mark_write(mark, rec)
@@ -870,7 +884,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 candidates = self._candidates(model, skip, kind, affinity.preferred(akey))
                 if self._batch_pin and not candidates: raise NoBatchReplica
                 if not candidates and maint.peers_only(): raise NoPeer   # a full peer is waited for; none at all is a 503 now
-                if runs.paused_for(project, runname): raise Paused      # paused while it waited: out of the queue (_pause_hold)
+                if runs.paused_for(project, runname, self._run_id): raise Paused
                 return candidates
 
             base = llmshare.family(model)
@@ -1226,36 +1240,55 @@ class Door(http.server.BaseHTTPRequestHandler):
                 except ValueError: j = None
                 if not isinstance(j, dict): j = {}
                 project, run = j.get('project'), j.get('run')
-                if j.get('key'):                                                    # the dashboard's opaque key: the names stay off the page
+                scope = self.headers.get('X-Project')
+                if run is not None and (not isinstance(run, str) or not run.strip()):
+                    return self._send(400, dict(error='run must be a nonempty name'))
+                if scope and project and scope != project: return self._send(400, dict(error='project mismatch'))
+                project = scope or project
+                rid = None
+                if 'run_id' in j or (isinstance(j.get('key'), str) and len(j['key']) == 32):
+                    rid = j.get('run_id', j.get('key'))
+                    try:
+                        plan = runs.resolve(rid, project, run)
+                        project, run = plan['project'], plan['run']
+                    except ValueError as e: return self._send(404, dict(error=str(e)))
+                elif j.get('key'):                                                  # the dashboard's opaque key: the names stay off the page
                     known = [(r['project'], r.get('run')) for r in runs.pauses()]
                     us = dash.users(shown=False)
                     known += [(u.get('project'), r) for u in us for r in [(u.get('batch') or {}).get('name') or None] + list(u.get('runs') or []) + [None]]
-                    project, run = next(((p, r) for p, r in known if p and runs.pause_key(p, r) == str(j['key'])), (None, None))
+                    matches = {(p, r) for p, r in known if p and (not scope or p == scope) and runs.pause_key(p, r) == str(j['key'])}
+                    project, run = matches.pop() if len(matches) == 1 else (None, None)
                     if not project: return self._send(404, dict(error='no run or project with that key is using the models or paused now'))
+                legacy_key = bool(j.get('key') and not rid)
                 if not isinstance(project, str) or not project.strip():
                     return self._send(400, dict(error='the body must be a JSON object: {"project", "run"?, "why"?} or {"key"} (a run is paused by its project and the name its requests send as X-Run; no run: the whole project)'))
                 if route == '/hub/pause':
-                    try: rec, new = runs.pause(project, run, j.get('why') or '')
+                    try: rec, new = runs.pause(project, run, j.get('why') or '', run_id=rid, legacy_key=legacy_key)
                     except ValueError as e: return self._send(400, dict(error=str(e)))
                     return self._send(200, dict(ok=True, paused=names.pause(rec), new=new, words=names.pause_words(rec)))
-                gone = runs.resume(project, run)
-                still = runs.paused_for(llmshare.clean(project, 80), llmshare.clean(run, 80) or None)
+                try: gone = runs.resume(project, run, run_id=rid, legacy_key=legacy_key)
+                except ValueError as e: return self._send(400, dict(error=str(e)))
+                still = runs.paused_for(llmshare.clean(project, 80), llmshare.clean(run, 80) or None, rid)
                 return self._send(200, dict(ok=True, resumed=[names.pause(r) for r in gone], still=names.pause(still) if still else None,
                                             note=None if not still else f'its project is still paused: {names.pause_words(still)}'))
             if route == '/hub/runs':                                                # the runs going on, each phase estimated (POST: declare a run's plan)
                 if method != 'POST':                                               # each run with the pause that holds it (or None), and every pause
+                    if 'run_id' in urllib.parse.parse_qs(path.partition('?')[2], keep_blank_values=True):
+                        if len(q.get('run_id', [])) != 1: return self._send(400, dict(error='one run_id required'))
+                        try: return self._send(200, runs.inspect((q.get('run_id') or [''])[0], self.headers.get('X-Project')))
+                        except ValueError as e: return self._send(404, dict(error=str(e)))
                     view = {p['key']: p for p in web.pauses_view()}
                     def listed(g):
                         p = runs.paused_for(g['project'], g['name'] if g.get('kind') == 'run' else None)   # a phase read from step words: its project's only
-                        return dict(names.run(g), paused=view.get(runs.pause_key(p['project'], p.get('run'))) if p else None)
+                        return dict(names.run(g), paused=view.get(names.pause(p)['key']) if p else None)
                     return self._send(200, dict(runs=[listed(g) for g in sorted(dash.live_runs().values(), key=lambda g: -g['started'])], paused=list(view.values())))
                 try: j = json.loads(self._body() or b'{}')
                 except ValueError: j = None
                 if not isinstance(j, dict): return self._send(400, dict(error='the body must be a JSON object: {"run", "phases": [{"name", "items"}]}'))
                 project = llmshare.clean(self.headers.get('X-Project') or j.get('project'), 80) or self._own_project() or 'unknown'
-                try: plan = runs.declare(project, j.get('run'), j.get('phases'), end=bool(j.get('end')))
+                try: plan = runs.declare(project, j.get('run'), j.get('phases'), end=bool(j.get('end')), run_id=j.get('run_id'))
                 except ValueError as e: return self._send(400, dict(error=str(e)))
-                return self._send(200, dict(ok=True, plan=plan))
+                return self._send(200, dict(ok=True, plan=plan, run_id=plan['run_id']))
             if route == '/hub/extensions':                                          # the extensions, each answering or not (the dashboard's launcher)
                 return self._send(200, dict(extensions=web.extensions()))
             if route == '/hub/extensions/run' and method == 'POST':                 # one of an extension's own verbs, on a person's click (Start)

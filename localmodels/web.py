@@ -134,12 +134,13 @@ def pauses_view(marks=None):
     ps, held, finishing = runs.pauses(), collections.Counter(), collections.Counter()
     for f in marks:
         for p in ps:
-            if f.get('project') == p['project'] and (p.get('run') is None or f.get('run') == p.get('run')):
-                k = runs.pause_key(p['project'], p.get('run'))
+            if (f.get('project') == p['project'] and (not p.get('run') or f.get('run') == p['run'])
+                    and (not p.get('run_id') or f.get('run_id') == p['run_id'])):
+                k = names.pause(p)['key']
                 if f.get('state') == 'paused': held[k] += 1
                 elif f.get('state') == 'answering': finishing[k] += 1
                 break
-    return [dict(names.pause(p), held=held[k], finishing=finishing[k]) for p in ps for k in [runs.pause_key(p['project'], p.get('run'))]]
+    return [dict(p, held=held[p['key']], finishing=finishing[p['key']]) for p in map(names.pause, ps)]
 
 
 def _embeddings(rows):
@@ -189,6 +190,14 @@ def _snapshot():
     out['about'] = _cached('about', 3600, about)
     try: out['paused'] = pauses_view(marks)      # pauses in force (runs.pause), each with its requests held and those still finishing
     except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
+    from . import runs
+    out['declared'] = []
+    for plan in dash.every('runplans', 5, runs.plans):
+        if plan.get('ended'): continue
+        project, run, rid = plan['project'], plan['run'], plan['run_id']
+        p = runs.paused_for(project, run, rid)
+        out['declared'].append(dict(project=names.project(project), name=names.label(project, run), run_id=rid,
+                                    paused=names.pause(p) if p else None))
     try:                                          # the heavy-run queue (heavy.py): who holds the turn and who waits, with estimates
         from . import heavy
         out['heavy'] = heavy.queue()
@@ -311,7 +320,7 @@ def recent(n=25):
     out = []
     for raw in llmshare.recent_requests(n, 24):
         r = names.request(raw)                                   # the project and the step as the person named them
-        out.append(dict(at=r.get('at'), project=r.get('project'), kind=r.get('kind'), model=r.get('model'), copy=r.get('copy'),
+        out.append(dict(at=r.get('at'), project=r.get('project'), run_id=r.get('run_id'), kind=r.get('kind'), model=r.get('model'), copy=r.get('copy'),
                         seconds=r.get('seconds'), waited=r.get('waited'), tokens=(r.get('prompt_tokens') or 0) + (r.get('completion_tokens') or 0),
                         out_tokens=r.get('completion_tokens') or 0, status=r.get('status'), step=r.get('step'), note=r.get('note'), tries=r.get('tries'),
                         session_source=sessions.source_of(r.get('session'), r.get('host_session')),

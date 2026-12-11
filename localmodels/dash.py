@@ -239,7 +239,7 @@ def live_runs():
     out = runs.progress(rows, marks, history=hist[0], plans=every('runplans', 5, runs.plans), costs=hist[1])
     for g in out.values():                       # a named run's work lately: per item, per request, where, what failed (runs.stats)
         if g.get('kind') == 'run' and g.get('started'):
-            try: g['stats'] = runs.stats(rows, marks, g['project'], g['name'], g['started'])
+            try: g['stats'] = runs.stats(rows, marks, g['project'], g['name'], g['started'], run_id=g.get('run_id'))
             except Exception as e:
                 from . import errors; errors.record('dash: run stats', e)
     return out
@@ -256,7 +256,8 @@ def attach_runs(out):
     for r in out:
         r.setdefault('job', None)
         mine = [g for g in live if g['project'] == r['project']]
-        run = next((g for g in mine if g['kind'] == 'run'), None)
+        candidates = [g for g in mine if g['kind'] == 'run' and (not r.get('runs') or g['name'] in r['runs'])]
+        run = candidates[0] if len(candidates) == 1 else None
         if run:                                  # the named run (X-Run) is the batch; counts a step's own lease carries are its job
             own = r.get('batch') if r.get('batch') and not r['batch'].get('name') else None
             r['batch'] = dict(run, now=(own or {}).get('now') or [])
@@ -325,8 +326,9 @@ def users(shown=True):
     attach_runs(out)                                            # matched on the names as seen; then shown as the person named them
     for r in out:                                               # its pause control: the key names the run (or the project) without the names
         rn = (r.get('batch') or {}).get('name') or (r['runs'][0] if len(r.get('runs') or []) == 1 else None)
-        p = next(filter(None, (runs.paused_for(r['project'], x) for x in [rn] + (r.get('runs') or []))), None)   # any run of it held
-        r['pause_key'], r['paused'] = runs.pause_key(r['project'], rn), names.pause(p) if p else None
+        rid = (r.get('batch') or {}).get('run_id') or ((runs.current(r['project'], rn) or {}).get('run_id') if rn else None)
+        p = runs.paused_for(r['project'], rn, rid)
+        r['pause_key'], r['paused'] = rid or runs.pause_key(r['project'], rn), names.pause(p) if p else None
     if shown: out = [names.user(r) for r in out]               # shown=False: the names as seen (localmodels name lists them)
     return sorted(out, key=lambda r: (-(r['answering'] + r['direct'] + r['waiting'] + r['held'] > 0), r['since']))
 

@@ -23,7 +23,7 @@ Time left is measured, never assumed: the pace over the last 15 minutes or the l
 back, so it follows a run that speeds up or slows down. Before this run has finished 3 units, the pace of the last run of
 the same name on this Mac; with neither, it says it is estimating. Each Mac's estimate is its own.
 """
-import glob, hashlib, json, os, re, time
+import glob, hashlib, json, os, re, time, uuid
 
 from . import llmshare
 
@@ -49,11 +49,22 @@ def _count(v):
     return n if 0 <= n <= 10**9 else None
 
 
-def from_headers(h):
+def from_headers(h, project=None):
     """The run a request says it belongs to: {run, run_total, run_done}, holding only what the headers say well."""
     name = llmshare.clean(h.get('X-Run'), 80)
+    plan = None
+    if project:
+        if h.get('X-Run-ID') is not None:
+            plan = resolve(h.get('X-Run-ID'), project, name)
+            if plan.get('ended'): raise ValueError('run has ended')
+            name = plan['run']
+        elif name:
+            plan = current(project, name)
+            if plan and plan.get('ended'):
+                plan = declare(project, name)
     if not name: return {}
     out = dict(run=name)
+    if plan and not plan.get('ended'): out['run_id'] = plan['run_id']
     for k, field in (('X-Run-Total', 'run_total'), ('X-Run-Done', 'run_done')):
         n = _count(h.get(k))
         if n is not None: out[field] = n
@@ -78,21 +89,85 @@ def _read_plan(path):
     return plan if isinstance(plan, dict) and isinstance(plan.get('phases'), list) else None
 
 
-def declare(project, run, phases=None, end=False, now=None):
+def _paths(project, run):
+    return (os.path.join(PLANS, f'{llmshare._safe(project)}--{llmshare._safe(run)}.json'),
+            os.path.join(PLANS, _identity(project, run) + '.json'))
+
+
+def _locate(project, run):
+    legacy, unique = _paths(project, run)
+    path = unique if os.path.isfile(unique) else legacy
+    plan = _read_plan(path)
+    if plan and (plan.get('project'), plan.get('run')) != (project, run):
+        return unique, None
+    return path, plan
+
+
+def _identify(path, plan):
+    run_id = plan['run_id'] = uuid.uuid4().hex
+    folder = os.path.join(PLANS, 'ids')
+    os.makedirs(folder, exist_ok=True)
+    llmshare._write(os.path.join(folder, run_id), os.path.basename(path))
+
+
+def _publish_generation(path, plan, inherit_pause):
+    with llmshare.flocked(PAUSES + '.lock'):
+        recs = pauses()
+        own = [r for r in recs if (r['project'], r.get('run')) == (plan['project'], plan['run'])]
+        if own:
+            kept = [r for r in recs if r not in own]
+            if inherit_pause:
+                kept.extend(dict(r, run_id=plan['run_id']) for r in own if not r.get('run_id'))
+            _pauses_write(kept)
+        llmshare._write(path, plan)
+
+
+def current(project, run):
+    path, plan = _locate(project, run)
+    if plan and not plan.get('run_id'):
+        with llmshare.flocked(_paths(project, run)[0] + '.lock'):
+            path, plan = _locate(project, run)
+            if plan and not plan.get('run_id'):
+                _identify(path, plan)
+                _publish_generation(path, plan, not plan.get('ended'))
+    return plan
+
+
+def resolve(run_id, project=None, run=None, namespace=None):
+    if not isinstance(run_id, str) or not re.fullmatch('[0-9a-f]{32}', run_id):
+        raise ValueError('invalid run_id')
+    try:
+        with open(os.path.join(PLANS, 'ids', run_id)) as f: filename = json.load(f)
+        plan = _read_plan(os.path.join(PLANS, os.path.basename(filename)))
+    except (OSError, ValueError, TypeError): plan = None
+    if (not plan or plan.get('run_id') != run_id or (project and plan['project'] != project)
+            or (run and plan['run'] != run) or (namespace and plan.get('namespace') not in (None, namespace))):
+        raise ValueError('unknown or superseded run_id in this project')
+    return plan
+
+
+class LegacyGenerationEnded(ValueError):
+    """A legacy batch is older than the current execution of its label."""
+
+
+def declare(project, run, phases=None, end=False, now=None, run_id=None, namespace=None, legacy_started=None):
     """Serialize each run's read/modify/write transaction across gateway workers and CLI processes."""
     project, run = llmshare.clean(project, 80), llmshare.clean(run, 80)
-    legacy = os.path.join(PLANS, f'{llmshare._safe(project)}--{llmshare._safe(run)}.json')
-    unique = os.path.join(PLANS, _identity(project, run) + '.json')
+    if run_id is not None:
+        run = resolve(run_id, project, run)['run']
+    legacy, _ = _paths(project, run)
     with llmshare.flocked(legacy + '.lock'):
-        # Keep the first owner's file in place: an older worker can finish updating it during a handoff.
-        path = unique if os.path.isfile(unique) else legacy
-        old = _read_plan(path)
-        if old and (old.get('project'), old.get('run')) != (project, run):
-            path, old = unique, None
-        return _declare(project, run, phases, end, now, path, old)
+        path, old = _locate(project, run)
+        if legacy_started and old and (old.get('ended') or old.get('since', 0) > legacy_started):
+            raise LegacyGenerationEnded('legacy job belongs to an ended run')
+        if namespace and old and not old.get('ended') and old.get('namespace') not in (None, namespace):
+            raise ValueError('run belongs to another project folder')
+        if run_id is not None and (not old or old.get('run_id') != run_id or (old.get('ended') and not end)):
+            raise ValueError('run has ended or been superseded')
+        return _declare(project, run, phases, end, now, path, old, namespace)
 
 
-def _declare(project, run, phases, end, now, path, old):
+def _declare(project, run, phases, end, now, path, old, namespace):
     """Write or update a run's plan: phases matched by name (items, approx, done updated; an items of None forgets the
     size), new ones appended in the order given. end closes the run. A run declared again after it ended starts afresh.
     -> the plan. ValueError, with the reason, for a body the hub cannot take."""
@@ -100,8 +175,11 @@ def _declare(project, run, phases, end, now, path, old):
     if not run: raise ValueError('a plan needs "run": the name the requests send as X-Run')
     if not project: raise ValueError('a plan needs a project (X-Project, or "project" in the body)')
     if phases is not None and not isinstance(phases, list): raise ValueError('"phases" must be a list of {"name", "items", "approx"}')
-    if old and old.get('ended') and not end: old = None
+    previous_id = old.get('run_id') if old else None
+    previous = bool(old and old.get('ended') and not end)
+    if previous: old = None
     plan = old or dict(v=1, project=project, run=run, since=now, phases=[])
+    if namespace: plan['namespace'] = namespace
     have = {p.get('name'): p for p in plan['phases'] if isinstance(p, dict)}
     for p in phases or []:
         if not isinstance(p, dict): raise ValueError('each phase must be an object: {"name", "items", "approx"}')
@@ -118,11 +196,14 @@ def _declare(project, run, phases, end, now, path, old):
         if 'approx' in p: cur['approx'] = bool(p['approx'])
     if len(plan['phases']) > MAX_PHASES: raise ValueError(f'at most {MAX_PHASES} phases')
     plan.update(updated=now, ended=now if end else None)
-    llmshare._write(path, plan)
-    for f in glob.glob(os.path.join(PLANS, '*.json')):     # plans untouched for 30 days go (they hold names and sizes only)
-        try:
-            if now - os.path.getmtime(f) > 30 * 86400: os.remove(f)
-        except OSError: pass
+    identifying = not plan.get('run_id')
+    if identifying: _identify(path, plan)
+    if identifying or end:
+        _publish_generation(path, plan, not end and not previous)
+    else: llmshare._write(path, plan)
+    if previous and previous_id and re.fullmatch('[0-9a-f]{32}', previous_id):
+        try: os.unlink(os.path.join(PLANS, 'ids', previous_id))
+        except FileNotFoundError: pass
     return plan
 
 
@@ -136,27 +217,35 @@ _pause_cache = {'mtime': None, 'recs': []}
 
 @llmshare.on_state
 def _pause_path(root):
-    global PAUSES
+    global PAUSES, PLANS
+    PLANS = os.path.join(root, 'runs')
     PAUSES = os.path.join(root, 'paused.json'); _pause_cache.update(mtime=None, recs=[])
 
 
 def pauses():
     """Every pause in force, oldest first: [{project, run, at, why}]; run None pauses the whole project."""
-    try: m = os.path.getmtime(PAUSES)
+    try: m = os.stat(PAUSES).st_mtime_ns
     except OSError: return []
     if m != _pause_cache['mtime']:
-        try: d = json.load(open(PAUSES))
+        try:
+            with open(PAUSES) as f: d = json.load(f)
         except (OSError, ValueError): d = None
         recs = d.get('paused') if isinstance(d, dict) and isinstance(d.get('paused'), list) else []
         _pause_cache.update(mtime=m, recs=[r for r in recs if isinstance(r, dict) and r.get('project')])
     return list(_pause_cache['recs'])
 
 
-def paused_for(project, run=None):
+def paused_for(project, run=None, run_id=None):
     """The pause that holds a request of this project and run (its run's own, else its project's), or None."""
+    project_pause = None
     for r in pauses():
-        if r['project'] == project and (r.get('run') is None or r.get('run') == run): return r
-    return None
+        if r['project'] != project or (r.get('run') and r['run'] != run): continue
+        if not r.get('run'):
+            project_pause = r
+            continue
+        if r.get('run_id') and not run_id: run_id = (current(project, run) or {}).get('run_id')
+        if not r.get('run_id') or r['run_id'] == run_id: return r
+    return project_pause
 
 
 def pause_key(project, run=None):
@@ -169,26 +258,41 @@ def _pauses_write(recs):
     llmshare._write(PAUSES, dict(v=1, paused=recs)); _pause_cache['mtime'] = None
 
 
-def pause(project, run=None, why='', now=None):
+def pause(project, run=None, why='', now=None, run_id=None, legacy_key=False):
     """Pause a run (run None: every request of the project): its requests that are answering finish, the rest wait at the
     gateway, out of the queue, until resume(). -> (the record, whether it is new). ValueError for a pause that names nothing."""
     project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
-    if not project: raise ValueError('a pause needs a project (and, for one run of it, "run": the name its requests send as X-Run)')
+    if run and run_id is None: current(project, run)
     with llmshare.flocked(PAUSES + '.lock'):
+        plan = None
+        if run_id is not None: plan = resolve(run_id, project, run)
+        elif run: plan = _locate(project, run)[1]
+        if legacy_key and plan: raise ValueError('refresh the run control to obtain its run_id')
+        if plan:
+            if plan.get('ended'): raise ValueError('run has ended')
+            project, run, run_id = plan['project'], plan['run'], plan['run_id']
+        if not project: raise ValueError('a pause needs a project or run_id')
         recs = pauses()
-        have = next((r for r in recs if r['project'] == project and r.get('run') == run), None)
+        have = next((r for r in recs if r['project'] == project and r.get('run') == run and r.get('run_id') in (None, run_id)), None)
         if have: return have, False
         rec = dict(project=project, run=run, at=now or time.time(), why=llmshare.clean(why, 120) or '')
+        if run_id: rec['run_id'] = run_id
         _pauses_write(recs + [rec])
         return rec, True
 
 
-def resume(project, run=None):
+def resume(project, run=None, run_id=None, legacy_key=False):
     """Resume a run, or (run None) the whole project and every run of it. -> the records removed ([] when none was paused)."""
     project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
     with llmshare.flocked(PAUSES + '.lock'):
+        if legacy_key and run and _locate(project, run)[1]: raise ValueError('refresh the run control to obtain its run_id')
+        if run_id is not None:
+            plan = resolve(run_id, project, run)
+            if plan.get('ended'): raise ValueError('run has ended')
+            project, run = plan['project'], plan['run']
         recs = pauses()
-        gone = [r for r in recs if r['project'] == project and (run is None or r.get('run') == run)]
+        gone = [r for r in recs if r['project'] == project and (run is None or r.get('run') == run)
+                and (not run_id or r.get('run_id') in (None, run_id))]
         if gone: _pauses_write([r for r in recs if r not in gone])
         return gone
 
@@ -207,6 +311,9 @@ def plans(now=None):
         except (OSError, ValueError): continue
         if not isinstance(p, dict) or not p.get('run') or not p.get('project') or not isinstance(p.get('phases'), list): continue
         if now - (p.get('updated') or 0) > KEEP or (p.get('ended') and now - p['ended'] > ACTIVE): continue
+        if not p.get('run_id'):
+            p = current(p['project'], p['run'])
+            if not p: continue
         p['phases'] = [x for x in p['phases'] if isinstance(x, dict) and x.get('name')]
         out.append(p)
     return out
@@ -374,7 +481,7 @@ def phased(project, run, plan, phases_evs, now, costs=None):
         done = max(pts[-1][1] if pts else 0, d.get('done') or 0)
         total = next((e['total'] for e in sorted(ep or [], key=lambda e: -e['start']) if e.get('total')), None) or d.get('items')
         live = bool(ep) and any(e['end'] is None for e in ep)
-        later = any(j > i for j in began)
+        later = not d.get('durable_counts') and any(j > i for j in began)
         if total is not None and done >= total and not live or (not live and later): state = 'done'
         elif ep and (live or now - max(e['end'] or e['start'] for e in ep) <= ACTIVE): state = 'running'
         else: state = 'waiting'
@@ -424,7 +531,7 @@ def _median(xs):
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
-def stats(rows, inflight, project, run, started, now=None, window=3600):
+def stats(rows, inflight, project, run, started, now=None, window=3600, run_id=None):
     """A run's work lately, from its own requests (the project's X-Run of that name) over the last `window` seconds, or
     since it started when that is sooner: {window, pace (the items finished in each twelfth of it, pace_step seconds each),
     items (finished in it, from the rise of the run's X-Run-Done), items_h,
@@ -437,7 +544,9 @@ def stats(rows, inflight, project, run, started, now=None, window=3600):
     now = now or time.time()
     since = max(started or 0, now - window)
     span_ = max(1.0, now - since)
-    mine = [r for r in rows if r.get('project') == project and r.get('run') == run and (r.get('at') or 0) >= (started or 0)]
+    def matches(r):
+        return r.get('project') == project and r.get('run') == run and (not run_id or r.get('run_id') in (None, run_id))
+    mine = [r for r in rows if matches(r) and (r.get('at') or 0) >= (started or 0)]
     recent = [r for r in mine if (r.get('at') or 0) >= since]
     ok = [r for r in recent if r.get('status') == 200]
     failed = [r for r in recent if (r.get('status') or 0) >= 400 and r.get('status') != 499]
@@ -445,7 +554,7 @@ def stats(rows, inflight, project, run, started, now=None, window=3600):
     inside, before = [d for t, d in counts if t >= since], [d for t, d in counts if t < since]
     items = max(0, max(inside) - (max(before) if before else min(inside))) if inside else 0
     out_t, in_t = sum(r.get('completion_tokens') or 0 for r in ok), sum(r.get('prompt_tokens') or 0 for r in ok)
-    marks = [f for f in inflight if f.get('project') == project and f.get('run') == run]
+    marks = [f for f in inflight if matches(f) and (not run_id or f.get('run_id') or (f.get('since') or 0) >= started)]
     where = collections.Counter(str(f.get('copy')).split(' on ', 1)[1] if ' on ' in str(f.get('copy') or '') else 'this Mac'
                                 for f in marks if f.get('state') == 'answering')
     per = lambda x: x / items if items else None
@@ -472,6 +581,15 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
     plans: runs.plans(); costs: runs.costs() over a week of records."""
     import time
     now = now or time.time()
+    declared = {(p['project'], p['run']): p for p in plans or []}
+    def belongs(r):
+        p = declared.get((r.get('project'), r.get('run')))
+        if not p: return True
+        if p.get('ended'): return False
+        if r.get('run_id'): return r['run_id'] == p.get('run_id')
+        return (r.get('since') or (r.get('at') or 0) - (r.get('seconds') or 0)) >= (p.get('since') or 0)
+    if declared:
+        rows, inflight = [r for r in rows if belongs(r)], [r for r in inflight if belongs(r)]
     out = {}
     for key, evs in sorted(_events(rows, inflight).items(), key=lambda kv: kv[0][2] != 'run'):   # runs first
         if key[:2] in out: continue
@@ -500,12 +618,71 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
                         finish=now + left if left is not None else None, basis=basis if total else None, started=started,
                         scope='whole run' if ep[0]['kind'] == 'run' else 'this phase', job=_job(ep, now) if ep[0]['kind'] == 'run' else None)
     by_phase = _phase_events(rows, inflight)                  # a run in phases: its plan and its phases' own counts replace the above
-    declared = {(p['project'], p['run']): p for p in plans or []}
     for key in set(by_phase) | set(declared):
         evs, plan = by_phase.get(key, {}), declared.get(key)
         flat = [e for es in evs.values() for e in es]
         live = any(e['end'] is None for e in flat)
         last = max([e['end'] or e['start'] for e in flat] + ([plan.get('updated') or 0] if plan else []))
         if not live and (now - last > ACTIVE or (plan and plan.get('ended'))): continue
-        out[key] = phased(key[0], key[1], plan, evs, now, costs)
+        if evs or (plan and plan['phases']) or key not in out:
+            out[key] = phased(key[0], key[1], plan, evs, now, costs)
+    for key, g in out.items():
+        if key in declared: g['run_id'] = declared[key].get('run_id')
     return out
+
+
+def inspect(run_id, project=None):
+    """Read the current generation directly, including inactive plans omitted by the dashboard."""
+    from . import batches, names
+    p = resolve(run_id, project)
+    project, run = p['project'], p['run']
+    def matches(r):
+        return (r.get('project') == project and r.get('run') == run and
+                (r['run_id'] == run_id if r.get('run_id') else
+                 (r.get('since') or (r.get('at') or 0) - (r.get('seconds') or 0)) >= p['since']))
+    rows = [r for r in llmshare.requests_log(24 * 7) if matches(r)]
+    marks = [m for m in llmshare.inflight() if matches(m)]
+    jobs = list(batches.run_jobs(run_id))
+    counts = {}
+    for j in jobs:
+        count = counts.setdefault(j['phase'], dict(done=0, items=0))
+        count['done'] += j['done']
+        count['items'] += j['of']
+    if counts:
+        phases = [dict(phase) for phase in p['phases']]
+        for phase in phases:
+            phase['durable_counts'] = phase['name'] in counts
+            for k, n in counts.get(phase['name'], {}).items():
+                phase[k] = max(phase.get(k) or 0, n)
+        p = dict(p, phases=phases)
+        for row in rows + marks:
+            if row.get('phase') in counts: row['phase_total'] = max(row.get('phase_total') or 0, counts[row['phase']]['items'])
+    now = time.time()
+    progress_at = max([p['updated']] + [r.get('at', 0) for r in rows])
+    view = progress(rows, marks, now=now if marks else progress_at, plans=[dict(p, ended=None)])
+    g = view.get((project, run)) or phased(project, run, p, {}, now)
+    pause_record = paused_for(project, run, run_id)
+    paused = names.pause(pause_record) if pause_record else None
+    blockers = []
+    if paused: blockers.append(dict(reason=paused['why'] or 'paused by operator', since=paused['at'], automatic=False))
+    if paused and paused['scope'] == 'run':
+        whole = paused_for(project)
+        if whole:
+            whole = names.pause(whole)
+            blockers.append(dict(reason=whole['why'] or 'project paused by operator', since=whole['at'], automatic=False))
+    waiting = {}
+    for m in marks:
+        if m.get('state') in ('answering', 'paused'): continue
+        reason = m.get('wait_for') or m.get('state') or 'queued'
+        if names.private(project) and m.get('wait_for'): reason = 'waiting for capacity'
+        since = m.get('blocked_since') or m.get('t0') or m['since']
+        waiting[reason] = min(since, waiting.get(reason, since))
+    for j in jobs:
+        if j['state'] not in ('waiting', 'queued') or paused or not j['blocked_since']: continue
+        reason = j['reason']
+        if reason == 'paused by operator': continue
+        if names.presenting() or names.private(project): reason = 'batch ' + j['state']
+        waiting[reason] = min(j['blocked_since'], waiting.get(reason, j['blocked_since']))
+    blockers.extend(dict(reason=k, since=v, automatic=True) for k, v in sorted(waiting.items()))
+    return dict(names.run(g), run_id=run_id, ended=p.get('ended'), paused=paused, blockers=blockers,
+                answering=sum(m.get('state') == 'answering' for m in marks))
