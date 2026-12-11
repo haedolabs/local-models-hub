@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.error
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
@@ -57,6 +58,14 @@ class OwnershipTests(unittest.TestCase):
         self.door._remember_response({'id': 'local-id'}, None)
         self.assertIsNone(self.use('/v1/responses', previous_response_id='local-id', store=False))
         self.assertFalse(self.door._store_response)
+
+    def test_sdk_keeps_stored_conversations_at_the_gateway(self):
+        with patch.object(llmshare, 'hub_up', return_value=False), \
+                patch.object(llmshare, 'urlopen', side_effect=urllib.error.URLError(ConnectionRefusedError())) as send:
+            for route in ownership.ROUTES:
+                for body in ({'model': 'model'}, {'model': 'model', 'store': False, 'previous_response_id': 'saved'}):
+                    with self.assertRaises(urllib.error.URLError): llmshare.post(route, body, 'project')
+                    self.assertTrue(send.call_args.args[0].full_url.startswith(llmshare.HUB + '/'))
 
     def test_retention(self):
         now = time.time() + 2 * ownership.TTL

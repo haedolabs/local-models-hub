@@ -1227,14 +1227,16 @@ def post(path, body, project, kind='other', timeout=3600, headers=None):
     """One request to the local model, by the rules: through the hub, which names the project, takes a slot and logs
     it; or, when the hub is down, straight to LM Studio holding a slot here. headers: more for the hub (X-Step, X-Session)."""
     data, base = json.dumps(body).encode(), {'Content-Type': 'application/json'}
-    if hub_up():
+    from . import ownership
+    conversation = path.split('?')[0].rstrip('/').lower() in ownership.ROUTES and (body.get('store') is not False or body.get('previous_response_id') is not None)
+    if conversation or hub_up():
         hub_headers = dict(base, **{'X-Project': str(project), 'X-Timeout': str(int(timeout))}, **(headers or {}))   # the door bounds its wait by it
         if kind in KINDS and kind != 'other': hub_headers['X-Kind'] = kind   # else the hub reads the kind from the run's lease
         req = urllib.request.Request(HUB + path, data=data, headers=hub_headers)
         try: return json.load(urlopen(req, timeout=timeout))
         except urllib.error.HTTPError: raise
-        except urllib.error.URLError as e:                 # the door is restarting (refused: the request never reached the
-            if not isinstance(e.reason, ConnectionRefusedError): raise    # model), so this once go straight to LM Studio
+        except urllib.error.URLError as e:
+            if conversation or not isinstance(e.reason, ConnectionRefusedError): raise
             _hub.update(at=time.time(), up=False)
     req = urllib.request.Request(LMSTUDIO + path, data=data, headers=base)
     with (slot(body['model']) if body.get('model') else contextlib.nullcontext()):

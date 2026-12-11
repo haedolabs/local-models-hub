@@ -21,7 +21,7 @@ Set up the local-models hub on this Mac. It is already installed as a plugin; th
 
    `python3 ${CLAUDE_PLUGIN_ROOT}/bin/localmodels check`
 
-   A gateway with no chat model loaded is **installed but not serving**, not ready. If anything fails, read `~/Library/Logs/LocalModels/gateway.log` and report what it says.
+   A host with only an embedding model loaded serves embeddings and has zero local chat capacity. A gateway with no model available is **installed but not serving**. If a check fails, read `~/Library/Logs/LocalModels/gateway.log` and report the cause.
 
 6. Tell the user, briefly:
    - Point every client at `http://localhost:1235/v1` instead of LM Studio's port 1234 (any API key).

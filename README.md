@@ -59,7 +59,7 @@ git clone https://github.com/haedolabs/local-models-hub.git ~/local-models
 ~/local-models/bin/localmodels install
 ```
 
-`install` starts the gateway at login, writes settings sized to the Mac, and adds the `localmodels` command. If no chat model is loaded, choose the configured model and load it with `localmodels use <model>`; the gateway rejects generation requests for unloaded IDs rather than invoking just-in-time loading. `localmodels check` verifies readiness, including one real request when a model is available. `localmodels uninstall` stops and removes the gateway integration; settings, private job records, LM Studio logs, and the separately installed menu-bar app remain unless removed through their own commands.
+`install` starts the gateway at login, writes settings sized to the Mac, and adds the `localmodels` command. Use `localmodels use <model>` to load a configured chat model. An embedding-only host can serve embeddings without one. `localmodels check` verifies readiness with a request to an available model. `localmodels uninstall` removes the gateway integration; settings, private job records, LM Studio logs, and the separately installed menu-bar app remain.
 
 ## Use
 
