@@ -563,6 +563,37 @@ class Durable(unittest.TestCase):
             perform.assert_not_called()
         self.assertEqual(batches.status(folder), state)
 
+    def test_unbound_pinned_inference_requires_peer_link(self):
+        from localmodels import gateway, peers
+        local = gateway.Server(('127.0.0.1', 0), gateway.Door)
+        peer = gateway.LinkServer(('127.0.0.1', 0), gateway.Door)
+        peer.hosts = {f'127.0.0.1:{peer.server_port}'}
+        for server in (local, peer):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        token = Path(self.project, 'peer-token')
+        token.write_text('a' * 32); token.chmod(0o600)
+        headers = {'X-Run': 'reused', 'X-Project': 'test', 'X-Batch-Pin': '0' * 64,
+                   'X-Hub-From': 'old-front', 'X-Hub-Token': token.read_text()}
+        def post(server, path):
+            return llmshare.urlopen(batches.urllib.request.Request(f'http://127.0.0.1:{server.server_port}' + path,
+                                    data=b'{"model":"test/model","input":"hello"}', headers=headers), timeout=5)
+        with patch.object(peers, 'TOKEN_FILE', str(token)), patch.object(gateway, 'PORT', local.server_port), \
+             patch.object(gateway.Door, 'generate', autospec=True, side_effect=lambda door, *args: door._send(200, {})) as dispatch:
+            for routes in (batches.ROUTES, batches.DURABLE_ROUTES):
+                route = routes['/v1/embeddings']
+                with self.assertRaises(HTTPError) as legacy: post(local, route)
+                with legacy.exception as error:
+                    self.assertEqual(error.code, 503)
+                    self.assertTrue(batches.agent.transient(error)[0])
+                dispatch.assert_not_called()
+                with post(peer, route) as reply: self.assertEqual(reply.status, 200)
+                self.assertEqual(dispatch.call_args.args[0]._link, 'old-front')
+                dispatch.reset_mock()
+            with post(local, '/v1/embeddings') as reply: self.assertEqual(reply.status, 200)
+            dispatch.assert_called_once()
+
     def test_saved_agent_context_on_wire(self):
         from localmodels import gateway
         job = dict(label='one', prompt='answer')

@@ -854,6 +854,9 @@ class Door(http.server.BaseHTTPRequestHandler):
         if not re.fullmatch('[0-9a-f]{64}', value): return self._send(400, dict(error='a model fingerprint is required'))
         if route in batches.GENERATION_ROUTES.values() and not re.fullmatch('[0-9a-f]{32}', self.headers.get('X-Run-ID') or ''):
             return self._send(400, dict(error='generation-bound inference requires X-Run-ID'))
+        if not self._link and not self.headers.get('X-Run-ID'):
+            # Detached legacy runners must yield to recovery before their run names can be resolved again.
+            return self._send(503, dict(error='local pinned inference requires X-Run-ID'), retry_after=1)
         context = self.headers.get('X-Batch-Context')
         if context is not None:
             if not re.fullmatch('[1-9][0-9]{0,9}', context):
