@@ -686,16 +686,18 @@ def run(box, transport_only=False):
         code, body = runs_post({'run': 'survey', 'phases': [{'name': 'B', 'items': 3}, {'name': 'C', 'items': 2}]}, {'X-Project': 'local-models'})
         t('a plan declared: 200, and the plan as stored, its phases in order', code == 200 and [p['name'] for p in body['plan']['phases']] == ['B', 'C']
           and body['plan']['project'] == 'local-models', (code, body))
+        declared_at = body['plan']['since']
         code, body = runs_post({'run': 'survey', 'phases': [{'name': 'B', 'items': 'three'}]}, {'X-Project': 'local-models'})
         t('a plan the hub cannot take: 400 with the reason', code == 400 and 'whole number' in body.get('error', ''), (code, body))
         plan()
         code, r, h = ask(tag='phase', headers={'X-Run': 'survey', 'X-Phase': 'B', 'X-Phase-Total': '3', 'X-Phase-Done': '1'})
-        row_ = rows_logged()[0]
-        t('the phase headers are logged with the request', (row_.get('run'), row_.get('phase'), row_.get('phase_total'), row_.get('phase_done')) == ('survey', 'B', 3, 1), row_)
+        row_ = until(lambda: next((r for r in llmshare.recent_requests(5, 1) if r.get('run') == 'survey'), None), 10) or {}
+        t('the phase headers and exact request start are logged', code == 200 and declared_at <= row_.get('since', 0) <= row_.get('at', 0)
+          and (row_.get('phase'), row_.get('phase_total'), row_.get('phase_done')) == ('B', 3, 1), row_)
         got = json.loads(urllib.request.urlopen(url + '/hub/runs', timeout=10).read())
         mine = [g for g in got.get('runs', []) if g.get('name') == 'survey']
         t('GET /hub/runs: the run with its phases, B at work and C waiting', mine and [(p['name'], p['state']) for p in mine[0]['phases']] == [('B', 'running'), ('C', 'waiting')]
-          and mine[0]['total'] == 5, mine)
+          and (mine[0]['done'], mine[0]['total']) == (1, 5), mine)
 
         print('the door: maintenance, announced and on')
         from localmodels import maint

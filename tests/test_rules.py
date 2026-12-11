@@ -506,7 +506,8 @@ def test_embedding(box):
     L.SWAP_LOCK = os.path.join(box, 'swap-embed.lock'); crashes.MISS = 0.3
     erow = lambda: dict(id=E, key=E, state='IDLE', size='0.08 GB', context=2048, parallel=None, type='embedding')
     api, loads, unloads, fail = {'ids': {B: 65536, C2: 65536}}, [], [], {'n': 0}
-    L.loaded = lambda fresh=False, force=False: [erow() if i == E else row(i) for i in api['ids']]
+    L.loaded = lambda fresh=False, force=False: [erow() if i == E else dict(row(i, context=ctx), key=L.family(i))
+                                                 for i, ctx in api['ids'].items()]
     L.api_models = lambda timeout=3: dict(api['ids'])
     L.busy_slots, L.swap_blockers = (lambda: {}), (lambda ids: [])
     def fake_load(key, ident, context, parallel):
@@ -553,7 +554,7 @@ def test_embedding(box):
         from unittest.mock import patch
         with patch.object(models, 'unload', return_value=(False, 'busy')):
             code, words = models.use(O, context=8192)
-        t('a failed removal is reported even if the target is already loaded', code == 1 and B in words)
+        t('a failed removal is reported even if the target is already loaded', code == 1 and B in words, (code, words))
         with patch.object(models, 'ensure_server', return_value=False):
             code, words = models.use(O, context=8192)
         t('a swap cannot succeed if the server did not restart', code == 1 and 'server' in words)
@@ -1814,6 +1815,12 @@ def test_run_plans(box):
     fresh = runs.progress(b + c, now=now, plans=[renewed], costs=costs)['proj', 'survey']
     t('a redeclared run ignores earlier phase requests but retains historical phase costs',
       fresh['phases'][0]['tokens_per_item'] == costs['proj', 'B'] and fresh['phases'][0]['started'] is None)
+    boundary = now - 1.002
+    before = dict(rec(boundary + 0.004, 'B', 20, 30, 100, seconds=0.0), since=boundary - 0.0001)
+    after = dict(rec(boundary + 0.006, 'B', 1, 30, 100, seconds=0.01), since=boundary + 0.0001)
+    fresh = runs.progress([before, after], plans=[dict(p, since=boundary, updated=now)], now=now)['proj', 'survey']
+    t('requests straddling redeclaration use their recorded start, even when rounded durations put them on the other side',
+      fresh['phases'][0]['done'] == 1 and fresh['phases'][0]['started'] == after['since'], fresh['phases'][0])
     t('the cost of a phase from the records: tokens per item, by project and phase name', abs(costs.get(('proj', 'D'), 0) - 10_000) < 1, costs)
     g = runs.progress(b + c, now=now, plans=runs.plans(now=now), costs=costs)
     r = g.get(('proj', 'survey'), {})
