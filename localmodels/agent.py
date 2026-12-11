@@ -257,6 +257,31 @@ def json_from(text, kind=None, missing=None):
     return missing
 
 
+def _invalid_number(token):
+    raise ValueError(f'{token} is not a JSON number')
+
+
+def reply_json(message, finish, kind=None, missing=None, *, prose=False):
+    """Decode a whole structured answer; a bracket inside malformed JSON cannot start a second answer."""
+    if finish not in (None, 'stop') or not isinstance(message, dict): return missing
+    text = message.get('content')
+    if text is None or (isinstance(text, str) and not text.strip()): text = message.get('reasoning_content')
+    if not isinstance(text, str): return missing
+    text = text.strip()
+    if prose:
+        fence = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text, re.S)
+        if fence: text = fence[1]
+    try: value = json.loads(text, parse_constant=_invalid_number)
+    except ValueError:
+        first = re.search(r'[\[{]', text) if prose else None
+        if not first or not first.start(): return missing
+        try: value = json.loads(text[first.start():], parse_constant=_invalid_number)
+        except ValueError: return missing
+    if kind == 'object' and not isinstance(value, dict): return missing
+    if kind == 'array' and not isinstance(value, list): return missing
+    return value
+
+
 def _is(v, kind):
     if kind == 'integer': return (isinstance(v, int) or isinstance(v, float) and v.is_integer()) and not isinstance(v, bool)
     if kind == 'number': return isinstance(v, (int, float)) and not isinstance(v, bool)
@@ -535,8 +560,7 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                 except urllib.error.HTTPError as e:
                     last_err = (e.code, err_text(e)); modes.pop(0); continue
                 kind = schema.get('type') if isinstance(schema, dict) else None
-                obj = json_from(m.get('content'), kind, missing)              # LM Studio may put it in either
-                if obj is missing: obj = json_from(m.get('reasoning_content'), kind, missing)
+                obj = reply_json(m, m.get('_finish'), kind, missing, prose='response_format' not in body)
                 if obj is missing and m.get('_finish') == 'length' and not grown:             # cut off: once more with room,
                     roomier(answer_kind, n_out)                                               # and the next of its kind starts there
                     grown, tokens = True, 2 * n_out; usage['cut'] = usage.get('cut', 0) + 1; continue
@@ -555,6 +579,7 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                 big = re.search(r'context|token|length|exceed', body_, re.I) or usage['peak_prompt'] > 0.8 * ctx
                 out['error'] = (f"the conversation outgrew the model's {ctx:,}-token context (load it with more, or ask for less): {body_}" if big
                                 else f'HTTP {code_} from LM Studio on the answer as JSON: {body_}')
+            elif result is missing: out['error'] = 'incomplete or invalid structured answer'
         out.update(ok=bool(final) if job.get('schema') is None else result is not missing, answer=final, result=None if result is missing else result)
     except Deferred: raise
     except urllib.error.HTTPError as e:

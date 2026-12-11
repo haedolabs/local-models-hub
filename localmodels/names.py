@@ -149,6 +149,7 @@ def user(r):
     """A program using the models, for a screen: the project, script, step, batch and job as shown."""
     raw = r.get('project') or '?'
     out = dict(r, project=project(raw), app=label(raw, r.get('app')), step=step(raw, r.get('step')))
+    if 'runs' in r: out['runs'] = [label(raw, name) if name else None for name in r['runs']]
     if private(raw) or presenting(): out['title'] = None
     if isinstance(r.get('batch'), dict):
         b = dict(r['batch'], name=label(raw, r['batch'].get('name')), phase=label(raw, r['batch'].get('phase')))

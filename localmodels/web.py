@@ -270,16 +270,15 @@ def _history(minutes):
         p, since = names.project(f.get('project')), (f.get('since') or now) + (f.get('paused') or 0)
         if f.get('state') == 'answering':
             a0 = f.get('answering_since') or since
-            spread(since, a0, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+            spread(f.get('queued_since') or since, a0, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
             spread(a0, now, lambda i, s, p=p: answering[p].__setitem__(i, answering[p][i] + s)); live += 1
             if f.get('ep') == 'embeddings': continue    # no completion tokens
             k = rate.get(f.get('copy'))                 # its copy's measured rate (rates()): an estimate until it finishes
             if not k: unmeasured += 1; continue
             asked = f.get('answer') or 0                # its max_tokens: never counted past what it may write
             spread(a0, min(now, a0 + asked / k) if asked else now, lambda i, s, k=k: inflight.__setitem__(i, inflight[i] + s * k)); estimated += 1
-        else:
-            end = (f.get('paused_at') or since) if f.get('state') == 'paused' else now
-            spread(since, end, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
+        elif f.get('state') == 'queued':
+            spread(f.get('queued_since') or since, now, lambda i, s: waiting.__setitem__(i, waiting[i] + s))
     under_way = (now - (t0 + (n - 1) * step)) / step    # the last bucket has only begun: its average over the part elapsed,
     if 0 < under_way < 1:                               # so the right edge reads the present instead of dipping
         for xs in (*answering.values(), waiting, tokens, inflight): xs[-1] /= under_way

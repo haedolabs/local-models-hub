@@ -21,7 +21,7 @@ A heavy run is a timed run (timings.py): when its turn comes it says how long it
 the steps it had, and when it ends its time is kept. COMMAND gets LOCALMODELS_RUN (the label) and LOCALMODELS_RUN_ID,
 so the steps it names with `localmodels step` are kept under the run.
 """
-import json, os, signal, subprocess, sys, time
+import ctypes, json, os, signal, subprocess, sys, time
 
 from . import llmshare, timings
 
@@ -33,9 +33,21 @@ def _guard(): return llmshare.flocked(os.path.join(_dir(), 'owner.lock'))
 
 
 def _alive(pid):
-    try: os.kill(int(pid), 0); return True
-    except (ValueError, TypeError, ProcessLookupError): return False
-    except PermissionError: return True
+    return llmshare._alive(pid)
+
+
+def _owner_alive(pid, path):
+    if not _alive(pid): return False
+    from . import whois
+    if whois._proc:
+        # Darwin's PROC_PIDTBSDINFO includes process state and the start timeval.
+        info = ctypes.create_string_buffer(136)
+        if whois._proc.proc_pidinfo(int(pid), 3, 0, info, 136) == 136:
+            state = int.from_bytes(info.raw[4:8], 'little')
+            seconds = int.from_bytes(info.raw[120:128], 'little')
+            micros = int.from_bytes(info.raw[128:136], 'little')
+            return state != 5 and seconds * 10**9 + micros * 1000 <= os.stat(path).st_ctime_ns
+    return True
 
 
 def _read(path):
@@ -61,8 +73,9 @@ def holder():
 def _holder_locked():
     lock = _lock()
     if not os.path.isdir(lock): return ''
-    pid = _read(os.path.join(lock, 'pid'))
-    if pid and _alive(pid): return pid
+    path = os.path.join(lock, 'pid')
+    pid = _read(path)
+    if pid and _owner_alive(pid, path): return pid
     try: young = time.time() - os.stat(lock).st_mtime < 10
     except OSError: return ''
     if not pid and young: return 'starting'              # taken a moment ago, its pid not written yet
@@ -229,14 +242,34 @@ def words(v=None):
 def _bypass(): return os.environ.get('HEAVY') == 'off' or bool(os.environ.get('HEAVY_HELD'))
 
 
+# EOF means the wrapper died before publishing this process as the owner.
+_START = """\
+import os, signal, sys
+fd, nice = map(int, sys.argv[1:3])
+with os.fdopen(fd, 'rb') as gate:
+    if gate.read(1) != b'1': sys.exit(1)
+if nice:
+    try: os.setpriority(os.PRIO_PROCESS, 0, max(nice, os.getpriority(os.PRIO_PROCESS, 0)))
+    except OSError: pass
+for name in ('SIGPIPE', 'SIGXFZ', 'SIGXFSZ'):
+    if hasattr(signal, name): signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.execvp(sys.argv[3], sys.argv[3:])
+"""
+
+
 def run(cmd, name=None, nice=10):
     """Run cmd in its turn, with its estimate said first and its time kept after; its exit status. HEAVY_HELD or
     HEAVY=off run it at once, untimed."""
     if _bypass(): os.execvp(cmd[0], cmd)
-    what = name or ' '.join([os.path.basename(cmd[0])] + cmd[1:3])
+    what = name or os.path.basename(cmd[0])
     say = lambda s: print(s, file=sys.stderr, flush=True)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    signal.signal(signal.SIGHUP, lambda *_: sys.exit(129))
+    stop_signal = signal.SIGTERM
+    def stop(signum, frame):
+        nonlocal stop_signal
+        stop_signal = signum
+        sys.exit(128 + signum)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
     me, child = os.getpid(), None
     try:
         try: take(what, me)
@@ -251,25 +284,33 @@ def run(cmd, name=None, nice=10):
                     if _holder_locked() == str(me):
                         with open(os.path.join(_lock(), 'expect'), 'w') as f: f.write(f"{est['mid']:.1f}")
             except OSError: pass                              # the screens then show no estimate for this run
-        def lower():
-            try: os.setpriority(os.PRIO_PROCESS, 0, max(nice, os.getpriority(os.PRIO_PROCESS, 0)))
-            except OSError: pass
         began, load = time.time(), os.getloadavg()[0]
-        child = subprocess.Popen(cmd, env={**os.environ, 'HEAVY_HELD': '1', 'LOCALMODELS_RUN': what, 'LOCALMODELS_RUN_ID': rid},
-                                 preexec_fn=lower if nice else None)
+        reader, writer = os.pipe()
+        try:
+            child = subprocess.Popen([sys.executable, '-I', '-S', '-c', _START, str(reader), str(nice), *cmd],
+                                     pass_fds=(reader,), env={**os.environ, 'HEAVY_HELD': '1', 'LOCALMODELS_RUN': what,
+                                                              'LOCALMODELS_RUN_ID': rid})
+            with _guard():
+                if _holder_locked() != str(me): return 1
+                with open(os.path.join(_lock(), 'pid'), 'w') as f: f.write(str(child.pid))
+                os.write(writer, b'1')
+        finally:
+            os.close(reader)
+            os.close(writer)
         while True:
             try: code = child.wait(); break
             except KeyboardInterrupt: child.send_signal(signal.SIGINT)
         took, status = time.time() - began, 128 - code if code < 0 else code
         timings.record(what, took, status, run_id=rid, load=load)
         say(f'heavy: {what} done in {timings.clock(took)}' if code == 0 else f'heavy: {what} stopped with exit {status} after {timings.clock(took)}')
-        return code
+        return status
     finally:
         if child and child.poll() is None:
-            child.terminate()
+            child.send_signal(stop_signal)
             try: child.wait(10)
-            except subprocess.TimeoutExpired: child.kill()
-        release(me)
+            except subprocess.TimeoutExpired: child.kill(); child.wait()
+        with _guard():
+            if _holder_locked() == str(me): _rm_lock()
 
 
 USAGE = ('localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ... | heavy hold --for PID [--name WHAT] | '
@@ -303,7 +344,9 @@ def cmd(a):
     if verb in ('hold', 'release'):
         pid = opt('--for')
         if not (pid or '').isdigit(): print(USAGE, file=sys.stderr); return 2
-        if verb == 'release': return 0 if release(pid) else 1
+        if verb == 'release':
+            if os.environ.get('HEAVY_HELD'): return 0
+            return 0 if release(pid) else 1
         if _bypass(): return 0
         if not _alive(pid): print(f'heavy: no process {pid}', file=sys.stderr); return 1
         try: take(opt('--name') or f'process {pid}', pid)

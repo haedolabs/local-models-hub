@@ -584,27 +584,39 @@ def stalled():
             for c, v in sorted((_read(fresh=True).get('stalled') or {}).items())]
 
 
-def swapped(to):
+def swapped(to, wanted=()):
     """A swap (localmodels use) ends any wait to load a crashed model again: the person chose."""
     with _state() as st:
+        if set(wanted).intersection(st.get('stalled') or {}): return False
         for base in list((st.get('down') or {})):
-            if base != llmshare.family(to) and llmshare.embedding(base): continue   # kept loaded through a swap: its reload goes on
-            if base == llmshare.family(to): _record(dict(event='back', family=base, by='localmodels use'))
+            if base != llmshare.family(to) and (llmshare.embedding(base) or llmshare.embedding(to)): continue
+            if base == llmshare.family(to):
+                d = st['down'][base]
+                if wanted:
+                    d['models'] = [i for i in d.get('models') or () if i not in wanted]
+                    if d['models']: continue
+                _record(dict(event='back', family=base, by='localmodels use'))
             else: _record(dict(event='cancelled', family=base, why=f'superseded by a swap to {to}'))
             del st['down'][base]
-        st['stalled'] = {}                                   # a swap unloads and loads them all
+    return True
 
 
-def after_maintenance(rows):
+def after_maintenance(rows, switch_on=False):
     """Maintenance is over: what LM Studio wrote to its log meanwhile (a restart, unloads) is skipped, never read as
     crashes, and the keeper's picture starts from what is loaded now (a copy still loaded keeps its count)."""
     now = time.time()
     have = {r['id'] for r in rows}
     with _state() as st:
-        st['log'], st['logctx'] = {}, {}                     # the next look starts at the end of the log
+        st['log'], st['logctx'] = {}, {}
+        _new_lines(st)                                       # resume at the window's end, not at the next keeper pass
         seen = {i: dict(s, loaded=True) for i, s in (st.get('seen') or {}).items() if i in have}
+        if switch_on: st['down'] = {}
+        for recovery in (st.get('down') or {}).values():
+            for i in recovery.get('models') or ():
+                if i not in have and i in (st.get('seen') or {}):
+                    seen[i] = dict(st['seen'][i], loaded=False)
         for i in have: seen.setdefault(i, dict(loaded=True, since=now))
-        st['seen'], st['down'], st['missing'] = seen, {}, {}
+        st['seen'], st['missing'] = seen, {}
         st['stalled'] = {i: v for i, v in (st.get('stalled') or {}).items() if i in have}
 
 

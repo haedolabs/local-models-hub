@@ -26,11 +26,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import HOME, agent, llmshare, peers
+from . import HOME, agent, llmshare, peers, runs
 
 DB = 'batch.sqlite3'
 JOB_ID = re.compile(r'project-[0-9a-f]{32}/[0-9]{8}-[0-9]{6}-batch(?:-[0-9]+)?')
 ROUTES = {'/v1/embeddings': '/hub/infer/embedding', '/v1/chat/completions': '/hub/infer/chat'}
+DURABLE_ROUTES = {path: route.replace('/infer/', '/infer/v2/') for path, route in ROUTES.items()}
+INFERENCE_PATHS = {route: path for routes in (ROUTES, DURABLE_ROUTES) for path, route in routes.items()}
 MAX_PARALLEL = 64
 MAX_RUNNERS = 4                 # process/thread budgets across all projects, not a separate allowance for every batch
 MAX_RUNNER_THREADS = 64
@@ -59,7 +61,8 @@ def model_info(model, allowed):
         f = (p.get('families') or {}).get(model) or {}
         if p['name'] in allowed and p['state'] == 'up' and f.get('match') and p.get('batch_inference') == 1:
             value = pin(f.get('fingerprint'))
-            contexts = [int(c.get('context') or 32768) for c in f.get('copies') or [] if peers.usable_copy(c)]
+            contexts = [int(c.get('context') or 32768) for c in f.get('copies') or [] if peers.usable_copy(c)
+                        and ('fingerprint' not in c or pin(c['fingerprint']) == value)]
             if value and contexts: candidates.append((value, min(contexts)))
     if not candidates: raise ValueError(f'cannot pin {model}: need its loaded fingerprint here or on an approved batch-capable peer')
     fingerprint = candidates[0][0]
@@ -259,7 +262,10 @@ def _status(d, db):
     failed = counts.get(0, 0)
     if state == 'running' and not llmshare._flock_test(os.path.join(d, 'batch.lock')):
         state, reason = 'queued', 'waiting for the batch runner to restart'
+    elif state == 'paused': state, reason = 'queued', 'waiting for the batch runner to resume'
     elif state == 'queued': reason = 'waiting for the gateway to start the batch runner'
+    if state != 'completed' and paused(spec):
+        state, reason = 'paused', runs.PAUSED
     return dict(ok=True, job=spec['job'], project=spec['project'], of=spec['total'], done=counts.get(1, 0) + failed,
                 failed=failed, finished=state == 'completed', state=state, reason=reason, retry_at=wake or None,
                 model=spec['model'], pin=spec['pin'], peers=spec['peers'], dimensions=dimensions)
@@ -374,15 +380,32 @@ def retry(d):
             return n
 
 
+def run_name(spec):
+    return spec.get('run') or spec['job'].rsplit('/', 1)[-1]
+
+
+def paused(spec):
+    return runs.paused_for(llmshare.clean(spec['project'], 80), run_name(spec))
+
+
+class PauseDeferred(agent.Deferred):
+    def __init__(self):
+        super().__init__(runs.PAUSED, 1)
+
+
 def request(spec, path, body, headers):
     """Only the pinned inference routes accept these requests; an older gateway cannot silently reroute them."""
     headers = dict(headers, **{'Content-Type': 'application/json', 'X-Project': spec['project'], 'X-Kind': 'batch',
                                'X-Batch-Pin': spec['pin'], 'X-Batch-Peers': ','.join(spec['peers'])})
+    if not spec['endpoint']: headers['X-Batch-Context'] = spec['context']
     headers = {k: str(v).encode('latin1', 'replace').decode('latin1') for k, v in headers.items()}
-    req = urllib.request.Request(llmshare.HUB + ROUTES[path], data=json.dumps(body).encode(), headers=headers)
+    req = urllib.request.Request(llmshare.HUB + DURABLE_ROUTES[path], data=json.dumps(body).encode(), headers=headers)
     try:
         with llmshare.urlopen(req, timeout=3600) as reply: return json.load(reply)
     except urllib.error.HTTPError as e:
+        if e.code == 503 and e.headers and e.headers.get('X-Batch-Paused') == '1':
+            e.close()
+            raise PauseDeferred() from e
         again, wait, _ = agent.transient(e)
         if again or e.code in (404, 409):
             # Only fixed messages reach shared state. An upstream diagnostic may quote the request.
@@ -426,21 +449,25 @@ def api_item(spec, body, headers):
             raise ValueError('embedding dimensions differ from the request or between vectors')
         out['dimensions'] = sizes.pop()
     else:
-        msg = reply['choices'][0]['message']
+        choices = reply.get('choices')
+        if not isinstance(choices, list) or not choices or not all(isinstance(c, dict) and isinstance(c.get('message'), dict) for c in choices):
+            raise ValueError('incomplete chat completion')
         fmt = body.get('response_format') or {}
         if fmt.get('type') in ('json_object', 'json_schema'):
+            if len(choices) != body.get('n', 1): raise ValueError('incomplete set of structured choices')
             schema = {'type': 'object'} if fmt['type'] == 'json_object' else fmt['json_schema']['schema']
             kind = schema.get('type') if isinstance(schema, dict) else None
             missing = object()
-            obj = agent.json_from(msg.get('content'), kind, missing)
-            if obj is missing: obj = agent.json_from(msg.get('reasoning_content'), kind, missing)
-            if obj is missing or not agent.valid(obj, schema): raise ValueError('answer did not match the requested JSON format')
-            out['result'] = obj
+            for choice in choices:
+                if choice.get('finish_reason') == 'length': raise ValueError('structured answer reached its output token limit')
+                obj = agent.reply_json(choice['message'], choice.get('finish_reason'), kind, missing)
+                if obj is missing or not agent.valid(obj, schema): raise ValueError('incomplete or invalid structured answer')
+                out.setdefault('result', obj)
     return out
 
 
 def perform(spec, task, progress):
-    headers = agent.phase_headers(spec['run'] or spec['job'].split('/')[-1], spec['phase'], spec['total'], progress)
+    headers = agent.phase_headers(run_name(spec), spec['phase'], spec['total'], progress)
     if spec['endpoint']: return api_item(spec, task['body'], headers)
     files = agent.Files([spec['root']], where=f"the {spec['project']} project's folder")
     if spec['read_files'] and files.base != spec['root']: raise agent.Deferred('waiting for the original project folder', 30)
@@ -462,13 +489,14 @@ def execute_items(db, d, spec):
     pending, last, delay = {}, 0, None
     with cf.ThreadPoolExecutor(max_workers=spec['parallel']) as pool:
         while True:
+            if not delay and done < spec['total'] and paused(spec): delay = PauseDeferred()
             if not delay:
                 for seq, data in db.execute('SELECT seq,task FROM item WHERE ok IS NULL AND seq>? ORDER BY seq LIMIT ?',
                                             (last, spec['parallel'] - len(pending))).fetchall():
                     task = json.loads(data)
                     pending[pool.submit(perform, spec, task, done)] = (seq, task)
                     last = seq
-            if not pending: return delay
+            if not pending: return None if done == spec['total'] else delay
             ready, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
             exports = []
             with db:
@@ -476,7 +504,10 @@ def execute_items(db, d, spec):
                     seq, task = pending.pop(fut)
                     try: r = fut.result()
                     except agent.Deferred as e:
-                        if delay is None or e.seconds > delay.seconds: delay = e
+                        if delay is None or isinstance(delay, PauseDeferred):
+                            delay = e
+                        elif not isinstance(e, PauseDeferred) and e.seconds > delay.seconds:
+                            delay = e
                         continue
                     except Exception as e:                   # not recorded: the private item outcome carries the exception
                         r = dict(ok=False, error=str(e) or type(e).__name__)
@@ -519,7 +550,7 @@ def run(d):
                 if not spec['endpoint'] and not Path(d, 'summary.json').exists(): agent_files(db, d, spec)
                 dequeue(d)
                 return 0
-            if wake > time.time(): return 0
+            if wake > time.time() or paused(spec): return 0
             llmshare._write(os.path.join(d, 'runner.json'), dict(pid=os.getpid(), started=time.time()))
             if state == 'queued' and not spec['endpoint'] and spec['total'] > 1:
                 llmshare.hub_post('/hub/recycle', dict(model=spec['model']))
@@ -536,7 +567,8 @@ def run(d):
                 with llmshare.lease(spec['project'], [spec['model']], 'batch'):
                     delay = execute_items(db, d, spec)
             if delay:
-                with db: db.execute("UPDATE run SET state='waiting',reason=?,wake=?", (str(delay), time.time() + delay.seconds))
+                state, wake = ('paused', 0) if isinstance(delay, PauseDeferred) else ('waiting', time.time() + delay.seconds)
+                with db: db.execute("UPDATE run SET state=?,reason=?,wake=?", (state, str(delay), wake))
                 return 0
             if not spec['endpoint']: agent_files(db, d, spec)
             with db: db.execute("UPDATE run SET state='completed',reason=NULL,wake=0")
@@ -613,9 +645,9 @@ def recover(stop=None):
             try:
                 if d in active: continue
                 with database(d) as db:
-                    wake, raw = db.execute('SELECT wake,spec FROM run').fetchone()
+                    wake, raw, state = db.execute('SELECT wake,spec,state FROM run').fetchone()
                     spec = json.loads(raw)
-                if wake > time.time(): continue
+                if wake > time.time() or state != 'completed' and paused(spec): continue
                 parallel = max(1, min(MAX_PARALLEL, int(spec.get('parallel') or 1)))
                 if used + parallel > MAX_RUNNER_THREADS: continue
                 # The reservation is visible across handoff even before the child opens its database.

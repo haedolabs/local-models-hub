@@ -25,7 +25,7 @@ with peers=True: nothing is loaded, reloaded or started here, every instance is 
 finish), while the gateway keeps admitting requests and sends every one to its peers' slots; a request no peer can take
 gets 503 with Retry-After. refusing() is what the gateway reads: maintenance that is on, or switched off without peers.
 """
-import json, os, re, time
+import contextlib, json, os, re, time
 
 from . import llmshare
 
@@ -187,13 +187,19 @@ def freeze(families):
         if rec and 'before' not in rec: _write(dict(rec, before=sorted(set(families))), locked=True)
 
 
-def end():
-    """End under the freeze/begin transaction lock, so no paused keeper can recreate the window afterwards."""
+@contextlib.contextmanager
+def ending():
+    """Hold this window active until reconciliation finishes, serializing its end with freeze, begin, and announce."""
     with llmshare.flocked(FILE + '.lock'):
         rec = _raw()
-        try: os.remove(FILE)
-        except OSError: pass
-        _cache['mtime'] = None
+        yield rec
+        if rec:
+            os.remove(FILE)
+            _cache['mtime'] = None
+
+
+def end():
+    with ending() as rec:
         return rec
 
 

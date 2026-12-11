@@ -33,7 +33,7 @@ on. LM Link (LM Studio's own linking) is not used: llmshare leaves its rows (dev
 """
 import collections, errno, hashlib, hmac, http.client, ipaddress, json, os, re, secrets, shlex, socket, subprocess, threading, time, urllib.parse
 
-from . import VERSION, errors, llmshare, maint
+from . import VERSION, errors, llmshare, maint, ownership
 
 TOKEN_FILE = STATE = EVENTS = None   # peer-token (the same on every Mac of the set; mode 0600), link.json (the front's look at
                                      # its peers) and link-events.jsonl (each change of a peer's state: time, peer, from, to, why)
@@ -542,10 +542,14 @@ def capacity_for(fam, front):
     (its own programs', other fronts'). fam: the family as report() gives it."""
     try:
         slots, busy = int(fam.get('slots') or 0), int(fam.get('busy') or 0)
-        # Older hubs have only the all-instances count. Current hubs distinguish requests on the usable copies whose
-        # slots/busy totals feed this calculation from requests merely finishing on a draining or down copy.
-        counts = fam.get('answering_usable') if isinstance(fam.get('answering_usable'), dict) else fam.get('answering')
-        mine = int((counts or {}).get(front) or 0)
+        if slots <= 0: return 0
+        mine = max(0, int((fam.get('answering') or {}).get(front) or 0))
+        usable = fam.get('answering_usable')
+        # Counted locks include requests finishing on unavailable copies. They occupy none of the reported slots.
+        if isinstance(usable, dict):
+            on_usable = min(mine, max(0, int(usable.get(front) or 0)))
+            finishing_elsewhere = mine - on_usable
+            return finishing_elsewhere + max(0, slots - max(0, busy - on_usable))
     except (AttributeError, TypeError, ValueError): return 0
     return max(0, slots - max(0, busy - mine))
 
@@ -572,12 +576,13 @@ def report(front=None):
         b = admission.budget(r['id'])
         copy = dict(id=r['id'], parallel=r.get('parallel') or 1, context=r.get('context'), state=r['state'], busy=n,
                     down=down, draining=r['id'] in draining, stalled=r['id'] in stalled, ctx=loads.get(r['id'], 0), budget=b)
+        copy['fingerprint'] = fingerprint(r)
         f['copies'].append(copy)
         if usable_copy(copy):
             usable_ids[base].add(r['id'])
             f['slots'] += max(1, r.get('parallel') or 1); f['busy'] += n
             f['ctx']['budget'] += b; f['ctx']['load'] += loads.get(r['id'], 0)
-        if f['fingerprint'] is None or r['id'] == base: f['fingerprint'] = fingerprint(r)
+        if f['fingerprint'] is None or r['id'] == base: f['fingerprint'] = copy['fingerprint']
     for m in marks:
         if m.get('state') != 'answering': continue
         f = fams.get(llmshare.family(m.get('copy') or m.get('model')))
@@ -608,9 +613,9 @@ def report(front=None):
     mem = dict(used=round(sample['used'], 1), total=round(sample['total'], 1), at=sample['at']) if sample else None
     try: chip = {k: v for k, v in dash.every('soc', 2, dash.soc).items() if k != 'cpu'}   # the front shows this host's chip at work
     except Exception as e: chip = None; errors.record('peer report: soc', e)
-    return dict(hub='local-models', version=VERSION, batch_inference=1, ensure_embeddings=1, name=me(), time=round(time.time(), 1), maintenance=maint.view(), switching=maint.switching(),
+    return dict(hub='local-models', version=VERSION, batch_inference=1, batch_context=1, ensure_embeddings=1, name=me(), time=round(time.time(), 1), maintenance=maint.view(), switching=maint.switching(),
                 listing_ok=llmshare.read_ok(), families={b: dict(f, answering=dict(f['answering']), holders=dict(f['holders'])) for b, f in fams.items()},
-                keeper=keeper, memory=mem, soc=chip, cpu=cpu)
+                conversation_host=ownership.host(), keeper=keeper, memory=mem, soc=chip, cpu=cpu)
 
 
 # ---------------------------------------------------------------- the front's side: the link
@@ -810,6 +815,13 @@ class Link:
             return [cid(fam, n) for n in self.order if n in self.peers and n not in skip and self.peers[n].state == 'up'
                     and self.peers[n].match.get(fam, (False,))[0] and (self.peers[n].cap.get(fam, 0) > 0 or full and self.peers[n].first.get(fam, 0) > 0)]
 
+    def conversation_host(self, copy):
+        _, name = split(copy)
+        with self.lock:
+            p = self.peers.get(name)
+            host = (p.report or {}).get('conversation_host') if p else None
+            return host if isinstance(host, str) and re.fullmatch('[0-9a-f]{64}', host) else None
+
     def up(self, c):
         """Whether the peer of a copy is up at the last look (a request it refused for want of a slot or room leaves it up)."""
         _, name = split(c)
@@ -818,13 +830,18 @@ class Link:
             p = self.peers.get(name)
             return bool(p and p.state == 'up')
 
-    def batch_fingerprint(self, copy):
+    def batch_fingerprint(self, copy, context=0):
         family, name = split(copy)
         with self.lock:
             p = self.peers.get(name)
             report = (p.report or {}) if p else {}
-            if report.get('batch_inference') == 1:
-                return ((report.get('families') or {}).get(family) or {}).get('fingerprint')
+            if report.get('batch_inference') != 1: return None
+            f = (report.get('families') or {}).get(family) or {}
+            fingerprint = f.get('fingerprint')
+            if context and (report.get('batch_context') != 1 or not any(
+                    usable_copy(c) and c.get('fingerprint') == fingerprint and (c.get('context') or 0) >= context
+                    for c in f.get('copies') or [])): return None
+            return fingerprint
 
     def take(self, c):
         """Hold one of a peer's slots for a request (llmshare.slot_any calls it): never more than the peer offers this
@@ -896,7 +913,7 @@ class Link:
                 p = self.peers.get(name)
                 if not p: return
                 if code in (0, 401, 403) or mh.startswith('on'): p.cap = {}
-                else: p.cap[fam] = max(0, llmshare.Counted(name, fam).held() - 1)     # the exact count, never the cached one
+                else: p.cap[fam] = min(p.cap.get(fam, 0), max(0, llmshare.Counted(name, fam).held() - 1))
             llmshare.nudge('peer-poller'); return
         with self.lock:
             p = self.peers.get(name)
@@ -908,11 +925,12 @@ class Link:
                 p.next_at = time.time() + POLL
             elif code == 0: self._down(p, words)
             else:                                        # it could not take it now: nothing more until the next look
-                p.cap[fam] = max(0, llmshare.Counted(name, fam).held() - 1)   # the requests there now (exact), this one included, less one
+                p.cap[fam] = min(p.cap.get(fam, 0), max(0, llmshare.Counted(name, fam).held() - 1))
                 p.next_at = 0.0
-                p.strikes = [t for t in p.strikes if t > time.time() - STRIKE_WINDOW] + [time.time()]
-                if len(p.strikes) >= STRIKES:            # its look is fine but its requests fail: back off as if it were down
-                    p.strikes = []; self._down(p, f'{STRIKES} request failures within {STRIKE_WINDOW} s ({words or code})')
+                if not (code in (429, 503) and hd.get('x-hub-admission') == 'capacity'):
+                    p.strikes = [t for t in p.strikes if t > time.time() - STRIKE_WINDOW] + [time.time()]
+                    if len(p.strikes) >= STRIKES:
+                        p.strikes = []; self._down(p, f'{STRIKES} request failures within {STRIKE_WINDOW} s ({words or code})')
         self._changed(p, was)
         self.write(); WAKE.set()
 
@@ -952,8 +970,8 @@ class Link:
                          route_words=route_words(p.route[0], {p.route[0]: p.route[1]} if p.route[1] else {}) if p.route[0] else None,
                          address_words=address_words(p.host), next_at=round(p.next_at, 1), fails=p.fails, since=round(p.since, 1), families=fams,
                          maintenance=rep.get('maintenance'), switching=rep.get('switching') if p.state in ('up', 'maintenance') else None, off=bool((rep.get('maintenance') or {}).get('off')) if p.state == 'maintenance' else False,
-                          keeper=rep.get('keeper'), version=rep.get('version'), batch_inference=rep.get('batch_inference'), their_name=rep.get('name'),
-                          embedding_note=p.embedding_note,
+                          keeper=rep.get('keeper'), version=rep.get('version'), batch_inference=rep.get('batch_inference'), batch_context=rep.get('batch_context'), their_name=rep.get('name'),
+                           conversation_host=rep.get('conversation_host'), embedding_note=p.embedding_note,
                          memory=rep.get('memory') if p.state in ('up', 'maintenance') else None,
                          cpu=rep.get('cpu') if p.state in ('up', 'maintenance') and isinstance(rep.get('cpu'), dict) else None,
                          soc=rep.get('soc') if p.state in ('up', 'maintenance') else None)

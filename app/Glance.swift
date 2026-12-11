@@ -302,7 +302,14 @@ func hubGlance(_ snap: [String: Any], now: Double) -> Glance {
     let refusing = str(mt?["phase"]) == "on" && !peersOnly          // every request gets 503: no slot anywhere takes one
 
     // this Mac's slots
-    let fams = list(dict(snap["lmstudio"])["families"]).filter { str($0["kind"]) != "embedding" }
+    let families = list(dict(snap["lmstudio"])["families"])
+    let fams = families.filter { str($0["kind"]) != "embedding" }
+    let localEmbedding = !off && !refusing && families.contains {
+        str($0["kind"]) == "embedding" && list($0["copies"]).contains {
+            str($0["state"]) != "LOADING" && $0["down"] as? Bool != true && $0["stalled"] as? Bool != true && str($0["recycling"]).isEmpty
+        }
+    }
+    var embeddingReady = localEmbedding
     let localBusy = off || refusing ? 0 : fams.reduce(0) { $0 + int($1["busy"]) }
     let localSlots = off || refusing ? 0 : fams.reduce(0) { $0 + int($1["at_once"]) }
     var busy = localBusy, slots = localSlots
@@ -312,7 +319,7 @@ func hubGlance(_ snap: [String: Any], now: Double) -> Glance {
     let here = peersOnly ? "This Mac — local models off since \(clockText(num(mt?["start"]) ?? now)); requests go to peers"
         : off ? "This Mac — local models switched off since \(clockText(num(mt?["start"]) ?? now))"
         : inMaintenance ? "This Mac — in maintenance" + (mt?["end"] is NSNumber ? " until \(clockText(num(mt?["end"])!))" : "")
-        : localSlots > 0 ? "This Mac — \(localBusy)/\(localSlots) active" : "This Mac — no instance loaded"
+        : localSlots > 0 ? "This Mac — \(localBusy)/\(localSlots) active" : localEmbedding ? "This Mac — embeddings only" : "This Mac — no instance ready"
     hosts.append(Line(title: here, separatorBefore: true))
     if !inMaintenance { hosts.append(Line(title: off ? "Turn local models on" : "Turn local models off", action: .local(on: off))) }
 
@@ -320,16 +327,23 @@ func hubGlance(_ snap: [String: Any], now: Double) -> Glance {
     for p in list(snap["peers"]) {
         let name = str(p["name"]), state = str(p["state"]), pOff = (p["off"] as? Bool) ?? false
         var b = 0, s = 0
+        var peerEmbedding = false
         for (_, f) in dict(p["families"]) {
             let f = dict(f)
             if (f["match"] as? Bool) == true && str(f["kind"]) != "embedding" { b += int(f["busy"]); s += int(f["slots"]) }
+            if (f["match"] as? Bool) == true && str(f["kind"]) == "embedding" && int(f["slots"]) > 0 { peerEmbedding = true }
+        }
+        let switchOn = dict(p["switching"])
+        if str(switchOn["phase"]) == "done" && switchOn["ok"] as? Bool == false {
+            alerts.append("\(name): switch-on failed: \(str(switchOn["words"]))")
         }
         let since = num(p["since"])
         var title: String, action = Action.none
         switch state {
         case "up":
             if !refusing { busy += b; slots += s }
-            title = s > 0 ? "\(name) — \(b)/\(s) active" : "\(name) — no matching instance loaded"
+            if !refusing && peerEmbedding { embeddingReady = true }
+            title = s > 0 ? "\(name) — \(b)/\(s) active" : peerEmbedding ? "\(name) — embeddings only" : "\(name) — no matching instance loaded"
             action = .peer(name: name, on: false)
         case "maintenance" where pOff:
             title = "\(name) — local models switched off"; action = .peer(name: name, on: true)
@@ -369,13 +383,19 @@ func hubGlance(_ snap: [String: Any], now: Double) -> Glance {
     if let w = snap["settings_error"] as? String, !w.isEmpty { alerts.append("Settings file not taken: \(w)") }
     if let w = snap["write_problem"] as? String, !w.isEmpty { alerts.append("Records not written: \(w)") }
 
-    g.icon = slots > 0 ? .serving : .idle
+    g.icon = slots > 0 || embeddingReady ? .serving : .idle
     g.attention = !alerts.isEmpty
     g.summary = slots > 0 ? "\(busy) of \(slots) slots active" + (peersOnly ? " on peers" : "") + (queued > 0 ? " · \(queued) queued" : "")
-        : peersOnly ? "local models off; no peer reachable" : off ? "local models switched off" : inMaintenance ? "in maintenance" : "no instance loaded"
+        : embeddingReady ? "embeddings ready; no chat slots" : peersOnly ? "local models off; no peer reachable" : off ? "local models switched off" : inMaintenance ? "in maintenance" : "no instance ready"
+    var waits: [Line] = []
+    for user in list(snap["users"]) {
+        let reasons = Set(list(user["blockers"]).map { str($0["reason"]) }).sorted()
+        if !reasons.isEmpty { waits.append(Line(title: "\(str(user["project"])): \(reasons.joined(separator: "; "))", action: .openDashboard)) }
+    }
     g.lines = [Line(title: g.summary.prefix(1).uppercased() + g.summary.dropFirst())]
         + heavyLines(snap["heavy"])
         + alerts.map { Line(title: $0, action: .openDashboard) }
+        + waits
         + hosts
     return g
 }

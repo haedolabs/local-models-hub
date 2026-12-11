@@ -149,6 +149,13 @@ def supervisor_digest(root):
     return digest(root, [os.path.join('localmodels', 'supervisor.py'), os.path.join('bin', 'localmodels')])
 
 
+def worker_settings(env):
+    """Fingerprint the worker settings managed by the LaunchAgent without recording their values."""
+    keys = ('PATH', 'LOCALMODELS_PY', 'LOCALMODELS_PORT', 'LMSTUDIO_URL', 'LMSTUDIO_LOGS',
+            'LOCALMODELS_STATE', 'LMS', 'OPENCODE_DB', 'XDG_DATA_HOME')
+    return hashlib.sha256(json.dumps([env.get(k) for k in keys]).encode()).hexdigest()
+
+
 def release_info(d):
     """A release folder's RELEASE.json: {digest, version, state_protocol, channel, supervisor, built}, or None."""
     try: r = json.load(open(os.path.join(d, 'RELEASE.json')))
@@ -227,14 +234,15 @@ class Worker:
         self.role, self.conn, self.ready, self.accepting, self.keys = 'warming', None, False, False, []
         self.started, self.progress_at, self.progress, self.failed = now(), now(), {}, None
         self.warm_cpu = cpu_ticks()
-        self.go_at, self.drain_at, self.listing, self.internal0 = None, None, None, None
+        self.go_at, self.drain_at, self.listing, self.settings = None, None, None, None
         self.protocol = None                 # the shared-state protocol it said in its hello (a deploy compares with it)
         self.idle_handoff = False
         self.saturated, self.go_cpu = None, None   # its self-test ran out of time on a saturated CPU (the busy fraction); the CPU at go
 
     def view(self):
         return dict(pid=self.pid, gen=self.gen, release=os.path.basename(self.release or '') or None, role=self.role, accepting=self.accepting,
-                    started=round(self.started, 1), adopted=self.proc is None, **{k: self.progress.get(k) for k in ('open', 'queued', 'answering', 'oldest', 'roles')})
+                    started=round(self.started, 1), adopted=self.proc is None, settings=self.settings,
+                    **{k: self.progress.get(k) for k in ('open', 'queued', 'answering', 'oldest', 'roles')})
 
 
 class Supervisor:
@@ -452,8 +460,13 @@ class Supervisor:
         elif op == 'progress':
             w.progress, w.progress_at = dict(m), now()
             w.wedged_at = None                           # a live progress message proves the control loop recovered
-            if w.internal0 is None and w.role == 'serving': w.internal0 = int(m.get('internal') or 0)
-        elif op == 'draining': w.role, w.accepting = 'draining', False
+            self.probation_progress(w)
+        elif op == 'draining':
+            if 'internal' in m:
+                w.progress['internal'] = m['internal']
+                self.probation_progress(w)
+            w.role, w.accepting = 'draining', False
+            self.save()
         elif op == 'bye': w.role = 'gone'
         elif op == 'drop':
             k = m.get('key')
@@ -470,6 +483,7 @@ class Supervisor:
             w = self.workers[pid] = Worker(pid, gen_of(m.get('gen')), self.release_dir(m['release']) if m.get('release') else None, None)
             w.role, w.accepting, w.keys = m.get('role') or 'serving', bool(m.get('accepting')), list(m.get('keys') or [])
             w.protocol = m.get('state_protocol')
+            w.settings = m.get('settings')
             w.idle_handoff = m.get('idle_handoff') is True
             log(f"gen {w.gen} (pid {pid}, release {m.get('release') or '?'}) adopted ({w.role})")
             missing = [k for k in w.keys if k not in self.listeners]
@@ -479,6 +493,7 @@ class Supervisor:
             self.save()
             return
         w.conn = c
+        w.settings = m.get('settings')
         w.idle_handoff = m.get('idle_handoff') is True
         if m.get('state_protocol') is not None: w.protocol = m.get('state_protocol')
         self.send(w, 'welcome', supervisor=os.getpid(), run=self.run)
@@ -673,6 +688,8 @@ class Supervisor:
             if dp['why'] == 'rollback': self.state['probation'] = None
             elif name != self.state.get('current'):
                 self.state['probation'] = dict(release=name, until=now() + PROBATION, pid=b.pid)
+            elif self.state.get('probation'):
+                self.state['probation']['pid'] = b.pid
             self.state['current'] = name
             took = now() - dp['started']
             msg = f"gen {b.gen} (pid {b.pid}, release {name}) serving after {took:.1f} s" + ''.join(
@@ -692,7 +709,8 @@ class Supervisor:
         if why_ in ('replace', 'start', 'fail-open retry') and not self.serving():   # nothing serves: the next try waits (BACKOFF)
             self.replace_fails += 1
             self.replace_at = now() + BACKOFF[min(self.replace_fails, len(BACKOFF) - 1)]
-        if saturated is None and not abort and why_ != 'rollback' and name not in (self.state.get('bad') or []) and (why_ != 'replace' or self.replace_fails >= 3):
+        still_serving = any(os.path.basename(w.release or '') == name and w is not b for w in self.serving())
+        if not still_serving and saturated is None and not abort and why_ != 'rollback' and name not in (self.state.get('bad') or []) and (why_ != 'replace' or self.replace_fails >= 3):
             self.state.setdefault('bad', []).append(name)
         tail = ''
         if b and b.proc is not None and b.proc.poll() is not None: tail = f' (exit status {b.proc.returncode})'
@@ -779,9 +797,28 @@ class Supervisor:
     def fail_probation(self, release, why):
         if release not in self.state['bad']: self.state['bad'].append(release)
         self.state['probation'] = None
+        if self.deploy and os.path.basename(self.deploy['release']) == release and self.deploy['why'] != 'rollback':
+            w = self.deploy.get('worker')
+            if w and w.role == 'warming': self.abort(w)
+            self.finish(False, f'release {release} failed probation: {why}')
         self.replace_at = now()
         self.save()
         _error('probation', words=f"release {release}: {why}; last good release: {self.state.get('last_good')}")
+
+    def probation_progress(self, w):
+        """Workers report process-lifetime totals. Keep each generation's high-water mark across reconnects."""
+        prob = self.state.get('probation')
+        if not prob or w.role != 'serving' or os.path.basename(w.release or '') != prob['release'] or 'internal' not in w.progress: return
+        key = f'{w.gen}:{w.pid}'
+        counts = prob.setdefault('internal', {})
+        if w is max(self.serving(), key=lambda worker: worker.gen) and prob.get('pid') != w.pid:
+            prob['pid'] = w.pid
+            self.save()
+        count = int(w.progress['internal'])
+        if count <= counts.get(key, 0): return
+        counts[key] = count
+        if sum(counts.values()) >= 3: self.fail_probation(prob['release'], 'three internal errors')
+        else: self.save()
 
     def pending_rollback(self):
         """A failed current release stays current until its replacement accepts. This also survives a supervisor restart."""
@@ -814,7 +851,7 @@ class Supervisor:
         if not expected and w.role == 'serving':
             self.exits = [t for t in self.exits if now() - t < 600] + [now()]
             prob = self.state.get('probation')
-            if prob and prob.get('pid') == w.pid and now() < prob['until']:
+            if prob and os.path.basename(w.release or '') == prob['release'] and not w.drain_at:
                 self.fail_probation(prob['release'], 'worker exited on probation')
             self.replace_at = now() + BACKOFF[min(len(self.exits) - 1, len(BACKOFF) - 1)]
         self.save()
@@ -844,10 +881,12 @@ class Supervisor:
             if w.proc is None and w.conn is None and not self.running(w): self.gone(w, None)
         prob = self.state.get('probation')
         if prob:
-            b = self.workers.get(prob.get('pid'))
-            if b and b.internal0 is not None and int(b.progress.get('internal') or 0) - b.internal0 >= 3:
-                self.fail_probation(prob['release'], 'three internal errors')
-            elif t > prob['until']:                          # served its whole probation: good, whatever marked it bad before
+            b = max(self.serving(), key=lambda w: w.gen, default=None)
+            if b: self.probation_progress(b)
+            if self.state['probation'] and t > prob['until'] and not self.deploy and b and b.conn and b.accepting and not b.drain_at \
+                    and os.path.basename(b.release or '') == self.state['current'] == prob['release'] \
+                    and 'internal' in b.progress and b.progress_at >= prob['until'] and t - b.progress_at < WEDGED \
+                    and not getattr(b, 'wedged_at', None) and self.running(b):
                 self.state['last_good'], self.state['probation'] = prob['release'], None
                 if prob['release'] in (self.state.get('bad') or []):
                     self.state['bad'] = [x for x in self.state['bad'] if x != prob['release']]
@@ -899,6 +938,7 @@ class Supervisor:
 
     def view(self):
         return dict(pid=os.getpid(), started=round(self.started, 1), run=self.run, digest=self.digest(), code_dir=HERE, sock=self.path, port=PORT,
+                    settings=worker_settings(os.environ),
                     listeners={k: dict(addr=self.meta.get(k, {}).get('addr'), link=bool(self.meta.get(k, {}).get('link'))) for k in self.listeners},
                     v6_error=self.v6_error, workers=[w.view() for w in sorted(self.workers.values(), key=lambda w: w.gen or 0)],
                     deploy=dict(release=os.path.basename(self.deploy['release']), state=self.deploy['state']) if self.deploy else None, rollback=self.pending_rollback(),

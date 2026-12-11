@@ -43,6 +43,7 @@ The rules every project follows:
   python3 llmshare.py          what is using LM Studio now: models, runs by project, requests running, the last week
 """
 import contextlib, fcntl, glob, itertools, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request
+from pathlib import Path
 
 STATE_PROTOCOL = 2     # slot and family-swap locks; the names and fields of marks, leases, registry rows, roles,
                        # peer slots and listing.json; keeper.json keys; link.json. Gateways of two protocols never serve at once.
@@ -77,7 +78,7 @@ def use_state(root):
     old = SHARED
     _paths(root)
     for fn in _on_state: fn(root)
-    _live.clear(); _gw.update(at=0.0, rows=[]); _fq.update(at=0.0, rows=[]); _listing.update(checked=0.0, mtime=None)
+    _live.clear(); _gw.update(at=0.0, rows=[]); _listing.update(checked=0.0, mtime=None)
     return old
 
 
@@ -99,7 +100,6 @@ _q, _q_lock, _seq = {}, threading.Lock(), itertools.count()   # this process's w
 MARK_STALE = 300                                         # seconds: a registered gateway touches its marks every BEAT; untouched this long, one is dead
 _live = {}                                               # pid -> (checked at, True/False/None): gateway_live, cached 1 s
 _gw = {'at': 0.0, 'rows': []}                            # live_gateways(), cached 1 s
-_fq = {'at': 0.0, 'rows': []}                            # other gateways' queued marks, read at most every 0.25 s
 _listing = {'checked': 0.0, 'mtime': None}               # listing.json, looked at (a stat) at most every second
 
 
@@ -942,6 +942,10 @@ def load_here(copies=None):
     return out
 
 
+class SlotTimeout(TimeoutError):
+    """No slot with sufficient context became available before the queue deadline."""
+
+
 @contextlib.contextmanager
 def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, fits=None, waiting=None, cancelled=None, ticket=None):
     """Hold one prediction slot on the first of these models that has one free: a model's copies, in order, so the first
@@ -973,19 +977,22 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
                 room = [m for m in cands if fits(m, loads.get(m, 0), need)]    # a first look; the take checks again under the copy's mutex
             reserve = fits is not None and time.time() - t0 >= RESERVE
             want = cands if reserve or fits is None else room                    # the copies it holds its place on
-            if publish is not None and want != shown:
-                shown = want
-                try: publish(want, until)
-                except Exception as e: _error('slot_any: publish the queued mark', e)
-            with _q_lock:
+            # Publishing a ticket and checking earlier tickets through the slot grant share one order across workers.
+            grant = flocked(os.path.join(RUN, 'queue.lock')) if publish is not None else contextlib.nullcontext()
+            with grant, _q_lock:
+                if publish is not None and want != shown:
+                    publish(want, until)
+                    shown = want
                 _q[ticket] = want
                 ahead = {m for t, ms in _q.items() if t < ticket for m in ms}
-            if publish is not None: ahead |= _ahead_elsewhere(ticket)
-            mine = [m for m in room if m not in ahead]
-            if mine:                                         # the check again with the take: no other waiter, in any gateway, takes the room meanwhile
-                held, got = _take(mine) if fits is None else _take_fitting(mine, need, fits)
-                if held is not None and need:
-                    with _load_lock: _load[got] = _load.get(got, 0) + need
+                mine = [m for m in room if m not in ahead]
+                if mine and publish is not None:
+                    earlier = _ahead_elsewhere(ticket)
+                    mine = [m for m in mine if m not in earlier]
+                if mine:
+                    held, got = _take(mine) if fits is None else _take_fitting(mine, need, fits)
+                    if held is not None and need:
+                        with _load_lock: _load[got] = _load.get(got, 0) + need
             if held is None:
                 unfit = tuple(m for m in cands if m not in room)
                 if waiting and unfit != said:
@@ -994,7 +1001,7 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
                     except Exception as e: _error('slot_any: waiting', e)
                 if time.time() - t0 > wait:
                     _note('slot timeout', family(cands[0]) if cands else '?', time.time() - t0)
-                    raise TimeoutError(f"no free LM Studio slot for {', '.join(cands) or 'the model'} after {wait:.0f} s")
+                    raise SlotTimeout(f"no free LM Studio slot for {', '.join(cands) or 'the model'} after {wait:.0f} s")
                 time.sleep(0.2 if time.time() - t0 < 10 else 0.5)
     finally:
         with _q_lock: _q.pop(ticket, None)
@@ -1019,24 +1026,22 @@ def _mark_key(d, path=''):
 
 
 def _ahead_elsewhere(ticket):
-    """The copies earlier waiters in other live gateways may take (their queued marks; one whose until has passed by
-    5 s is ignored), read at most every 0.25 s, and only while two gateways or more are live."""
-    if len(live_gateways()) < 2: return set()
-    now = time.time()
-    if now - _fq['at'] >= 0.25:
-        rows, me = [], os.getpid()
-        for f in glob.glob(os.path.join(INFLIGHT, '*.json')):
-            try: d = json.load(open(f))
-            except (OSError, ValueError): continue
-            if not isinstance(d, dict) or d.get('state') != 'queued': continue
-            hp = _int(d.get('hub_pid'))
-            if hp == me or gateway_live(hp) is not True: continue
-            try: until = float(d.get('until') or 0)
-            except (TypeError, ValueError): until = 0.0
-            if now > until + 5: continue
-            rows.append((_mark_key(d, f), list(d.get('cands') or [])))
-        _fq.update(at=now, rows=rows)
-    return {m for k, ms in _fq['rows'] if k < ticket for m in ms}
+    """Read competing tickets at grant time, skipping the marks entirely when this worker serves alone."""
+    me = os.getpid()
+    others = {int(p.stem) for p in Path(GATEWAYS).glob('*.lock') if p.stem.isdigit() and int(p.stem) != me}
+    if not others: return set()
+    ahead, now = set(), time.time()
+    for f in glob.glob(os.path.join(INFLIGHT, '*.json')):
+        try:
+            with open(f) as mark: d = json.load(mark)
+        except (OSError, ValueError): continue
+        if not isinstance(d, dict) or d.get('state') != 'queued' or _mark_key(d, f) >= ticket: continue
+        hp = _int(d.get('hub_pid'))
+        if hp not in others or _flock_test(os.path.join(GATEWAYS, f'{hp}.lock')) is not True: continue
+        try: until = float(d.get('until') or 0)
+        except (TypeError, ValueError): continue
+        if now <= until + 5: ahead.update(d.get('cands') or [])
+    return ahead
 
 
 def waiting():

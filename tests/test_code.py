@@ -526,14 +526,14 @@ def main():
         t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a pause with no request now from its own line): '
           'POST /hub/pause or /hub/resume with the opaque key, the button busy until the snapshot shows the change, the run marked paused with its requests finishing and held',
           'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and 'JSON.stringify({key})' in page
-          and "pauseButton(u.pause_key, u.paused, 'run')" in page and "pauseButton(u.pause_key, u.paused, 'project')" in page and '(S.paused || [])' in page
+          and page.count("pauseButton(u.pause_key, u.paused, u.pause_scope)") == 2 and '(S.paused || [])' in page
           and "el('span', {class: 'ptag'}, 'paused')" in page and 'held at the gateway' in page and "'runrow paused'" in page)
         t("the Runs panel holds runs only (and submitted batches, and pauses with no request now); a client with no run is a row of Sessions and clients, "
           "bottom right: its program, project, the kind in words (an ask is a local agent) with its session, and what it is doing (an idle one: listed until "
           "its lease ends); it offers \"pause project\" only while it has requests answering or queued, and a press that spans a redraw still counts",
           '<h2>Sessions and clients</h2>' in page and 'function clientRow(u)' in page and '...clients.map(clientRow)' in page and 'rest.map(line)' not in page
-          and "ask: 'local agent (ask)'" in page and 'const active = u.answering || u.waiting || u.held;' in page
-          and "...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, 'project')] : [])" in page
+          and "ask: 'local agent (ask)'" in page and 'const active = u.answering || u.waiting || u.held || u.blocked;' in page
+          and "...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : [])" in page
           and "what === 'project' ? 'pause project' : 'pause'" in page and 'listed until its lease ends, 2 min after its last request' in page
           and "'idle (lease held)'" not in page and 'function keepButtons(box, draw)' in page and "keepButtons($('sessions')" in page
           and "for (const id of ['runs', 'sessions']) $(id).addEventListener('click', pauseClick);" in page)

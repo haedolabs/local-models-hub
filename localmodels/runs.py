@@ -459,7 +459,7 @@ def stats(rows, inflight, project, run, started, now=None, window=3600):
                 median_s=_median(llmshare.answer_seconds(r) for r in ok),
                 median_wait=_median(r.get('waited') or 0 for r in ok), failed=len(failed),
                 failed_by={str(k): v for k, v in collections.Counter(r.get('status') for r in failed).items()},
-                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') not in ('answering', 'paused')),
+                answering=sum(1 for f in marks if f.get('state') == 'answering'), queued=sum(1 for f in marks if f.get('state') == 'queued'),
                 where=dict(where))
 
 
@@ -473,8 +473,13 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
     import time
     now = now or time.time()
     out = {}
+    declared = {(p['project'], p['run']): p for p in plans or []}
     for key, evs in sorted(_events(rows, inflight).items(), key=lambda kv: kv[0][2] != 'run'):   # runs first
         if key[:2] in out: continue
+        plan = declared.get(key[:2]) if key[2] == 'run' else None
+        if plan:
+            evs = [e for e in evs if e['start'] >= (plan.get('since') or 0)]
+            if not evs: continue
         ep = _episodes(evs)[-1]
         live = any(e['end'] is None for e in ep)
         last = max(e['end'] or e['start'] for e in ep)
@@ -500,9 +505,11 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
                         finish=now + left if left is not None else None, basis=basis if total else None, started=started,
                         scope='whole run' if ep[0]['kind'] == 'run' else 'this phase', job=_job(ep, now) if ep[0]['kind'] == 'run' else None)
     by_phase = _phase_events(rows, inflight)                  # a run in phases: its plan and its phases' own counts replace the above
-    declared = {(p['project'], p['run']): p for p in plans or []}
     for key in set(by_phase) | set(declared):
         evs, plan = by_phase.get(key, {}), declared.get(key)
+        if plan:
+            since = plan.get('since') or 0
+            evs = {name: current for name, events in evs.items() if (current := [e for e in events if e['start'] >= since])}
         flat = [e for es in evs.values() for e in es]
         live = any(e['end'] is None for e in flat)
         last = max([e['end'] or e['start'] for e in flat] + ([plan.get('updated') or 0] if plan else []))

@@ -21,6 +21,73 @@ def row(ident=B, context=4096, parallel=4):
 
 def run(box):
     fams = {B: dict(key=B, copies=1, context=4096, parallel=4, recycle=False)}
+    sibling, other = B + ':2', 'test/embedding'
+    crashes = models.crashes
+    with crashes._state() as st:
+        st['stalled'] = {B: dict(why='silent'), other: dict(why='silent')}
+    with patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
+         patch.object(llmshare, 'loaded', return_value=[row(sibling), row()]), patch.object(llmshare, 'read_ok', return_value=True), \
+         patch.object(models, 'unload') as unload, patch.object(models, 'load') as load, patch.object(models, 'ensure_server', return_value=True):
+        code, words = models.use(B)
+        t('use refuses a listed stalled target before touching its older sibling', code == 3 and 'stall' in words
+          and not unload.called and not load.called and crashes.stalled_copies() == {B, other}, words)
+        with crashes._state() as st: del st['stalled'][B]
+        with patch.object(llmshare, 'loaded', return_value=[row()]):
+            code, words = models.use(B)
+        t('an ordinary swap preserves an unrelated stall', code == 0 and crashes.stalled_copies() == {other}, words)
+        def newly_stalled():
+            with crashes._state() as st: st['stalled'][B] = dict(why='silent')
+            return True
+        with patch.object(llmshare, 'loaded', return_value=[row()]), patch.object(models, 'ensure_server', side_effect=newly_stalled):
+            code, words = models.use(B)
+        t('a stall detected during verification survives the swap', code == 3 and crashes.stalled_copies() == {B, other}, words)
+        with patch.object(llmshare, 'leases', return_value=[dict(models=[sibling], pid=1, project='lease-holder', kind='batch')]):
+            code, words = models.use(B)
+        t('a lease on the older sibling refuses the swap without unloading anything',
+          code == 3 and 'lease-holder' in words and not unload.called, words)
+        with crashes._state() as st: del st['stalled'][B]
+        with patch.object(llmshare, 'settings', return_value=dict(families={B: dict(fams[B], copies=2)})), \
+             patch.object(llmshare, 'loaded', return_value=[row(sibling), row(context=2048)]):
+            code, words = models.use(B)
+        t('a parameter change refuses a bare-key unload that would take the healthy sibling',
+          code == 3 and sibling in words and not unload.called, words)
+
+    pending = dict(models=[other], state='loading again', crashed=time.time())
+    with crashes._state() as st:
+        st.update(down={other: pending}, seen={other: dict(key=other, loaded=False), B: dict(loaded=True)})
+    prior = crashes._read(fresh=True)
+    with patch.object(llmshare, 'loaded', return_value=[]) as listing, patch.object(llmshare, 'read_ok', return_value=True):
+        models.end_maintenance()
+        t('ending nonexistent maintenance touches neither listing nor recovery state',
+          not listing.called and crashes._read(fresh=True) == prior)
+        maint.announce(after_batches=True)
+        models.end_maintenance()
+        t('cancelling scheduled maintenance does not reset the crash watcher', crashes._read(fresh=True) == prior)
+        maint.announce()
+        models.end_maintenance()
+        state = crashes._read(fresh=True)
+        t('ending active maintenance forgets intentional unloads but keeps pending reloads and their parameters',
+          state.get('down') == {other: pending} and state.get('seen', {}).get(other, {}).get('key') == other
+          and not state['seen'].get(B, {}).get('loaded'))
+        entered, release = threading.Event(), threading.Event()
+        def restoring(*args):
+            entered.set()
+            release.wait(5)
+            return ['restored']
+        maint.announce()
+        results = []
+        with patch.object(models, '_load_back', side_effect=restoring) as restore:
+            first = threading.Thread(target=lambda: results.append(models.end_maintenance()))
+            second = threading.Thread(target=lambda: results.append(models.end_maintenance()))
+            first.start()
+            assert entered.wait(5)
+            second.start()
+            active = maint.on()
+            release.set()
+            first.join(5)
+            second.join(5)
+        t('concurrent ends keep the window active through restore and reconcile it once',
+          active and restore.call_count == 1 and ['no maintenance was set'] in results)
     with patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
          patch.object(llmshare, 'loaded', return_value=[row()]), patch.object(llmshare, 'read_ok', return_value=True):
         want, drop = models.plan(B, 4096, 8)

@@ -44,7 +44,7 @@ only requests with the shared token, and only a model's work, the model listing 
 """
 import fcntl, http.client, http.server, itertools, json, os, re, resource, select, socket, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 
-from . import HOME, VERSION, admission, affinity, batches, crashes, dash, errors, icon, llmshare, maint, names, peers, recycle, routing, runs, web, whois
+from . import HOME, VERSION, admission, affinity, batches, crashes, dash, errors, icon, llmshare, maint, names, ownership, peers, recycle, routing, runs, web, whois
 
 llmshare.REMOTE = peers.LINK                            # slots on peers' copies are counted by this process's link
 PORT = llmshare.HUB_PORT
@@ -66,8 +66,11 @@ RESEND_WAIT = 15           # seconds a request that failed as in a crash waits f
 # How each of LM Studio's APIs ends a stream that came out whole: OpenAI's chat and completions with `data: [DONE]`, the
 # others with a last event of their own (Anthropic's messages, OpenAI's responses, LM Studio's own chat). An error event
 # is an ending too: LM Studio said what went wrong, so nothing is cut short.
-LAST_EVENTS = frozenset((b'message_stop', b'response.completed', b'response.incomplete', b'response.failed', b'chat.end', b'error'))
-FAILED_EVENTS = frozenset((b'response.failed', b'error'))    # whole, but the keeper looks: a crash can end a stream this way
+LAST_EVENTS = {'openai': {'error'}, 'anthropic': {'message_stop', 'error'}, 'native': {'chat.end', 'error'},
+               'responses': {'response.completed', 'response.incomplete', 'response.failed', 'error'}}
+FAILED_EVENTS = {'response.failed', 'error'}
+UNKNOWN = dict(code='outcome_unknown', type='outcome_unknown', retryable=False,
+               message='The backend may have executed a tool. Check its outcome before submitting another request.')
 # What the door adds when a stream breaks off, in the stream's own format, so the program's own client reads it as an error.
 CUT = {
     'openai': b'data: {"error": "LM Studio stream truncated (no terminal event)"}\n\ndata: [DONE]\n\n',
@@ -136,6 +139,11 @@ def holder_pid(pid):
 
 def mark_write(path, rec):
     """Write one of this process's inflight marks (and keep it, so the beat keeps it alive)."""
+    blocker = dash.request_blocker(rec, now=time.time())
+    if blocker: rec['blocker'] = blocker
+    else: rec.pop('blocker', None)
+    if rec.get('state') == 'queued': rec.setdefault('queued_since', blocker['since'])
+    elif rec.get('state') != 'answering': rec.pop('queued_since', None)
     with _lock: _marks[path] = rec
     try: llmshare._write(path, rec)
     except OSError as e: errors.record('inflight mark: write', e)
@@ -260,12 +268,29 @@ def start_lmstudio(why='a request could not connect'):
     return llmshare.start_server(why, debounce=60, url=UP)
 
 
+def wait_for_start(until):
+    if until is None: return start_lmstudio()
+    with _start['lock']:
+        worker = _start.get('worker')
+        if worker is None or not worker.is_alive():
+            ready = threading.Event()
+            def start():
+                if start_lmstudio(): ready.set()
+            worker = threading.Thread(target=start, daemon=True)
+            _start.update(worker=worker, ready=ready)
+            worker.start()
+        ready = _start['ready']
+    worker.join(remaining(until))
+    remaining(until)
+    return ready.is_set()
+
+
 def dialect(route):
     """Which of LM Studio's APIs a route is: 'anthropic' (/v1/messages), 'responses' (/v1/responses), 'native'
     (LM Studio's own /api/...), or 'openai' (chat, completions, embeddings)."""
     if route.endswith('/messages'): return 'anthropic'
     if route.endswith('/responses'): return 'responses'
-    if route.startswith('/api/'): return 'native'
+    if route.startswith('/api/') and route.endswith('/chat'): return 'native'
     return 'openai'
 
 
@@ -283,33 +308,83 @@ def rename_model(obj, api, rename):
     return changed
 
 
+def server_tool(tool):
+    if not isinstance(tool, dict): return False
+    kind = tool.get('type')
+    if kind == 'namespace':
+        nested = tool.get('tools')
+        return isinstance(nested, list) and any(server_tool(t) for t in nested)
+    if kind == 'tool_search' and tool.get('execution') == 'client': return False
+    if kind == 'shell' and isinstance(tool.get('environment'), dict): return tool['environment'].get('type') != 'local'
+    return kind not in ('function', 'custom', 'computer_use_preview', 'computer', 'local_shell', 'apply_patch')
+
+
+def backend_tools(api, request):
+    if api == 'native': return bool(request.get('integrations'))
+    if api != 'responses': return False
+    inputs = request.get('input')
+    if isinstance(inputs, list) and any(isinstance(x, dict) and x.get('type') == 'mcp_approval_response' and x.get('approve') for x in inputs):
+        return True
+    tools = request.get('tools')
+    return isinstance(tools, list) and any(server_tool(tool) for tool in tools)
+
+
+def sse_lines(resp):
+    """SSE permits LF, CRLF, and CR, including a CRLF split across reads."""
+    pending, cr = [], False
+    while True:
+        try: chunk = resp.read1(65536)
+        except (http.client.HTTPException, OSError): chunk = b''
+        if cr:
+            cr = False
+            if chunk.startswith(b'\n'):
+                pending.append(b'\r\n')
+                chunk = chunk[1:]
+            else: pending.append(b'\r')
+            yield b''.join(pending)
+            pending.clear()
+            if not chunk: continue
+        if not chunk: return
+        if chunk.endswith(b'\r'): chunk, cr = chunk[:-1], True
+        start = 0
+        for end in re.finditer(rb'\r\n|[\r\n]', chunk):
+            pending.append(chunk[start:end.end()])
+            yield b''.join(pending)
+            pending.clear()
+            start = end.end()
+        if start < len(chunk): pending.append(chunk[start:])
+
+
 def stream_lines(resp, api, rename):
-    """Forward SSE frames, joining multi-line data before inspecting model metadata. Preserve untouched frames."""
-    def lines():
-        while True:
-            try: line = resp.readline()
-            except (http.client.HTTPException, OSError): return
-            if not line: return
-            yield line
-    if not rename:
-        yield from lines()
-        return
-    frame = []
-    for line in lines():
-        if line not in (b'\n', b'\r\n'):
+    """Yield complete SSE frames, their decoded data, and any validated terminal event."""
+    frame, first = [], True
+    for line in sse_lines(resp):
+        if line not in (b'\n', b'\r\n', b'\r'):
             frame.append(line)
             continue
-        parts = [s[5:].lstrip(b' ').rstrip(b'\r\n') for s in frame if s.startswith(b'data:')]
-        if parts:
-            try: obj = json.loads(b'\n'.join(parts))
-            except ValueError: obj = None
-            if rename_model(obj, api, rename):
-                frame = [s for s in frame if not s.startswith(b'data:')]
-                frame.append(b'data: ' + json.dumps(obj, separators=(',', ':')).encode() + line)
-        yield from frame
-        yield line
+        event, parts = None, []
+        for raw in frame:
+            if first and raw.startswith(b'\xef\xbb\xbf'): raw = raw[3:]
+            first = False
+            field, _, value = raw.rstrip(b'\r\n').partition(b':')
+            if value.startswith(b' '): value = value[1:]
+            if field == b'event': event = value.decode('utf-8', 'replace')
+            elif field == b'data': parts.append(value)
+        data = b'\n'.join(parts)
+        try: obj = json.loads(data) if data else None
+        except (ValueError, RecursionError): obj = None
+        terminal = None
+        if api == 'openai' and data == b'[DONE]': terminal = 'done'
+        elif isinstance(obj, dict):
+            name = obj.get('type', event)
+            if isinstance(name, str) and name in LAST_EVENTS[api] and (not event or event == name): terminal = name
+            if api == 'openai' and obj.get('error'): terminal = 'error'
+        if rename_model(obj, api, rename):
+            frame = [s for s in frame if s.removeprefix(b'\xef\xbb\xbf').rstrip(b'\r\n').partition(b':')[0] != b'data']
+            frame.append(b'data: ' + json.dumps(obj, separators=(',', ':')).encode() + line)
+        yield b''.join(frame) + line, obj, terminal
         frame.clear()
-    yield from frame
+        first = False
 
 
 def counts(obj):
@@ -382,16 +457,44 @@ def _keepalive(sock):
         except OSError: pass
 
 
+class BeforeDispatch(OSError):
+    """No HTTP request bytes have been sent."""
+
+
+class DeadlineExpired(TimeoutError):
+    """The original admission and recovery budget is exhausted."""
+
+
+def remaining(until):
+    left = until - time.monotonic()
+    if left <= 0: raise DeadlineExpired('request admission deadline reached')
+    return left
+
+
 class Upstream:
     """One request to LM Studio (or to a peer's door: base) over our own connection, so a thread watching the program
     can cut it short."""
-    def __init__(self, method, path, body, headers, base=None):
+    def __init__(self, method, path, body, headers, base=None, until=None):
         u = urllib.parse.urlsplit(base or UP)
+        wait = peers.CONNECT if base else UPSTREAM_WAIT
+        if until: wait = min(wait, remaining(until))
         if base:                                         # a peer: connect within seconds, then wait as long as the answer takes
-            self.conn = peers.LinkConnection(u.hostname, u.port or 80, timeout=peers.CONNECT)   # only over the link's interface
-            self.conn.connect(); _keepalive(self.conn.sock); self.conn.sock.settimeout(UPSTREAM_WAIT)
-        else: self.conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=UPSTREAM_WAIT)
-        self.conn.request(method, path, body=body, headers=headers)
+            self.conn = peers.LinkConnection(u.hostname, u.port or 80, timeout=wait)   # only over the link's interface
+        else: self.conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=wait)
+        try:
+            self.conn.connect()
+            if base: _keepalive(self.conn.sock)
+            self.conn.sock.settimeout(UPSTREAM_WAIT)
+            if until:
+                left = remaining(until)
+                if base: headers['X-Timeout'] = str(min(peers.PEER_WAIT, left))
+        except OSError as e:
+            self.conn.close()
+            raise BeforeDispatch(str(e)) from e
+        try: self.conn.request(method, path, body=body, headers=headers)
+        except (OSError, http.client.HTTPException):
+            self.conn.close()
+            raise
         self.sock = self.conn.sock                         # getresponse detaches a connection-close socket while its reader still owns the fd
         self.resp = None
         self.aborted = False
@@ -434,8 +537,16 @@ class InputError(Exception):
         self.status = status
 
 
+class NoConversationHost(Exception):
+    """No eligible replica on the required LM Studio host."""
+
+
 class NoBatchReplica(Exception):
     """The last permitted copy disappeared before admission could take its slot."""
+
+
+class NoReplica(Exception):
+    """The last candidate disappeared during slot admission; recheck recovery."""
 
 
 class NoPeer(Exception):
@@ -447,6 +558,10 @@ class Paused(Exception):
     """Its run was paused while it waited in the queue: it steps out of the queue and waits for the resume (runs.pause)."""
 
 
+class BatchPaused(Exception):
+    """Return a durable item to its runner instead of holding the request open."""
+
+
 class PausedOut(Exception):
     """Its run is still paused and the program's own budget (X-Timeout) has run out: 503 "run paused" with Retry-After."""
 
@@ -456,10 +571,13 @@ class Door(http.server.BaseHTTPRequestHandler):
     server_version = f'localmodels-hub/{VERSION}'
     _sent, _dialect, _link = False, 'openai', None      # _link: the front's name, for a request that came over the link
     _stall = None                                        # the instance a forward was cut from because it stalled (watchdog.py)
-    _batch_pin, _batch_peers = None, ()
+    _batch_pin, _batch_peers, _batch_context = None, (), 0
     _shifted = False                                     # the last slot order put a peer first for the CPU shift (routing.py)
     _reserved = 0                                        # decoded body bytes charged to this worker's BODY_BUDGET
     _operator = False
+    _store_response, _owner, _answer_host = False, None, None
+    _legacy_peers = False
+    _unsafe, _dispatched, _until = False, False, None
 
     def log_message(self, *a): pass
 
@@ -499,7 +617,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         except Exception as e: errors.record('maintenance header', e)
         super().end_headers()
 
-    def _send(self, code, obj, retry_after=None):
+    def _send(self, code, obj, retry_after=None, admission=None):
         if self._dialect == 'anthropic' and code >= 400 and isinstance(obj, dict) and isinstance(obj.get('error'), str):
             obj = dict(type='error', error=dict(type=ANTHROPIC_ERROR.get(code, 'api_error'), message=obj['error']))   # as Anthropic's SDKs read it
         b = json.dumps(obj).encode()
@@ -508,6 +626,9 @@ class Door(http.server.BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store'); self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'no-referrer')
             if retry_after: self.send_header('Retry-After', str(int(retry_after)))
+            if admission: self.send_header('X-Hub-Admission', admission)
+            if isinstance(obj, dict) and obj.get('error') == UNKNOWN: self.send_header('x-should-retry', 'false')
+            if getattr(self, '_batch_paused', False): self.send_header('X-Batch-Paused', '1')
             self.end_headers(); self.wfile.write(b)
         except (BrokenPipeError, ConnectionResetError, OSError): pass
         self._sent = True
@@ -600,16 +721,20 @@ class Door(http.server.BaseHTTPRequestHandler):
                 if not full: _conns['ordinary'] += 1
             if full:
                 self._dialect = dialect(route)
-                self._send(503, dict(error='gateway request capacity reached; retry shortly'), retry_after=5)
+                self._send(503, dict(error='gateway request capacity reached; retry shortly'), retry_after=5, admission='capacity')
                 self.close_connection = True
                 finish_refusal(self.connection)
                 return
         try: self._any(method)
-        except InputError as e: self.close_connection = True; self._send(e.status, dict(error=str(e)))
+        except InputError as e:
+            self.close_connection = True
+            self._send(e.status, dict(error=str(e)), admission='capacity' if e.status == 429 else None)
         except (BrokenPipeError, ConnectionResetError): pass
         except Exception as e:                               # never a bare reset: the client gets an answer, the error record the reason
             errors.record(f"{method} {self.path.split('?')[0]}", e); _internal['n'] += 1
-            if not self._sent: self._send(500, dict(error=f'internal gateway error: {type(e).__name__}: {e}'))
+            if not self._sent:
+                if self._unsafe and self._dispatched: self._send(422, dict(error=UNKNOWN))
+                else: self._send(500, dict(error=f'internal gateway error: {type(e).__name__}: {e}'))
         finally:
             self._release_body()
             if not self._operator:
@@ -686,7 +811,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         self._link = llmshare.clean(self.headers.get('X-Hub-From'), 40) or 'a peer'
         path = self.path
         route = path.split('?')[0].rstrip('/').lower()
-        if route in batches.ROUTES.values() and method == 'POST': return self.batch_inference(route)
+        if method == 'POST' and route in batches.INFERENCE_PATHS: return self.batch_inference(route)
         if method == 'GET' and route == '/hub/peer': return self._send(200, peers.report(self._link))
         if method == 'POST' and route == peers.EMBED_ROUTE:
             from . import models
@@ -696,6 +821,11 @@ class Door(http.server.BaseHTTPRequestHandler):
         if method == 'GET' and route == '/hub/health':
             return self._send(200, dict(ok=True, hub='local-models', version=VERSION, name=peers.me(), maintenance=maint.view(), handoff=1, code=code_digest()))
         if method == 'GET' and route in ('/v1/models', '/api/v0/models', '/api/v1/models'): return self.forward('GET', path, b'', False)
+        if method == 'POST' and route in ownership.ROUTES.values():
+            if self.headers.get('X-Conversation-Host') != ownership.host():
+                return self._send(503, dict(error='the originating LM Studio host is unavailable'), retry_after=5)
+            route = next(k for k, alias in ownership.ROUTES.items() if alias == route)
+            path = route + path[len(path.split('?')[0]):]
         if method == 'POST' and GEN.search(route) and not SWAP.search(route):
             body = self._body()
             try: j = json.loads(body) if body else {}
@@ -719,6 +849,14 @@ class Door(http.server.BaseHTTPRequestHandler):
     def batch_inference(self, route):
         value = self.headers.get('X-Batch-Pin') or ''
         if not re.fullmatch('[0-9a-f]{64}', value): return self._send(400, dict(error='a model fingerprint is required'))
+        context = self.headers.get('X-Batch-Context')
+        if context is not None:
+            if not re.fullmatch('[1-9][0-9]{0,9}', context):
+                return self._send(400, dict(error='X-Batch-Context must be a positive context length'))
+            self._batch_context = int(context)
+        elif self.headers.get('X-Step') == 'batch item':
+            # Legacy agent runners identified their turns but did not send their trimming context.
+            return self._send(503, dict(error='agent inference requires the saved batch context'), retry_after=5)
         body = self._body()
         try: j = json.loads(body)
         except ValueError: j = None
@@ -726,8 +864,35 @@ class Door(http.server.BaseHTTPRequestHandler):
             return self._send(400, dict(error='a non-streaming request with a model is required'))
         self._batch_pin = value
         self._batch_peers = set((self.headers.get('X-Batch-Peers') or '').split(',')) - {''}
-        path = next(path for path, alias in batches.ROUTES.items() if route == alias)
-        return self.generate(path, body, j, self.headers.get('X-Project'))
+        return self.generate(batches.INFERENCE_PATHS[route], body, j, self.headers.get('X-Project'))
+
+    def _conversation(self, path, j):
+        route = path.split('?')[0].rstrip('/').lower()
+        self._store_response = route in ownership.ROUTES and j.get('store') is not False
+        self._owner = self._answer_host = None
+        if route not in ownership.ROUTES: return
+        self._conversation_api = dialect(route)
+        previous = j.get('previous_response_id')
+        if previous is None: return
+        if not isinstance(previous, str) or not previous.strip():
+            return 400, 'previous_response_id must be a nonempty string'
+        self._owner = ownership.lookup(self._conversation_api, previous)
+        if not self._owner:
+            return 400, 'unknown, expired, or ambiguous previous_response_id; start a new conversation with its history'
+        if self._link and self._owner != ownership.host():
+            return 503, 'the originating LM Studio host is unavailable on this link'
+
+    def _remember_response(self, obj, peer):
+        if not self._store_response or not isinstance(obj, dict): return
+        api = self._conversation_api
+        # Some terminal SSE frames carry the type only on the event: line.
+        kind = obj.get('type')
+        if kind and kind not in ('chat.end', 'response.completed', 'response.incomplete'): return
+        obj = obj.get('result' if api == 'native' else 'response', obj)
+        if not isinstance(obj, dict): return
+        value = obj.get('response_id' if api == 'native' else 'id')
+        if isinstance(value, str) and value:
+            ownership.remember(api, value, self._answer_host if peer else ownership.host())
 
     def _candidates(self, model, skip=(), kind=None, prefer=None):
         """The copies this request may go to right now, in the order it takes them: the model's loaded copies, less those
@@ -752,14 +917,20 @@ class Door(http.server.BaseHTTPRequestHandler):
                 out = [c for c in out if c in loaded]
         if self._batch_pin and out:
             ids = {r['id'] for r in llmshare.loaded() if r['state'] != 'LOADING' and r['id'] in out
-                   and batches.pin(peers.fingerprint(r)) == self._batch_pin}
+                   and (r.get('context') or 0) >= self._batch_context and batches.pin(peers.fingerprint(r)) == self._batch_pin}
             out = [c for c in out if c in ids and llmshare.read_ok()]
         there = []
-        if not self._link and (llmshare.family(model) == model or not out):
-            there = peers.LINK.replicas(model, skip, full=maint.peers_only())    # peers only: a full peer is waited for, as a slot here
+        self._legacy_peers = False
+        if self._owner and self._owner != ownership.host(): out = []
+        if not self._unsafe and not self._link and (llmshare.family(model) == model or not out):
+            there = peers.LINK.replicas(model, skip, full=maint.peers_only() or bool(self._owner))
+            if self._store_response or self._owner:
+                hosts = {c: peers.LINK.conversation_host(c) for c in there}
+                self._legacy_peers = any(not host for host in hosts.values())
+                there = [c for c, host in hosts.items() if host and (not self._owner or host == self._owner)]
             if self._batch_pin:
                 there = [c for c in there if peers.split(c)[1] in self._batch_peers
-                         and batches.pin(peers.LINK.batch_fingerprint(c)) == self._batch_pin]
+                         and batches.pin(peers.LINK.batch_fingerprint(c, self._batch_context)) == self._batch_pin]
         shifted = bool(there) and routing.saturated()
         got = routing.order(out, there, kind, peers.LINK.first_free, prefer, shifted, routing.peer_saturated)
         self._shifted = shifted and bool(got) and peers.split(got[0])[1] is not None
@@ -771,12 +942,13 @@ class Door(http.server.BaseHTTPRequestHandler):
         budget runs out first; ConnectionAbortedError when the program hangs up."""
         p = runs.paused_for(project, run)
         if not p: return 0.0
+        if self._batch_pin: raise BatchPaused
         h0 = time.time()
         rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0); mark_write(mark, rec)
         while p:
             if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
-            if until and time.time() >= until: raise PausedOut(p, time.time() - h0)
-            time.sleep(min(runs.PAUSE_LOOK, max(0.05, until - time.time())) if until else runs.PAUSE_LOOK)
+            if until and time.monotonic() >= until: raise PausedOut(p, time.time() - h0)
+            time.sleep(min(runs.PAUSE_LOOK, max(0, until - time.monotonic())) if until else runs.PAUSE_LOOK)
             p = runs.paused_for(project, run)
         resumed = time.time()
         rec.pop('paused_at', None)
@@ -787,25 +959,29 @@ class Door(http.server.BaseHTTPRequestHandler):
     def _hold(self, model, rec, mark, t0, until=None):
         """Wait while no copy can answer: the model crashed and is loading again, or the only copy is being recycled.
         Up to HOLD seconds in all, or until the program's own budget runs out. -> seconds held."""
-        h0 = time.time()
+        h0 = time.monotonic()
         until = min(t0 + crashes.HOLD, until) if until else t0 + crashes.HOLD
-        while not self._candidates(model) and time.time() < until:
+        while not self._candidates(model) and time.monotonic() < until:
+            if self._owner or self._legacy_peers: break
             if maint.peers_only(): break                  # nothing comes back here: a request no peer takes is answered at once
             if crashes.reloading(model): state = 'held: reloading after a crash'
             elif recycle.draining() & set(llmshare.copies(llmshare.family(model))) or model in recycle.draining(): state = 'held: instance being recycled'
             elif crashes.stalled_copies(model): state = 'held: instance stalled, being reloaded'
-            elif llmshare.listing_age() > 1e8 and time.time() - h0 < 30: state = 'held: waiting for the first model listing'   # a gateway just started
+            elif llmshare.listing_age() > 1e8 and time.monotonic() - h0 < 30: state = 'held: waiting for the first model listing'   # a gateway just started
             else: break                                   # nothing loaded and nothing on the way: generate answers at once
             if rec.get('state') != state:
                 rec.update(state=state); mark_write(mark, rec)
             if client_gone(self.connection): break
-            time.sleep(1)
-        return time.time() - h0
+            time.sleep(min(1, max(0, until - time.monotonic())))
+        return time.monotonic() - h0
 
     def generate(self, path, body, j, project):
         if not isinstance(j, dict) or not isinstance(j.get('model'), str) or not j['model'].strip():
             return self._send(400, dict(error='generation requests require a nonempty model id'))
         t0, host, front = time.time(), self.client_address[0], self._link
+        started = time.monotonic()
+        refusal = self._conversation(path, j)
+        if refusal: return self._send(refusal[0], dict(error=refusal[1]))
         if front:                                          # over the link: the front named the program; nothing here to look up
             pid, who = 0, dict(app=f'peer gateway {front}')
         else:
@@ -820,7 +996,10 @@ class Door(http.server.BaseHTTPRequestHandler):
         model = llmshare.clean(j.get('model'), 200)
         try: xt = float(self.headers.get('X-Timeout') or 0)
         except ValueError: xt = 0
-        until = t0 + 0.9 * min(86400.0, max(5.0, xt)) if xt > 0 else None     # the program's own budget: never wait past it
+        until = self._until = started + 0.9 * min(86400.0, xt) if xt > 0 else None
+        self._unsafe = backend_tools(self._dialect, j)
+        if front and self._unsafe:
+            return self._send(422, dict(error='requests that execute backend tools require a local gateway connection'))
         code, usage, waited, chosen, held, note, tries, peer = 0, {}, 0.0, model, 0.0, None, 0, None
         paused, runname = 0.0, run.get('run')
         cpu0, shifted = routing.ticks(), False           # this Mac's CPU over the request (its row's cpu), and whether the shift applied
@@ -867,18 +1046,25 @@ class Door(http.server.BaseHTTPRequestHandler):
                     mark_write(mark, rec)
 
             def eligible():                                # the slot order, the conversation's own copy first (routing.order)
+                if runs.paused_for(project, runname):
+                    if self._batch_pin: raise BatchPaused
+                    raise Paused
                 candidates = self._candidates(model, skip, kind, affinity.preferred(akey))
                 if self._batch_pin and not candidates: raise NoBatchReplica
+                if self._owner and not candidates: raise NoConversationHost
+                if self._legacy_peers and not candidates: raise NoConversationHost
                 if not candidates and maint.peers_only(): raise NoPeer   # a full peer is waited for; none at all is a 503 now
-                if runs.paused_for(project, runname): raise Paused      # paused while it waited: out of the queue (_pause_hold)
+                if not candidates: raise NoReplica
                 return candidates
 
             base = llmshare.family(model)
             m = maint.refusing()
             if m:
                 ra = maint.retry_after(m)
-                code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra)
+                code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra, admission='unavailable')
                 note = 'maintenance'
+            elif self._owner and not self._candidates(model):
+                raise NoConversationHost
             elif not maint.peers_only() and crashes.left_down(model) and not self._candidates(model):
                 code, _ = self._send(503, dict(error=f'{base} unavailable: crash recovery stopped after repeated failures; the instance manager retries hourly, or load it now: localmodels use {base}'), retry_after=600)
                 note = 'unloaded after crashes'
@@ -886,13 +1072,17 @@ class Door(http.server.BaseHTTPRequestHandler):
                 attempt, skip, cuts, busy = 1, set(), 0, 0     # skip: the peers this request could not be sent to; cuts: resent after a stall;
                                                                # busy: refusals by a peer still up, switched off to peers only
                 while True:
+                    if self._owner and not self._candidates(model, skip): raise NoConversationHost
                     paused += self._pause_hold(project, runname, rec, mark, until)
                     tries += 1
-                    held += self._hold(model, rec, mark, t0, until)
+                    held += self._hold(model, rec, mark, started, until)
+                    if until: remaining(until)
                     if client_gone(self.connection):
                         code, note = 499, ('client closed the connection while queued' if tries == 1 else f'client closed the connection while held for a resend (after: {note})'); break
                     if not self._candidates(model, skip):  # the hold ran out, or no copy is loaded and none is on the way
                         if self._batch_pin: raise NoBatchReplica
+                        if self._owner: raise NoConversationHost
+                        if self._legacy_peers: raise NoConversationHost
                         why = (f'local models switched off here (peers only) and the peer refused it {busy} times for want of a slot or room ({peer_states()})'
                                if maint.peers_only() and busy >= peers.BUSY_TRIES else
                                f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})' if maint.peers_only() else
@@ -904,16 +1094,17 @@ class Door(http.server.BaseHTTPRequestHandler):
                     prefer = affinity.preferred(akey)
                     queue_start = time.time()
                     try:
-                        with llmshare.slot_any(eligible, wait=max(1.0, min(3600.0, until - time.time())) if until else 3600,
+                        with llmshare.slot_any(eligible, wait=min(3600.0, remaining(until)) if until else 3600,
                                                ticket=llmshare._mark_key(rec), publish=publish, need=need, fits=admission.fits, waiting=waiting,
                                                cancelled=lambda: client_gone(self.connection)) as (chosen, w):
                             waited += w
+                            if until: remaining(until)
                             shifted = self._shifted and peers.split(chosen)[1] is not None
                             if client_gone(self.connection): code, note = 499, 'client closed the connection while queued'; break
                             m = maint.refusing()
                             if m:                                       # maintenance began while it waited for its turn
                                 ra = maint.retry_after(m)
-                                code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra)
+                                code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra, admission='unavailable')
                                 note = 'maintenance'; break
                             rec.pop('wait_for', None)
                             rec.update(state='answering', answering_since=time.time(), copy=chosen, ctx=need,   # ctx: recycle.plan counts it
@@ -922,14 +1113,26 @@ class Door(http.server.BaseHTTPRequestHandler):
                             peer = peers.split(chosen)[1]
                             if peer:                                    # a copy on a peer: it is asked for the family, and names it back
                                 sent = json.dumps(dict(j, model=base)).encode()
-                                code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (base, model) if base != model else None, model, chosen, sent_along)
+                                peer_path = path
+                                if self._owner or self._store_response:
+                                    self._answer_host = peers.LINK.conversation_host(chosen)
+                                    if not self._answer_host or (self._owner and self._answer_host != self._owner):
+                                        raise NoConversationHost
+                                    sent_along['X-Conversation-Host'] = self._answer_host
+                                    route, sep, query = path.partition('?')
+                                    peer_path = ownership.ROUTES[route.rstrip('/').lower()] + sep + query
+                                code, usage, why = self.forward('POST', peer_path, sent, bool(j.get('stream')), (base, model) if base != model else None, model, chosen, sent_along)
                             else:
                                 sent = json.dumps(dict(j, model=chosen)).encode() if chosen != j.get('model') else body
                                 code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (chosen, model) if chosen != model else None, model, copy=chosen)
-                    except Paused:                                # its run was paused while it queued
+                    except (NoReplica, Paused):
                         waited += time.time() - queue_start
                         tries -= 1; continue
                     stalled, self._stall = self._stall, None
+                    if why and self._unsafe and self._dispatched and code != 499:
+                        note = why
+                        code, _ = self._send(422, dict(error=UNKNOWN))
+                        break
                     if not why:                                         # answered, or a genuine error passed through
                         if peer: peers.LINK.answered(chosen)
                         if code == 200: affinity.remember(akey, chosen)
@@ -951,12 +1154,21 @@ class Door(http.server.BaseHTTPRequestHandler):
                         if client_gone(self.connection):
                             raise ConnectionAbortedError('client closed the connection while held for a resend')
                         if crashes.reloading(model) or not self._candidates(model, skip): break
-                        time.sleep(1)
+                        time.sleep(min(1, remaining(until)) if until else 1)
                 if note and not self._sent and code != 499:
                     code, _ = self._send(503, dict(error=f'no response from the model ({note}); the instance manager is reloading it; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER)
+        except NoConversationHost:
+            code = 503
+            note = ('the originating LM Studio host has no eligible replica available' if self._owner else
+                    'no eligible host supports stored responses; upgrade the peer gateway or start a new request with store=false')
+            self._send(code, dict(error=note), retry_after=5)
         except NoBatchReplica:
             code, note = 503, 'no permitted replica of the pinned model is available'
             self._send(code, dict(error=note), retry_after=5)
+        except BatchPaused:
+            self._batch_paused = True
+            note = runs.PAUSED
+            code, _ = self._send(503, dict(error=note), retry_after=runs.PAUSE_RETRY)
         except PausedOut as e:
             paused += e.args[1]
             waited = max(0.0, time.time() - t0 - held - paused)
@@ -972,7 +1184,10 @@ class Door(http.server.BaseHTTPRequestHandler):
             code, note, waited = 499, str(e), max(0.0, time.time() - t0 - held - paused)
         except TimeoutError as e:
             waited = max(0.0, time.time() - t0 - held - paused)
-            code, _ = self._send(503, dict(error=str(e) + ('; the client X-Timeout budget expired' if until else '')), retry_after=60); note = 'slot wait timed out'
+            capacity = isinstance(e, llmshare.SlotTimeout) and not self._dispatched
+            note = 'slot wait timed out' if capacity else 'request timed out'
+            code, _ = self._send(503, dict(error=str(e) + ('; the client X-Timeout budget expired' if until else '')),
+                                 retry_after=60, admission='capacity' if capacity else None)
         finally:
             if mark: mark_done(mark)
             if lease: end_lease(lease)
@@ -1013,21 +1228,33 @@ class Door(http.server.BaseHTTPRequestHandler):
             headers = {k: v for k, v in headers.items() if k.lower() not in OWN}   # the client's own credentials stay on this Mac
             headers.update(along or {}); headers.update(extra); headers['X-Timeout'] = str(peers.PEER_WAIT)
             if self._batch_pin:
-                path = batches.ROUTES[path]
+                if self._batch_context:
+                    headers['X-Batch-Context'] = str(self._batch_context)
+                    path = batches.DURABLE_ROUTES[path]
+                else: path = batches.ROUTES[path]
                 headers['X-Batch-Pin'] = self._batch_pin
         who = f'peer {name}' if name else 'LM Studio'
         peer_catalog = method == 'GET' and not self._link and path.split('?')[0] == '/api/v0/models' and maint.peers_only()
         up = None
         for attempt in (1, 2):
-            try: up = Upstream(method, path, body if method in ('POST', 'PUT') else None, headers, base=target); break
-            except OSError as e:
+            self._dispatched = False
+            if self._until: remaining(self._until)
+            try:
+                up = Upstream(method, path, body if method in ('POST', 'PUT') else None, headers, base=target, until=self._until)
+                self._dispatched = True
+                break
+            except DeadlineExpired: raise
+            except (OSError, http.client.HTTPException) as e:
+                self._dispatched = not isinstance(e, BeforeDispatch)
+                if self._unsafe and self._dispatched: return 502, {}, 'request write failed after dispatch began'
                 if peer:
-                    w = peers.reach_words(e); peers.LINK.failed(peer, 0, w)
+                    w = peers.reach_words(e.__cause__ or e); peers.LINK.failed(peer, 0, w)
                     return 502, {}, f'peer {name}: {w}'
                 if peer_catalog:
                     code, _ = self._send(200, peers.embedding_catalog(dict(object='list', data=[])))
                     return code, {}, None
-                if attempt == 1 and start_lmstudio(): continue
+                if self._until: remaining(self._until)
+                if attempt == 1 and not self._dispatched and wait_for_start(self._until): continue
                 if model: return 502, {}, f"LM Studio server unreachable at {UP} ({e})"
                 code, _ = self._send(502, dict(error=f"LM Studio server unreachable at {UP} ({e}): start it in LM Studio's Developer tab, or run: lms server start"))
                 return code, {}, None
@@ -1056,7 +1283,8 @@ class Door(http.server.BaseHTTPRequestHandler):
             return code, {}, None
         code, ctype, usage = resp.status, resp.getheader('Content-Type') or 'application/json', {}
         try:
-            if code >= 400 and peer and (code in (401, 403, 404, 408, 409, 429) or code >= 500):   # the peer did not take it
+            if code >= 400 and peer and resp.getheader('X-Hub-Admission') in ('capacity', 'unavailable'):
+                self._dispatched = False
                 data = up.prefix(200_000)[:200_000]
                 try: said = json.loads(data).get('error')
                 except (ValueError, AttributeError): said = None
@@ -1068,6 +1296,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                 data = up.prefix(200_000)[:200_000]
                 text = data.decode('utf-8', 'replace')
                 failed = crashes.engine_failure(text)
+                if self._unsafe and (code >= 500 or code in (408, 409, 429)):
+                    return code, {}, f'{who} returned HTTP {code} after dispatch'
                 if model and not peer and known(model) and (code < 500 or failed):   # a 5xx in the engine's words is a crash too
                     if re.search(r'crashed', text, re.I): return code, {}, f'LM Studio returned HTTP {code}: model crashed'
                     if failed: return code, {}, f'LM Studio returned HTTP {code}: engine failure ({failed})'
@@ -1085,38 +1315,37 @@ class Door(http.server.BaseHTTPRequestHandler):
                 self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Cache-Control', 'no-cache')
                 self._response_meta(resp); self.end_headers(); self._sent = True
                 whole = failed = False
-                for line in stream_lines(resp, self._dialect, rename):
-                    self.wfile.write(line)
-                    if line.startswith(b'data: [DONE]'): whole = True
-                    elif line.startswith(b'event: '):
-                        name = line[7:].strip()
-                        if name in LAST_EVENTS: whole = True; failed = failed or name in FAILED_EVENTS
-                    elif line.startswith(b'data: {') and (b'"usage"' in line or b'"stats"' in line
-                                                          or (len(line) < 200 and b'"type"' in line and b'delta' not in line)):   # never a token chunk
-                        try: ev = json.loads(line[6:])
-                        except ValueError: ev = None
-                        if isinstance(ev, dict):
-                            usage = merge(usage, counts(ev))
-                            name = str(ev.get('type', '')).encode()
-                            if name in LAST_EVENTS: whole = True; failed = failed or name in FAILED_EVENTS   # a stream without event: lines
-                    if line in (b'\n', b'\r\n'): self.wfile.flush()
+                for data, ev, terminal in stream_lines(resp, self._dialect, rename):
+                    if terminal:
+                        whole = True
+                        failed = failed or terminal in FAILED_EVENTS
+                        if terminal in ('chat.end', 'response.completed', 'response.incomplete'):
+                            self._remember_response(ev, peer)
+                    usage = merge(usage, counts(ev))
+                    self.wfile.write(data)
+                    self.wfile.flush()
                 if gone[0]: return 499, usage, 'client closed the connection during the response'
                 look = peers.WAKE.set if peer else crashes.nudge                # who looks at once: the link, or this Mac's keeper
                 if whole and failed: self._note = f'{who}: stream ended with an error event' if peer else 'LM Studio stream ended with an error event'; look()
                 if not whole:                                                # the stream ended without its last event: cut short
                     self._note = (f'{who}: stream truncated (no terminal event)' if peer else f'instance {mine} stalled: stream cut' if cut[0]
                                   else 'LM Studio stream truncated (no terminal event)'); look()
-                    self.wfile.write(CUT.get(self._dialect, CUT['openai']))
+                    if self._unsafe:
+                        event = dict(UNKNOWN, type='error') if self._dialect == 'responses' else dict(type='error', error=UNKNOWN)
+                        self.wfile.write(b'event: error\ndata: ' + json.dumps(event).encode() + b'\n\n')
+                    else: self.wfile.write(CUT.get(self._dialect, CUT['openai']))
                 self.wfile.flush()
                 return code, usage, None
-            if rename or peer_catalog:
+            remember = self._store_response
+            if rename or peer_catalog or remember:
                 data = up.prefix(RESPONSE_JSON_MAX)
                 if len(data) > RESPONSE_JSON_MAX:
-                    self._send(502, dict(error='response too large to rewrite its model metadata safely'))
+                    if self._unsafe: return 502, {}, 'tool response exceeded the JSON buffer'
+                    self._send(502, dict(error='response too large to process its model metadata safely'))
                     return 502, {}, None
             else:
                 data = up.prefix(RESPONSE_BUFFER)
-            if not rename and not peer_catalog and len(data) > RESPONSE_BUFFER:
+            if not rename and not peer_catalog and not remember and len(data) > RESPONSE_BUFFER:
                 # A large response (a bulk embedding, say) needs no JSON parse: send its prefix, then apply backpressure
                 # while copying the remainder in bounded chunks. Its upstream Content-Length still describes the whole body.
                 self.send_response(code); self.send_header('Content-Type', ctype)
@@ -1134,10 +1363,12 @@ class Door(http.server.BaseHTTPRequestHandler):
             try:
                 obj = json.loads(data)
                 usage = counts(obj)
+                if remember and isinstance(obj, dict): self._remember_response(obj, peer)
                 if peer_catalog and isinstance(obj, dict) and isinstance(obj.get('data'), list):
                     data = json.dumps(peers.embedding_catalog(obj)).encode()
                 elif rename_model(obj, self._dialect, rename): data = json.dumps(obj, separators=(',', ':')).encode()
-            except ValueError: pass
+            except (ValueError, RecursionError):
+                if self._unsafe: return 502, {}, 'invalid JSON tool response'
             self.send_response(code); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(data)))
             self._response_meta(resp); self.end_headers(); self._sent = True
             self.wfile.write(data)
@@ -1165,7 +1396,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     # ---- the hub's own pages
     def hub(self, method, path):
         route = path.split('?')[0].rstrip('/')
-        if route in batches.ROUTES.values() and method == 'POST': return self.batch_inference(route)
+        if method == 'POST' and route in batches.INFERENCE_PATHS: return self.batch_inference(route)
         if route == '/hub/batches' or route.startswith('/hub/batches/'):
             if self.headers.get('Origin') or self.headers.get('Sec-Fetch-Mode') or self.headers.get('Sec-Fetch-Site'):
                 return self._send(403, dict(error='batch records are available only to the calling project'))
@@ -1330,7 +1561,7 @@ class Server(http.server.ThreadingHTTPServer):
         body = json.dumps(dict(error='gateway connection limit reached; retry shortly')).encode()
         try:
             request.settimeout(1.0)
-            request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Type: application/json\r\nContent-Length: '
+            request.sendall(b'HTTP/1.0 503 Service Unavailable\r\nRetry-After: 5\r\nX-Hub-Admission: capacity\r\nContent-Type: application/json\r\nContent-Length: '
                             + str(len(body)).encode() + b'\r\n\r\n' + body)
             finish_refusal(request)
         except OSError: pass

@@ -135,7 +135,7 @@ def status():
         source = r.get('session_source')
         title = r.get('title') or (True if source else None)
         out['using_now'].append(dict(project=r['project'], kind=dash.kind_words(r), models=r['models'],
-                                     state=f"{r['answering']} active, {r['waiting']} queued" + (f", {r['direct']} direct to LM Studio (bypassing the gateway)" if r['direct'] else ''),
+                                     state=dash.client_state(r), blockers=r.get('blockers', []),
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,
                                      step=r.get('step'), progress=f"{b['done']} of {b['total']}" if b.get('total') else None,

@@ -146,11 +146,7 @@ def ask(model, text, think, max_tokens, tag):
     except (OSError, http.client.HTTPException) as e: err = f'request failed ({type(e).__name__})'
     except (ValueError, IndexError, KeyError, TypeError) as e: err = f'invalid completion response ({type(e).__name__})'
     if err: r, choice, m = {}, {}, {}
-    obj = None
-    for field in ('content', 'reasoning_content'):
-        if isinstance(m.get(field), str):
-            obj = agent.json_from(m[field], 'object')
-            if obj is not None: break
+    obj = agent.reply_json(m, choice.get('finish_reason'), 'object', prose=think)
     parsed = agent.valid(obj, SCHEMA)
     if not parsed and not err: err = 'answer did not match the extraction schema'
     u = r.get('usage') or {}

@@ -19,7 +19,7 @@ supervisor went away.
 """
 import importlib, json, os, select, signal, socket, struct, sys, threading, time, traceback, urllib.request
 
-from . import HOME, VERSION, batches, errors, gateway, llmshare, maint, peers, routing, web
+from . import HOME, VERSION, batches, errors, gateway, llmshare, maint, peers, routing, supervisor, web
 
 CHANNEL = 1                       # the lifeline protocol (supervisor.CHANNEL)
 WARM_LISTING = 45                 # seconds a warming worker tries to read the model listing
@@ -179,7 +179,8 @@ class Worker:
 
     def hello(self):
         return dict(pid=os.getpid(), gen=self.gen, run=self.run_id, release=self.release, code=gateway.code_digest(), version=VERSION, channel=CHANNEL,
-                    state_protocol=llmshare.STATE_PROTOCOL, idle_handoff=True, role=self.role, keys=sorted(self.servers or self.listen), accepting=self.role == 'serving')
+                    state_protocol=llmshare.STATE_PROTOCOL, idle_handoff=True, role=self.role, settings=supervisor.worker_settings(os.environ),
+                    keys=sorted(self.servers or self.listen), accepting=self.role == 'serving')
 
     def warm(self):
         """(e) to (l), in this helper thread while the main thread reads the lifeline."""
@@ -362,7 +363,7 @@ class Worker:
         if self.role != 'serving': return
         self.role = 'draining'; gateway.SELF['role'] = 'draining'
         self.reg.update(role='draining', accepting=False)
-        self.line.send('draining')
+        self.line.send('draining', internal=gateway._internal['n'])
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} worker: draining ({gateway.conns()} connections open)", flush=True)
 
         def close():

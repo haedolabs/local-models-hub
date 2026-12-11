@@ -124,6 +124,16 @@ def run(box):
     s = Script([dict(content='found'), dict(content='{"items": ["cut', finish='length'), dict(content='{"items": ["whole"]}')]); agent.post = s
     r = agent.run_job(dict(label='i', prompt='list', schema=SCHEMA, max_tokens=1000), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
     t('an answer cut off at max tokens is asked again with twice the room', r['result'] == {'items': ['whole']} and s.calls[2]['body']['max_tokens'] == 2000 and r['usage'].get('cut') == 1, (r.get('result'), s.calls[-1]['body'].get('max_tokens')))
+    s = Script([dict(content='found'), dict(content='{"records":[{"id":7},', finish='length'),
+                dict(content='{"records":[{"id":7},{"id":8}]}')]); agent.post = s
+    r = agent.run_job(dict(label='nested', prompt='list', schema={'type': 'object'}, max_tokens=200),
+                      'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('a complete child object in a truncated structured answer is never the result',
+      r['result'] == {'records': [{'id': 7}, {'id': 8}]} and s.calls[-1]['body']['max_tokens'] == 400)
+    s = Script([dict(content='found'), http_error(400, 'format unavailable'),
+                dict(content='The result:\n{"records":[{"id":7},')]); agent.post = s
+    r = agent.run_job(dict(label='partial', prompt='list', schema={'type': 'object'}), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
+    t('plain JSON fallback does not search inside an incomplete outer value', not r['ok'] and r['result'] is None)
     s = Script([dict(content='found'), dict(content='', reasoning_content='{"items": ["in the think block"]}')]); agent.post = s
     r = agent.run_job(dict(label='j', prompt='list', schema=SCHEMA), 'm', NO_TOOLS, NO_CALL, 'test', logs=logs)
     t('JSON that landed in reasoning_content is read', r['result'] == {'items': ['in the think block']}, r.get('result'))

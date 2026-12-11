@@ -27,7 +27,7 @@ again every RETRY_SATURATED seconds while --wait allows, then says busy (exit 3)
 """
 import fcntl, json, os, plistlib, socket, subprocess, threading, time, urllib.request
 
-from . import errors, llmshare, routing
+from . import errors, llmshare, routing, supervisor
 
 READY_MAX = 120          # seconds a new worker may take to serve (each wait here: STRETCH times longer on a saturated CPU)
 UPGRADE_WAIT = 30        # seconds for launchd's new supervisor after an upgrade or a plist change
@@ -50,7 +50,7 @@ def health(host='127.0.0.1', timeout=3):
     except (OSError, ValueError): return None
 
 
-def serving(code, wait, supervisor_digest=None):
+def serving(code, wait, supervisor_digest=None, settings=None):
     """Wait for this release on both addresses after the overlap. With a supervisor digest, also verify it has a
     serving worker from this release. -> the health, or None after `wait` seconds (STRETCH times that on a saturated CPU)."""
     patience = routing.Patience(wait)
@@ -58,7 +58,7 @@ def serving(code, wait, supervisor_digest=None):
         a, b = health(), health('::1')
         if all(h and h.get('role') == 'serving' and h.get('code') == code for h in (a, b)):
             sup = supervisor_state() or {}
-            if not sup.get('deploy'):
+            if not sup.get('deploy') and (settings is None or all(_settings_match(sup, h, settings) for h in (a, b))):
                 if supervisor_digest is None: return a
                 if sup.get('digest') == supervisor_digest and any(w.get('role') == 'serving' and w.get('release') == code
                                                                   for w in sup.get('workers') or []): return a
@@ -74,6 +74,12 @@ def run_dir():
 def supervisor_state():
     """supervisor.json when its supervisor is alive (its lock held), else None."""
     return llmshare.supervisor()
+
+
+def _settings_match(sup, health, settings):
+    workers = [w for w in sup.get('workers') or [] if w.get('role') == 'serving']
+    return any(w.get('pid') == health.get('pid') for w in workers) and all(
+        w.get('release') == health.get('code') and w.get('settings') == settings for w in workers)
 
 
 def hub_path(): return os.path.join(llmshare.SHARED, 'hub')
@@ -144,12 +150,12 @@ def write_plist(plist, path):
 
 def choose(cli, d, supervisor_digest=None):
     """The path for release folder d. -> (path, words)."""
-    from . import supervisor
     name = os.path.basename(d)
     if not cli._loaded():
         if supervisor_state() or supervisor.registry(): return 'busy', 'a supervisor or worker is still running: retry install'
         return 'fresh', 'no gateway loaded: a fresh start'
     h = health()
+    ipv4 = h
     sup = supervisor_state() or {}
     if not h:
         status = cli.supervisor_call('status', timeout=3) or {}
@@ -165,11 +171,22 @@ def choose(cli, d, supervisor_digest=None):
         return 'migrate', f"the running gateway (pid {h.get('pid')}, {h.get('version')}) predates releases: the one-time migration"
     try: was = plistlib.load(open(cli.PLIST, 'rb'))
     except (OSError, ValueError): was = {}
-    if was != cli._plist(): return 'plist', 'the LaunchAgent changed: the supervisor detaches, launchd starts it again, it adopts the workers'
+    plist = cli._plist()
+    settings = supervisor.worker_settings(plist['EnvironmentVariables'])
+    if was != plist or (sup.get('settings') and sup['settings'] != settings):
+        if sup.get('deploy'): return 'busy', 'a worker handoff is in progress: retry install'
+        return 'plist', 'the LaunchAgent changed: the supervisor detaches, launchd starts it again, it adopts the workers'
     if supervisor_digest is None: supervisor_digest = json.load(open(os.path.join(d, 'RELEASE.json'))).get('supervisor')
     if sup and supervisor_digest and sup.get('digest') != supervisor_digest:
         return 'upgrade', f"the supervisor changes ({sup.get('digest')} to {supervisor_digest}): it hands over, its workers keep serving"
-    if h.get('code') == name and h.get('role') == 'serving': return 'none', f'nothing to deploy: release {name} is serving'
+    if h.get('code') == name and h.get('role') == 'serving':
+        if sup.get('deploy'): return 'busy', 'a worker handoff is in progress: retry install'
+        if _settings_match(sup, h, settings):
+            if not ipv4: return 'busy', 'IPv4 gateway health is unconfirmed: retry install'
+            other = health('::1') or {}
+            if other.get('role') == 'serving' and other.get('code') == name and _settings_match(sup, other, settings):
+                return 'none', f'nothing to deploy: release {name} is serving'
+            return 'busy', 'worker settings or health differ between listener addresses: retry install'
     return 'deploy', f"a handoff to release {name}"
 
 
@@ -198,8 +215,10 @@ def install_gateway(cli, wait=90, force=False, dry=False, say=None):
         if path == 'plist':
             code, w = replist(cli, d, say)
             if code: return code, w
-            if (health() or {}).get('code') == os.path.basename(d): return 0, w
-        if path == 'upgrade' or (path == 'plist' and choose(cli, d)[0] == 'upgrade'):
+            path, next_words = choose(cli, d)
+            if path == 'none': return 0, w
+            if path not in ('deploy', 'upgrade'): return 3, f'the LaunchAgent was replaced; {next_words}; retry install'
+        if path == 'upgrade':
             previous = os.path.realpath(hub_path())
             prior = supervisor_state() or {}
             code, w = upgrade(cli, d, say, max(0, deadline - time.monotonic()))
@@ -253,8 +272,8 @@ def handoff(cli, d, wait, force, say):
     if not r.get('ok'):
         why = r.get('why') or r.get('words') or 'refused'
         return (3 if str(why).startswith('busy') or 'marked bad' in str(why) or 'quiet' in str(why) else 1), why
-    h = serving(name, 15)
-    if not h: return 1, f'the supervisor reported a handoff, but /hub/health does not show release {name} serving on both addresses'
+    h = serving(name, 15, settings=supervisor.worker_settings(cli._plist()['EnvironmentVariables']))
+    if not h: return 1, f'the requested worker settings and release {name} could not be verified on both addresses'
     return 0, r.get('words') or f"gen {h.get('gen')} serving release {name}"
 
 
@@ -289,10 +308,17 @@ def replist(cli, d, say):
         write_plist(cli._plist(), cli.PLIST)
         cli._bootout()
         r = cli._launchctl('bootstrap', uid, cli.PLIST)
-        if _new_supervisor(old.get('pid')): return 0, 'the LaunchAgent replaced; the new supervisor adopted the workers'
-        if was is not None: open(cli.PLIST, 'wb').write(was)        # revert: the old bytes, bootstrapped
+        new = _new_supervisor(old.get('pid')) if not r.returncode else None
+        if new and (not new.get('settings') or new['settings'] == supervisor.worker_settings(cli._plist()['EnvironmentVariables'])):
+            return 0, 'the LaunchAgent replaced; the new supervisor adopted the workers'
+        if was is None: return 1, 'the new LaunchAgent could not be verified; no previous plist to restore'
+        failed = supervisor_state() or {}
+        open(cli.PLIST, 'wb').write(was)
         cli._bootout(); cli._launchctl('bootstrap', uid, cli.PLIST)
-        return 1, f"the new LaunchAgent started no supervisor ({(r.stderr or '').strip() or 'see gateway.log'}): the old one restored"
+        restored = _new_supervisor(failed.get('pid'), old.get('digest'))
+        if restored and old.get('current') and serving(old['current'], UPGRADE_WAIT, old.get('digest')):
+            return 1, 'the new LaunchAgent could not be verified; the previous supervisor and worker are serving'
+        return 1, 'the previous LaunchAgent and serving worker could not be verified: localmodels check'
     finally: _detach_marker(False)
 
 

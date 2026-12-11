@@ -27,12 +27,12 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 
 - **Admission.** One slot per concurrent prediction of each instance, shared by every process on the Mac. Extra requests wait in the gateway, interactive ones first.
 - **Replicas.** A model can be kept loaded as several instances. Requests go to the first with a free slot.
-- **Crashes.** A crashed or stalled instance is reloaded with its settings, and requests that had not started answering are sent again.
+- **Crashes.** The hub reloads a crashed or stalled instance with its settings. It retries replayable requests and reports an unknown outcome if the backend may already have executed a tool.
 - **Recycling.** Each instance is drained and reloaded before the token counts at which the engine has been measured to crash.
 - **Attribution.** Each request is logged with its project and, when available, its Claude Code or OpenCode session ID. The dashboard lists recent sessions from both clients. Prompts and completions are never logged.
 - **Other Macs.** A second Mac's hub can serve replicas over Thunderbolt Bridge. While this Mac's CPU is saturated, requests go to the peer's free slots first. In peers-only mode, the gateway also asks peers to load matching embedding models they have on disk.
 - **Maintenance and off.** A window or a switch refuses new requests with `Retry-After`, lets the ones in flight finish, and loads nothing until it ends.
-- **Pause and resume.** A run, or a whole project, can be paused from the dashboard or `localmodels pause`: its requests in flight finish, the rest wait in the gateway outside the queue until it is resumed.
+- **Pause and resume.** Pause a run or a project from the dashboard or `localmodels pause`. Requests already answering finish. Pending durable batches release their runners so other projects can continue.
 - **Heavy runs.** `localmodels heavy run -- COMMAND` queues CPU-heavy jobs (test suites, builds, checks) from every project so they run one at a time, at a lower priority than the models.
 - **Step timings.** `localmodels step NAME -- COMMAND` says how long a step took the last times on this Mac before it runs, then keeps its time. Heavy runs are timed the same way.
 - **Local agents.** `ask` and `batch` run the loaded model with read-only file tools, confined to the calling project's folder.

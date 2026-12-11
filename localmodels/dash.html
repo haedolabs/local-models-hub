@@ -735,7 +735,8 @@ function renderNow() {
   if (ps.length || serve) {
     const why = p => { const w = String(p.why || '').split(/[:(]/)[0].trim(); return w.length > 48 ? w.slice(0, 47) + '…' : w; };   // the whole reason is the tooltip
     const away = p => p.state === 'down' ? `peer ${p.name}: unreachable${p.since ? ' since ' + clock(p.since) : ''}${why(p) ? ` (${why(p)})` : ''} · next poll in ${Math.max(0, Math.round((p.next_at || 0) - S.time))} s`
-      : p.state === 'refused' ? `peer ${p.name}: auth failed` : p.off ? `peer ${p.name}: switched off` : `peer ${p.name}: ${p.state}`;
+      : p.state === 'refused' ? `peer ${p.name}: auth failed` : p.switching && p.switching.ok === false ? `peer ${p.name}: switch-on failed`
+      : p.off ? `peer ${p.name}: switched off` : `peer ${p.name}: ${p.state}`;
     const said = [ps.length ? (up.length === ps.length ? `peers ${up.length}/${ps.length} reachable: ${up.map(p => p.name).join(', ')}`
       : ps.filter(p => p.state !== 'up').map(away).join(' · ')) : '', serve].filter(Boolean).join(' · ');
     chip('chip-peers', up.length === ps.length && (!serve || /^listening/.test(serve)), said, said);
@@ -878,6 +879,7 @@ function renderAlerts() {
     el('span', {}, el('b', {}, 'Routing: '), S.routing.words.replace(/^routing: /, ''))));
   for (const p of S.peers || []) {
     const said = [];
+    if (p.switching && p.switching.phase === 'done' && p.switching.ok === false) said.push(`peer ${p.name}: switch-on failed: ${p.switching.words || 'load failed'}`);
     if (p.state === 'refused') said.push(`peer ${p.name}: ${p.why}`);
     for (const [id, f] of Object.entries(p.families || {})) if (!f.match && f.why !== "not a family in this host's settings") said.push(`peer ${p.name}: ${id} excluded: ${f.why}`);
     if (p.state === 'down' && /Local Network/.test(p.why || '')) said.push(`peer ${p.name}: ${p.why}`);
@@ -1098,8 +1100,9 @@ function stat(k, v, title, small, wide) {  // one figure of a run's work: a trac
 const el2 = (words, n) => n ? words : '';   // words only when the count is not zero
 
 function pauseButton(key, paused, what) {   // pause or resume a run (or a project) at the gateway; busy until the snapshot shows it
-  if (paused && paused.key) key = paused.key;             // resume the pause that holds it: the run's own, or its project's
   if (!key) return '';
+  if (paused && paused.key) key = paused.key;             // resume the pause that holds it: the run's own, or its project's
+  if (paused && paused.scope) what = paused.scope;
   const p = pend['pause:' + key], want = paused ? 'resume' : 'pause';
   const busy = p && (p.want === 'pause') !== !!paused && Date.now() - p.at < SEEN_WITHIN;
   if (p && !busy) delete pend['pause:' + key];
@@ -1119,7 +1122,7 @@ function runBlock(u) {             // a run: who sent it | how far it is, by pha
   const per = (v, f) => v == null ? '–' : f(v), agents = b.now || [];
   const where = Object.entries(s.where || {}).map(([h, n]) => `${h} ${n}`).join(' · ');
   const who = el('div', {class: 'rwho'},
-    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn'}, u.project), pauseButton(u.pause_key, u.paused, 'run')),
+    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn'}, u.project), pauseButton(u.pause_key, u.paused, u.pause_scope)),
     el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`),
     el('div', {class: 'rsub', title: typeof u.pid === 'number' ? `process ${u.pid}` : ''}, el('span', {class: 'k'}, 'sent by'),
       (u.app || 'a program') + (typeof u.pid === 'number' ? ` · pid ${u.pid}` : '')),
@@ -1133,7 +1136,7 @@ function runBlock(u) {             // a run: who sent it | how far it is, by pha
       + (u.paused.scope === 'project' ? ' (the whole project)' : '') + el2(` · ${u.answering} finishing`, u.answering) + el2(` · ${u.held} held at the gateway`, u.held))
     : el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`
       + (total ? ` · ~${span(total)} in all` : ''))) : when, clashBadge(fin)),
-    phaseWords(b) || '');
+    blockerWords(u), phaseWords(b) || '');
   const stats = el('div', {class: 'rstats'},
     stat('items / hour', per(s.items_h, v => v >= 10 ? full(v) : v.toFixed(1)), `items this run finished in ${lately}`),
     stat('time / item', per(s.s_item, span), `wall-clock time per item over ${lately}, at the run's concurrency`),
@@ -1204,11 +1207,12 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
   const runs = us.filter(u => u.batch && u.batch.total).sort((a, b) => end(b) - end(a)), rest = us.filter(u => !(u.batch && u.batch.total));
   const out = runs.map(runBlock);
-  const keys = new Set(us.flatMap(u => [u.pause_key, u.paused && u.paused.key]).filter(Boolean));
+  const keys = new Set(us.filter(u => u.pause_key).flatMap(u => [u.pause_key, u.paused && u.paused.key]).filter(Boolean));
   const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
   if (subs.length || idle.length) out.push(el('div', {class: 'others'},
     ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
-      el('b', {}, p.project), p.run ? ` · ${p.run}` : ' · every request', ` · since ${clock(p.at)} · no request of it now`)),
+      el('b', {}, p.project), p.scope === 'run' ? ` · ${p.run || '(unnamed run)'}` : ' · every request', ` · since ${clock(p.at)}`,
+      p.held || p.finishing ? ` · ${p.held || 0} held, ${p.finishing || 0} finishing` : ' · no request of it now')),
     ...subs.map(b => el('div', {class: 'oth'}, el('b', {}, b.project), ` · submitted batch · ${b.state} · ${b.done} of ${b.total} done`
       + (b.failed ? ` · ${b.failed} failed` : '') + (b.reason ? ` · ${b.reason}` : '')))));
   const hq = heavyLines(S.heavy);
@@ -1221,23 +1225,27 @@ function renderRuns() {            // the runs: a block each, then submitted bat
     + (rest.length ? ` · programs with no run: Sessions and clients, below` : '');
 }
 
+function blockerWords(u) {
+  return [...new Set((u.blockers || []).map(b => b.reason))].join(' · ');
+}
+
 function clientRow(u) {            // a program using the models with no run: what it is, from where, what it is doing; pausable while it has work
-  const active = u.answering || u.waiting || u.held;
+  const active = u.answering || u.waiting || u.held || u.blocked;
   const program = u.app && u.app !== u.project ? `program: ${u.app}${typeof u.pid === 'number' ? ` (pid ${u.pid})` : ''}` : '';
   const from = u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : '';
-  const doing = u.answering ? `${u.answering} active` : u.waiting ? `${u.waiting} queued` : u.held ? `${u.held} held` : u.direct ? `${u.direct} direct` : '';   // the now column: one figure
-  const also = [u.answering && u.waiting ? `${u.waiting} queued` : '', (u.answering || u.waiting) && u.held ? `${u.held} held` : ''].filter(Boolean);   // the rest, below
+  const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held, 'paused'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
+  const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`);
   return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : ''].filter(Boolean).join(' · ')},
     el('td', {}, u.app || 'a program'),
     el('td', {title: u.project}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
-    el('td', {}, kindWords(u.kind), ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, 'project')] : []),
-      el('div', {class: 'muted'}, [from, ...also, u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
+    el('td', {}, kindWords(u.kind), ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : []),
+      el('div', {class: 'muted'}, [from, ...also, blockerWords(u), u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
     el('td', {}, u.paused ? el('span', {class: 'ptag'}, 'paused') : active ? el('span', {class: 'badge live'}, doing)
       : u.direct ? el('span', {class: 'badge warn', title: 'connected straight to LM Studio: it bypasses the gateway'}, doing) : el('span', {class: 'muted'}, 'idle')));
 }
 
 function renderSessions() {          // the programs using the models with no run (clientRow), then the coding sessions
-  const box = $('sessions'), cs = S.sessions || S.claude || [], busy = u => !!(u.paused || u.answering || u.waiting || u.held || u.direct);
+  const box = $('sessions'), cs = S.sessions || S.claude || [], busy = u => !!(u.paused || u.answering || u.waiting || u.held || u.blocked || u.direct);
   const clients = (S.users || []).filter(u => !(u.batch && u.batch.total)).sort((a, b) => busy(b) - busy(a));   // the busy ones first: they are what fits
   const open = cs.filter(c => c.source === 'OpenCode').length;
   $('session-counts').textContent = `${clients.length} program${clients.length === 1 ? '' : 's'} with no run · Claude Code: ${cs.length - open} · OpenCode: ${open} · last 3 h`;
@@ -1373,6 +1381,7 @@ setInterval(renderSaid, 400);
 function powerState(key, mt, sw) {     // -> {busy, off, words}: off is the state the button switches away from
   const off = !!(mt && mt.off), p = pend[key], name = key.startsWith('peer:') ? key.slice(5) + ': ' : '';
   if (p && p.sending) return {busy: true, off: p.want === 'on', want: p.want, words: name + `switching ${p.want}: sending`};
+  if (sw && sw.phase === 'done' && sw.ok === false && (!p || p.want === 'on' && sw.at !== p.previousAttempt)) return {busy: false, off, failed: true};
   if (off && !mt.unloaded) return {busy: true, off: true, want: 'off', words: name + (mt.inflight ? `switching off: waiting for ${mt.inflight} request${mt.inflight === 1 ? '' : 's'} in flight to finish, then unloading` : 'switching off: unloading every instance')};
   if (sw && sw.phase === 'loading') return {busy: true, off: false, want: 'on', words: name + `switching on: loading ${(sw.families || []).join(', ') || 'the instances'} · ${Math.max(0, Math.round(Date.now() / 1000 - sw.at))} s`};
   if (p && (p.want === 'off') !== off) {
@@ -1395,8 +1404,8 @@ function powerButton(b, key, mt, sw, peer, verb) {
   const finished = before && before.busy;
   if (finished || pend[key]) {
     delete pend[key];
-    if (st.off) say(key, name + `switched off at ${clock(mt.unloaded || mt.start)}: every instance unloaded; ` + (mt.peers ? 'requests go to peers only' : 'requests get 503'), 'done', 10000);
-    else if (sw && sw.phase === 'done' && !sw.ok) say(key, name + `switched on, but not every load succeeded: ${sw.words}`, 'fail', 30000);
+    if (st.failed) say(key, name + `switch-on failed: ${sw.words}`, 'fail', 30000);
+    else if (st.off) say(key, name + `switched off at ${clock(mt.unloaded || mt.start)}: every instance unloaded; ` + (mt.peers ? 'requests go to peers only' : 'requests get 503'), 'done', 10000);
     else say(key, name + `switched on${sw && sw.words ? ': ' + sw.words : ''}; requests are admitted`, 'done', 10000);
   }
   b.textContent = `${verb} ${st.off ? 'on' : 'off'}`;
@@ -1413,6 +1422,7 @@ async function powerSwitch(b, key, peer, post) {     // the click: confirm a swi
   if (!on && !confirm(`Switch ${who} local models off?\n` + (peer ? 'It unloads every instance once its requests in flight finish; until turned on, this gateway routes nothing there.'
     : 'Every instance is unloaded once the requests in flight finish; until turned on, requests here get 503 and nothing is loaded.'))) return;
   const want = on ? 'on' : 'off';
+  const previousAttempt = (peer ? (S.peers || []).find(p => p.name === peer)?.switching : S.switching)?.at;
   pend[key] = {want, at: Date.now(), sending: true};           // the button stays busy while the request is out, whatever renders meanwhile
   b.disabled = true; b.classList.add('busy'); b.textContent = (peer ? `${peer} ` : '') + `switching ${want}…`;
   say(key, name + `switching ${want}: sending`, 'busy');
@@ -1427,7 +1437,7 @@ async function powerSwitch(b, key, peer, post) {     // the click: confirm a swi
     if (r.ok) ok = true;
     else if (r.status !== 409) { const j = await r.json().catch(() => ({})); say(key, name + `nothing switched ${want}: ${j.error || 'HTTP ' + r.status}`, 'fail', 20000); }
   } catch (e) { say(key, name + `nothing switched ${want}: the gateway did not answer`, 'fail', 20000); }
-  if (ok) { pend[key] = {want, at: Date.now()}; say(key, name + `switching ${want}: request accepted`, 'busy'); }
+  if (ok) { pend[key] = {want, at: Date.now(), previousAttempt}; say(key, name + `switching ${want}: request accepted`, 'busy'); }
   else { delete pend[key]; was[key] = null; b.disabled = false; b.classList.remove('busy'); b.textContent = (peer ? `turn ${peer}` : 'turn models') + (on ? ' on' : ' off'); if (said.get(key) && said.get(key).tone === 'busy') say(key, ''); }
   tickNow();
 }
