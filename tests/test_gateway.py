@@ -413,11 +413,11 @@ def run(box, transport_only=False):
         t('a disconnected waiter leaves admission while all slots are still occupied',
           until(lambda: any(r.get('status') == 499 for r in llmshare.requests_log(1)), 10) and all(x.is_alive() for x in ths))
         from localmodels import batches, runs
-        pinned = batches.pin(_peers.fingerprint(rows[0]))
         path = batches.GENERATION_ROUTES['/v1/chat/completions']
-        run_id = runs.declare('local-models', 'eligible replicas')['run_id']
+        pinned = {'X-Batch-Pin': batches.pin(_peers.fingerprint(rows[0])),
+                  'X-Run-ID': runs.declare('local-models', 'eligible replicas')['run_id']}
         lost = []
-        waiter = threading.Thread(target=lambda: lost.append(ask(tag='lost-replica', path=path, headers={'X-Batch-Pin': pinned, 'X-Run-ID': run_id})))
+        waiter = threading.Thread(target=lambda: lost.append(ask(tag='lost-replica', path=path, headers=pinned)))
         waiter.start()
         assert until(lambda: llmshare.waiting_here()['others'] == 1, 10)
         for r in rows: r['bytes'] += 1
@@ -434,8 +434,7 @@ def run(box, transport_only=False):
         finally: rows.extend(saved)
         t('an ordinary waiter leaves admission when the last replica disappears',
           lost and lost[0][0] == 503 and not lost[0][2].get('X-Hub-Admission'))
-        batch = threading.Thread(target=lambda: ask(tag='batch', kind='ask', path=path,
-                                                   headers={'X-Batch-Pin': pinned})); batch.start()
+        batch = threading.Thread(target=lambda: ask(tag='batch', kind='ask', path=path, headers=pinned)); batch.start()
         assert until(lambda: llmshare.waiting_here()['others'] == 1, 10)
         chat = threading.Thread(target=lambda: ask(tag='chat', kind='chat')); chat.start()
         assert until(lambda: llmshare.waiting_here()['people'] == 1, 10)
