@@ -412,11 +412,12 @@ def run(box, transport_only=False):
         threading.Thread(target=raw, args=(F, 'ghost'), kwargs=dict(close_after=0.5)).start()   # gives up while it waits
         t('a disconnected waiter leaves admission while all slots are still occupied',
           until(lambda: any(r.get('status') == 499 for r in llmshare.requests_log(1)), 10) and all(x.is_alive() for x in ths))
-        from localmodels import batches
+        from localmodels import batches, runs
         pinned = batches.pin(_peers.fingerprint(rows[0]))
-        path = batches.ROUTES['/v1/chat/completions']
+        path = batches.GENERATION_ROUTES['/v1/chat/completions']
+        run_id = runs.declare('local-models', 'eligible replicas')['run_id']
         lost = []
-        waiter = threading.Thread(target=lambda: lost.append(ask(tag='lost-replica', path=path, headers={'X-Batch-Pin': pinned})))
+        waiter = threading.Thread(target=lambda: lost.append(ask(tag='lost-replica', path=path, headers={'X-Batch-Pin': pinned, 'X-Run-ID': run_id})))
         waiter.start()
         assert until(lambda: llmshare.waiting_here()['others'] == 1, 10)
         for r in rows: r['bytes'] += 1

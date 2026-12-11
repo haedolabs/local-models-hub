@@ -45,8 +45,7 @@ The rules every project follows:
 import contextlib, fcntl, glob, itertools, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-STATE_PROTOCOL = 2     # slot and family-swap locks; the names and fields of marks, leases, registry rows, roles,
-                       # peer slots and listing.json; keeper.json keys; link.json. Gateways of two protocols never serve at once.
+STATE_PROTOCOL = 3     # Protocol 2 workers interpret run controls by name and can widen an ID-based pause to a project.
 _on_state = []         # what use_state() repoints: this module's paths, then every module's that registered with on_state()
 
 

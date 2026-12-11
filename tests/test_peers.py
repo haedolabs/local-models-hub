@@ -1064,11 +1064,14 @@ def test_two_doors(box):
         t('peers only, a request waiting on a full peer that goes down is answered 503 at once, not at its timeout',
           full and waited_ and got.get('q10', (0,))[0] == 503 and seconds_ < 3 and 'q10' not in [s_[1] for s_ in B.seen],
           (full, waited_, got.get('q10', (0,))[0], round(seconds_, 1)))
-        from localmodels import batches
+        from localmodels import batches, runs
         fingerprint = batches.pin(peers.fingerprint(rows[0]))
+        run_id = runs.declare('proj', 'pinned routing')['run_id']
         def pinned(allowed, value=fingerprint):
-            req = urllib.request.Request(url + '/hub/infer/chat', data=json.dumps(dict(model=F, messages=[], tag='pinned')).encode(),
-                                         headers={'X-Batch-Pin': value, 'X-Batch-Peers': allowed, 'Content-Type': 'application/json'})
+            req = urllib.request.Request(url + batches.GENERATION_ROUTES['/v1/chat/completions'],
+                                         data=json.dumps(dict(model=F, messages=[], tag='pinned')).encode(),
+                                         headers={'X-Batch-Pin': value, 'X-Batch-Peers': allowed, 'X-Project': 'proj',
+                                                  'X-Run-ID': run_id, 'Content-Type': 'application/json'})
             try:
                 with urllib.request.urlopen(req, timeout=10) as r: return r.status
             except urllib.error.HTTPError as e: return e.code

@@ -433,11 +433,12 @@ def run(procs):
           and not out.get('done'), (r, hm.errors[:3], out))
         t('its marks are gone from the shared view', H.wait_for(lambda: not [m for m in llmshare.inflight() if m.get('hub_pid') == old], 5))
 
-        print('a shared-state protocol change: no overlap (the old one drains first), nothing refused')
+        print('run-ID and name-only controls: no overlap across the protocol boundary')
         current = llmshare.STATE_PROTOCOL
-        r8 = build_from(r4, 'r8', lambda d: _sub(os.path.join(d, 'localmodels', 'llmshare.py'), f'STATE_PROTOCOL = {current} ', f'STATE_PROTOCOL = {current+1} '))
-        t("the release says its own shared-state protocol (read from its files, not from the process that built it)",
-          json.load(open(os.path.join(r8, 'RELEASE.json'))).get('state_protocol') == current + 1)
+        name_only = 2
+        r8 = build_from(r4, 'r8', lambda d: _sub(os.path.join(d, 'localmodels', 'llmshare.py'), f'STATE_PROTOCOL = {current} ', f'STATE_PROTOCOL = {name_only} '))
+        t("a run-ID worker and a release with name-only controls declare different shared-state protocols",
+          current != name_only and SUP.release_info(r8)['state_protocol'] == name_only)
         idle()
         old_health = H.health(PORT)
         with H.held_stream(PORT, up) as stream:
