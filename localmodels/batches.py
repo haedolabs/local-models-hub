@@ -8,6 +8,7 @@ import base64
 import concurrent.futures as cf
 import contextlib
 import fcntl
+import functools
 import glob
 import hashlib
 import http.client
@@ -188,7 +189,43 @@ def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, m
         return _create(namespace, scope, project, jobs, submission=signature, **options)
 
 
+def _legacy_plan_marker(body):
+    key = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+    return Path(runs.PLANS, 'legacy-batch-phases', key)
+
+
+def _remember_legacy_plan(spec):
+    if not spec.get('run') or spec['endpoint'] or spec['total'] < 2: return
+    body = dict(project=spec['project'], run=spec['run'], end=False,
+                phases=[dict(name=spec['phase'], items=spec['total'])])
+    marker = _legacy_plan_marker(body)
+    marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker.touch(mode=0o600)
+
+
+@functools.lru_cache(maxsize=1)
+def _remember_queued_legacy_plans(state):
+    # The incompatible handoff stops the old launcher before a new worker accepts.
+    for d in queued():
+        try:
+            with database(d) as db: spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+        except sqlite3.OperationalError:
+            if not os.path.isfile(os.path.join(d, DB)): continue  # pruned after enumeration
+            raise
+        if not spec.get('run_id'): _remember_legacy_plan(spec)
+
+
+def legacy_plan(body):
+    if set(body) != {'project', 'run', 'phases', 'end'} or body['end'] is not False: return False
+    phases = body['phases']
+    if not isinstance(phases, list) or len(phases) != 1 or not isinstance(phases[0], dict): return False
+    if set(phases[0]) != {'name', 'items'}: return False
+    _remember_queued_legacy_plans(llmshare.SHARED)
+    return _legacy_plan_marker(body).is_file()
+
+
 def _bind(spec, run_id=None, legacy=False):
+    if legacy: _remember_legacy_plan(spec)  # before migration can replace the original run name
     namespace, default = spec['job'].split('/')
     name = spec.get('run') or (None if run_id else default)
     phases = [dict(name=spec['phase'], items=spec['total'])]
@@ -201,6 +238,9 @@ def _bind(spec, run_id=None, legacy=False):
                 and p.get('namespace') in (None, namespace)):
             # The old label has been reused. Keep its job inspectable without reopening either execution.
             p = runs.declare(spec['project'], default + '-' + uuid.uuid4().hex, phases, end=True, namespace=namespace)
+    if legacy and spec.get('run') != p['run']:
+        # A reserved old runner might first open its database after migration.
+        _remember_legacy_plan(dict(spec, run=p['run']))
     spec.update(run=p['run'], run_id=p['run_id'])
     folder = os.path.join(runs.PLANS, 'ids', p['run_id'] + '.jobs')
     os.makedirs(folder, exist_ok=True)

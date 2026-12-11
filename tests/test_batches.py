@@ -563,6 +563,61 @@ class Durable(unittest.TestCase):
             perform.assert_not_called()
         self.assertEqual(batches.status(folder), state)
 
+    def test_legacy_agent_plan_after_name_reuse(self):
+        from localmodels import gateway, runs
+        options = dict(run='shared', phase='old phase', submission_key='original',
+                       jobs=[dict(label=str(i), prompt='answer') for i in range(2)])
+        def submit():
+            return batches.api('POST', '/hub/batches', json.dumps(options), 'application/json', self.project)
+        with patch.object(batches, '_bind'), patch.object(batches, 'identity', return_value=None), \
+             patch.object(batches, 'model_info', return_value=(MODEL, 'pin', 4096)):
+            code, receipt = submit()
+        self.assertEqual(code, 202)
+        folder = batches.locate(mcp_server.AGENTS, receipt['job'])
+        with batches.database(folder) as db: spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+        project = spec['project']
+        phase = dict(name=spec['phase'], items=spec['total'])
+        old_body = dict(project=project, run='shared', phases=[phase], end=False)
+        server = gateway.Server(('127.0.0.1', 0), gateway.Door)
+        self.addCleanup(server.server_close)
+        # A complete v3 POST can outlive the caller in the shared listener's backlog.
+        import http.client
+        conn = http.client.HTTPConnection('127.0.0.1', server.server_port)
+        with batches.lock(folder, 'runner.lock'):
+            conn.request('POST', '/hub/runs', body=json.dumps(old_body))
+            conn.close()
+            batches._remember_queued_legacy_plans.cache_clear()  # the first worker after the handoff
+            self.assertTrue(batches.legacy_plan(old_body))
+            rid = batches.identity(folder)
+        runs.declare(project, 'shared', end=True, run_id=rid)
+        successor = runs.declare(project, 'shared', [dict(name='new phase', items=7)])
+        url = f'http://127.0.0.1:{server.server_port}/hub/runs'
+        def post(body):
+            req = batches.urllib.request.Request(url, data=json.dumps(body).encode())
+            with llmshare.urlopen(req, timeout=5) as response: return json.load(response)
+        with patch.object(gateway, 'PORT', server.server_port):
+            with patch.object(server, 'process_request', server.process_request_thread): server.handle_request()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+            self.assertEqual(runs.current(project, 'shared'), successor)
+            with patch.object(gateway.whois, 'caller_pid', return_value=None), self.assertRaises(HTTPError) as ambiguous:
+                post(old_body)
+            self.assertEqual(ambiguous.exception.code, 409)
+            ambiguous.exception.close()
+            with patch.object(gateway.whois, 'caller_pid', return_value=123), \
+                 patch.object(gateway.whois, 'args_env', return_value=(['python', 'localmodels', 'agent-run', folder], {})), \
+                 self.assertRaises(HTTPError) as runner:
+                post(old_body)
+            self.assertEqual(runner.exception.code, 409)
+            runner.exception.close()
+            self.assertEqual(runs.current(project, 'shared'), successor)
+            with patch.object(gateway.whois, 'caller_pid', return_value=123), \
+                 patch.object(gateway.whois, 'args_env', return_value=(['python', 'client.py'], {})):
+                self.assertEqual(post(old_body)['run_id'], successor['run_id'])
+            self.assertEqual(post(dict(old_body, phases=[dict(name='another phase', items=2)]))['run_id'], successor['run_id'])
+            self.assertEqual(post(dict(old_body, run_id=successor['run_id']))['run_id'], successor['run_id'])
+        self.assertEqual(submit(), (202, dict(ok=True, job=receipt['job'], run_id=rid)))
+
     def test_unbound_pinned_inference_requires_peer_link(self):
         from localmodels import gateway, peers
         local = gateway.Server(('127.0.0.1', 0), gateway.Door)

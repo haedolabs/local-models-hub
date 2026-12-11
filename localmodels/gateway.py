@@ -1562,6 +1562,12 @@ class Door(http.server.BaseHTTPRequestHandler):
                 scope = self.headers.get('X-Project')
                 if scope and j.get('project') and scope != j['project']: return self._send(400, dict(error='project mismatch'))
                 project = llmshare.clean(scope or j.get('project'), 80)
+                if not scope and batches.legacy_plan(j):
+                    # A timed-out POST may still be in the listener backlog after its runner exits.
+                    pid = whois.caller_pid(self.connection)
+                    args = whois.args_env(pid)[0] if pid else []
+                    if not args or args[-2:-1] == ['agent-run'] or whois.caller_pid(self.connection) != pid or client_gone(self.connection):
+                        return self._send(409, dict(error='ambiguous legacy batch phase declaration; specify run_id'))
                 try:
                     if 'run_id' in j: project = runs.resolve(j['run_id'], project, j.get('run'))['project']
                     plan = runs.declare(project or self._own_project() or 'unknown', j.get('run'), j.get('phases'), end=j.get('end', False), run_id=j.get('run_id'))
