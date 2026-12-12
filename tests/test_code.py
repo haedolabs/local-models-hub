@@ -524,6 +524,13 @@ def main():
         t("no row of its own for the alerts: they sit in the header's second row, between the window and the actions, the banner with them",
           'class="hrow two"' in head and 'id="alerts"' in head and 'id="banner"' in head and head.find('id="range"') < head.find('id="alerts"') < head.find('id="power"')
           and '.wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 3fr) minmax(0, 2fr) auto;' in page)
+        one, two = head[:head.find('class="hrow two"')], head[head.find('class="hrow two"'):]
+        t("the header's first row holds the hub's own status chips at their full width (the subtitle yields to them); the extensions sit in the second row, "
+          'between the alerts and the actions, and give way to an alert',
+          'id="ext-chips"' not in one and two.find('id="alerts"') < two.find('id="ext-chips"') < two.find('id="power"')
+          and '.hrow.one { display: flex;' in page and '.h-status { flex: 0 1 auto;' in page and 'minmax(0, 62%)' not in page
+          and '.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content) auto;' in page
+          and '.hrow.two:has(#alerts > .alert, #banner.on) { grid-template-columns: auto minmax(30%, 1fr) minmax(0, max-content) auto; }' in page)
         t("the Runs panel's title and hint share a line, and a run's figures take five columns, so its block is no taller than who sent it",
           '<div class="card-head inline" id="runs-head">' in page and '.rstats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));' in page)
         kp = page[page.find('<section class="kpis">'):page.find('</section>', page.find('<section class="kpis">'))]
@@ -540,7 +547,7 @@ def main():
         t('the boxes hold still across refreshes: tiles take fixed shares of the row (never their text\'s width), each header row is one line '
           '(the chips shrink, a second alert waits behind "+N more"), a legend stays on one line, and the Runs panel\'s height is held (it grows at once, '
           'and shrinks only after a minute of needing less)',
-          '.kpis > .card { flex: 1 1 0; min-width: 0; }' in page and '.h-status { flex-wrap: nowrap;' in page and 'id="alerts-more"' in page
+          '.kpis > .card { flex: 1 1 0; min-width: 0; }' in page and '.h-status, .h-ext { flex-wrap: nowrap;' in page and 'id="alerts-more"' in page
           and '.legend { display: flex; flex-wrap: nowrap;' in page and 'function steady(box, key)' in page and "steady($('runs-card'), 'runs')" in page
           and 'STEADY_FOR = 60000' in page)
         t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a pause with no request now from its own line): '

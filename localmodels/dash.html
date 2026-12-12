@@ -57,24 +57,30 @@ body { font: 13px/1.4 "Libre Franklin", system-ui, -apple-system, "Segoe UI", sa
 .wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 3fr) minmax(0, 2fr) auto; gap: 10px; padding: 10px 16px 8px; }
 @media (max-height: 700px), (max-width: 1100px) { body { overflow: auto; } .wrap { height: auto; grid-template-rows: none; } .card { min-height: 220px; } }
 @media (max-width: 700px) {
-  .hrow.one, .hrow.two { grid-template-columns: 1fr; } .h-status, .h-actions { justify-content: flex-start; }
+  .hrow.one { flex-direction: column; align-items: stretch; } .hrow.one > .title { display: flex; } .hrow.one .sub { margin-left: 0; } .hrow.two, .hrow.two:has(#alerts > .alert, #banner.on) { grid-template-columns: minmax(0, 1fr); }
+  .h-status, .h-actions, .h-ext { justify-content: flex-start; }
   .kpis { flex-wrap: wrap; } .kpis > .card { flex: 1 1 45%; }
   .row.a, .row.b, .row.c { grid-template-columns: 1fr; }
   .card .body { overflow: auto; } .wrap { padding: 8px; }
 }
-header { display: flex; flex-direction: column; gap: 6px; }
-.hrow.one { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 62%); align-items: center; gap: 6px 20px; }   /* name | status: fixed widths, so a chip's changing words never move the row */
-.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; min-height: 28px; }   /* view | alerts | actions: the alerts take the space between, no row of their own */
+header { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.hrow.one { display: flex; align-items: center; gap: 6px 20px; }   /* name | status: the chips at their own width, flush right; the subtitle takes what is left */
+.hrow.one > .title { display: contents; } .hrow.one .sub { flex: 1 9999 auto; margin-left: -6px; }   /* the subtitle gives its width up before a chip is cut */
+.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content) auto; align-items: center; gap: 6px 16px; min-height: 28px; }   /* view | alerts | extensions | actions: no row of their own */
+.hrow.two:has(#alerts > .alert, #banner.on) { grid-template-columns: auto minmax(30%, 1fr) minmax(0, max-content) auto; }   /* an alert keeps its room: the extensions shrink first */
 .h-alerts { min-width: 0; display: flex; align-items: center; gap: 8px; } #alerts { min-width: 0; flex: 0 1 auto; }
 .h-alerts .alert, .h-alerts #banner { padding: 3px 12px; } .h-alerts .alert { margin-bottom: 4px; align-items: center; }
 #alerts:not(.open) > .alert { margin-bottom: 0; } #alerts:not(.open) > .alert:nth-child(n+2) { display: none; }   /* one line: the rest wait behind "+N more" */
 #alerts:not(.open) > .alert > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 #alerts-more { flex: none; }
 .h-alerts .alert .ico { margin-top: 0; }
-.h-status, .h-actions, .h-view { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink-2); }
-.h-status, .h-actions { justify-content: flex-end; }
-.h-status { flex-wrap: nowrap; overflow: hidden; min-width: 0; } .h-actions { flex-wrap: nowrap; } .h-status .chip { max-width: 100%; min-width: 0; }   /* one line: chips shrink, never wrap */   /* a long status ends in an ellipsis, its whole text the tooltip */
-.h-status .chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-status, .h-actions, .h-view, .h-ext { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; color: var(--ink-2); }
+.h-status, .h-actions, .h-ext { justify-content: flex-end; }
+.h-status { flex: 0 1 auto; }
+.h-status, .h-ext { flex-wrap: nowrap; overflow: hidden; min-width: 0; padding: 1px; } .h-actions { flex-wrap: nowrap; }   /* one line: chips shrink, never wrap */
+.h-status .chip, .h-ext .chip { max-width: 100%; min-width: 0; }   /* a long status ends in an ellipsis, its whole text the tooltip */
+.h-status .chip > span, .h-ext .chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-ext .chip > .go { flex: none; overflow: visible; }
 .btn.act { color: var(--ink); box-shadow: 0 0 0 1px var(--pin); }   /* an action that changes the hub, never mistaken for a view setting */
 #foot-left { display: inline-flex; gap: 12px; align-items: baseline; }
 h1 { margin: 0; line-height: 0; }
@@ -338,10 +344,11 @@ footer b { color: var(--ink-2); font-weight: 500; }
 <div class="wrap">
   <header>
     <div class="hrow one"><div class="title"><h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="7 -69 1491 72" role="img" aria-label="__HUB_NAME__"><title>__HUB_NAME__</title><path class="a" fill="currentColor" d="M90.5 -15.2L35.4 -15.2L35.4 -66.8L8.4 -66.8L8.4 0L90.5 0ZM146.9 -67.9C123.6 -67.9 102.9 -58.5 102.9 -33.4C102.9 -8.3 123.6 1.1 146.9 1.1C170.2 1.1 189.8 -8.3 189.8 -33.4C189.8 -58.5 170.2 -67.9 146.9 -67.9ZM146.9 -14.3C136.9 -14.3 131.7 -19.7 131.7 -30.4L131.7 -36.4C131.7 -47.1 136.9 -52.5 146.9 -52.5C157 -52.5 162.2 -47 162.2 -36.4L162.2 -30.4C162.2 -19.8 157 -14.3 146.9 -14.3ZM234.7 -33.4C234.7 -46.4 241.3 -52.7 253.3 -52.7C263.5 -52.7 271.6 -49.3 277.1 -45L289 -61.2C280.8 -65.7 266.8 -67.9 251 -67.9C224.7 -67.9 206 -55.3 206 -33.4C206 -11.8 224.3 1.1 250 1.1C265.8 1.1 281.9 -1.1 290.1 -5.6L278.2 -21.8C272.7 -17.5 263.2 -14.1 253 -14.1C241.3 -14.1 234.7 -20.1 234.7 -33.4ZM325.3 0L328.6 -7.6L356 -7.6L359.2 0L386 0L357.6 -66.8L330.6 -66.8L300.9 0ZM342.4 -39.4L342.8 -39.4L349.9 -22.4L335 -22.4ZM482.5 -15.2L427.4 -15.2L427.4 -66.8L400.4 -66.8L400.4 0L482.5 0ZM609.7 -66.8L594.4 -36.2L579.3 -66.8L536.5 -66.8L536.5 0L559 0L559 -47.4L583.5 0L600.5 0L623.7 -46.7L623.7 0L650.7 0L650.7 -66.8ZM713.1 -67.9C689.8 -67.9 669.1 -58.5 669.1 -33.4C669.1 -8.3 689.8 1.1 713.1 1.1C736.4 1.1 756 -8.3 756 -33.4C756 -58.5 736.4 -67.9 713.1 -67.9ZM713.1 -14.3C703.1 -14.3 697.9 -19.7 697.9 -30.4L697.9 -36.4C697.9 -47.1 703.1 -52.5 713.1 -52.5C723.2 -52.5 728.4 -47 728.4 -36.4L728.4 -30.4C728.4 -19.8 723.2 -14.3 713.1 -14.3ZM821.3 0C841.6 0 858.6 -13.6 858.6 -33.4C858.6 -53.2 841.9 -66.8 821.6 -66.8L774.5 -66.8L774.5 0ZM815.2 -51.6C823.8 -51.6 829.9 -44 829.9 -33.4C829.9 -22.8 823.8 -15.2 815.6 -15.2L801.5 -15.2L801.5 -51.6ZM959.1 -15.2L904 -15.2L904 -26.3L943.5 -26.3L943.5 -41.3L904 -41.3L904 -51.6L958.4 -51.6L958.4 -66.8L877 -66.8L877 0L959.1 0ZM1058.6 -15.2L1003.5 -15.2L1003.5 -66.8L976.5 -66.8L976.5 0L1058.6 0ZM1075.6 -45.4C1075.6 -31.3 1087.1 -24 1109.5 -24L1120.7 -24C1125.6 -24 1127.7 -21.9 1127.7 -19.4C1127.7 -16.3 1125.5 -14.6 1119.2 -14.6L1109.6 -14.6C1097.5 -14.6 1089.1 -17 1082.2 -21.4L1072.7 -5.3C1083.9 -1.1 1095.8 1 1107.2 1L1122.8 1C1143.6 1 1153.4 -9.4 1153.4 -22.1C1153.4 -34.8 1144.7 -44 1127.6 -44L1107 -44C1102.8 -44 1100.5 -45.3 1100.5 -48.1C1100.5 -51 1102.8 -52.3 1107.6 -52.3L1116.7 -52.3C1126 -52.3 1134.4 -50.8 1141.4 -47.8L1148.9 -62.3C1142.9 -65.5 1130.9 -67.8 1119.4 -67.8L1104.7 -67.8C1086.8 -67.8 1075.6 -58.5 1075.6 -45.4Z"/><path class="h" fill="#0f52ba" style="fill: var(--brand)" d="M1208.5 -66.8L1208.5 0L1235.5 0L1235.5 -26.3L1265.1 -26.3L1265.1 0L1292.1 0L1292.1 -66.8L1265.1 -66.8L1265.1 -41.3L1235.5 -41.3L1235.5 -66.8ZM1310.6 -33.4C1310.6 -7.2 1330.6 1.1 1352.7 1.1C1374.8 1.1 1393.7 -7.2 1393.7 -33.4L1393.7 -66.8L1367.9 -66.8L1367.9 -30.4C1367.9 -19.8 1362.8 -14.3 1352.7 -14.3C1342.7 -14.3 1337.6 -19.7 1337.6 -30.4L1337.6 -66.8L1310.6 -66.8ZM1496.3 -16.9C1496.3 -24.8 1490.2 -31.2 1478.7 -33.4L1478.7 -33.8C1489 -36 1493.8 -42.8 1493.8 -49.9C1493.8 -61.8 1482.5 -66.8 1464.5 -66.8L1412.2 -66.8L1412.2 0L1467 0C1485.5 0 1496.3 -5.2 1496.3 -16.9ZM1465.1 -46.5C1465.1 -43.6 1462.9 -41.3 1458.2 -41.3L1439.2 -41.3L1439.2 -51.6L1457.8 -51.6C1463 -51.6 1465.1 -49.4 1465.1 -46.5ZM1467.6 -20.8C1467.6 -17.9 1465.5 -15.2 1460.3 -15.2L1439.2 -15.2L1439.2 -26.3L1460.4 -26.3C1465.5 -26.3 1467.6 -23.5 1467.6 -20.8Z"/></svg></h1><span class="sub">LM Studio gateway: clients, instances, slots and peers on this Mac</span></div>
-    <div class="h-status"><span class="chip" id="chip-door"><i></i><span>gateway</span></span><span class="chip" id="chip-lm"><i></i><span>LM Studio</span></span><span class="chip" id="chip-peers" style="display:none"><i></i><span></span></span><span class="chip" id="chip-maint" style="display:none"><i></i><span></span></span><span id="ext-chips" style="display:contents"></span></div></div>
+    <div class="h-status"><span class="chip" id="chip-door"><i></i><span>gateway</span></span><span class="chip" id="chip-lm"><i></i><span>LM Studio</span></span><span class="chip" id="chip-peers" style="display:none"><i></i><span></span></span><span class="chip" id="chip-maint" style="display:none"><i></i><span></span></span></div></div>
     <div class="hrow two"><div class="h-view"><span>Window:</span>
       <div class="seg" id="range"><button data-m="15">15 min</button><button data-m="60" aria-pressed="true">hour</button><button data-m="360">6 h</button><button data-m="1440">24 h</button></div></div>
     <div class="h-alerts"><div id="banner"><b>Gateway unreachable.</b> <span class="ink2">Start it with <code>localmodels start</code>; this page reconnects automatically.</span></div><div id="alerts"></div><button class="btn" id="alerts-more" style="display:none" title="Show every alert (the header grows until you fold them again)"></button></div>
+    <div class="h-ext" id="ext-chips"></div>
     <div class="h-actions"><span class="act-say" id="act-say" role="status" aria-live="polite"></span><button class="btn" id="poll-now" style="display:none" title="Poll every peer now (POST /hub/link): a peer back on its link shows at once">poll now</button><button class="btn act" id="power" style="display:none"></button><button class="btn act" id="peers-only" style="display:none" title="Switch this Mac's local models off and send every request to the peers (POST /hub/off {&quot;peers&quot;: true}): its instances are unloaded once the requests on them finish, nothing is cut, and a request no peer can take gets 503 until turned on">peers only</button><span id="peer-power" style="display:contents"></span></div></div>
   </header>
 
@@ -1347,7 +1354,7 @@ async function get(path) {      // throws with .status when the gateway answered
 }
 function online(ok, e) {        // unreachable (no answer) and answering with an error are told apart
   const answered = !ok && e && e.status;
-  $('banner').style.display = ok ? 'none' : 'block'; document.body.classList.toggle('offline', !ok && !answered);
+  $('banner').style.display = ok ? 'none' : 'block'; $('banner').classList.toggle('on', !ok); document.body.classList.toggle('offline', !ok && !answered);
   if (ok) return;
   $('banner').replaceChildren(...(answered
     ? [el('b', {}, 'Gateway error. '), el('span', {class: 'ink2'}, e.message + '; recorded for localmodels errors. This page retries automatically.')]
@@ -1462,7 +1469,7 @@ async function powerSwitch(b, key, peer, post) {     // the click: confirm a swi
   tickNow();
 }
 // ---- the extensions (GET /hub/extensions): programs on this Mac with a section in the menu-bar app (GUIDE.md
-// "Extensions"), each a chip after the status lights: its page, opened in a new tab; not answering, Start, which runs the
+// "Extensions"), each a chip in the header's second row: its page, opened in a new tab; not answering, Start, which runs the
 // start verb its manifest lists (POST /hub/extensions/run) and opens its page in a tab the click opened, once it answers
 let EXT = [];
 const starting = {};             // id -> {at, tab}: a Start sent, its page not answering yet
