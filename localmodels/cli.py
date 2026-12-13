@@ -2189,8 +2189,8 @@ def release_checks(head):
     missing = set(TESTS) - {name for name, _, _ in suites}
     if missing: print('   not run: ' + ', '.join(sorted(missing)) + '; nothing published'); return 1
     bad = False
-    for name, good, _ in suites:
-        print(f"   {'ok  ' if good else 'FAIL'} {name}"); bad = bad or not good
+    for name, good, note in suites:
+        print(f"   {'ok  ' if good else 'FAIL'} {name}" + ('' if good or not note else f': {note}')); bad = bad or not good
     if bad: print('   inspect the failed suite locally; nothing published'); return 1
     print('2. the plugin check:')
     claude = shutil.which('claude')

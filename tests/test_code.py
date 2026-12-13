@@ -465,6 +465,11 @@ def test_receipts(box):
         with open(os.path.join(repo, 'tests/test_one.py'), 'w') as f: f.write(f"open({runs!r}, 'a').write('run\\n'); print('FAIL  one'); raise SystemExit(1)\n")
         bad = cli.run_tests(); worse = cli.run_tests(reuse=True)
         t('a failing suite leaves no receipt', count() == 5 and not bad[0][1] and not worse[0][1], worse)
+        import contextlib, io
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said): code = cli.release_checks(None)
+        line = next((l for l in said.getvalue().split('\n') if l.strip().startswith('FAIL')), '')
+        t('the push names a failed suite\'s failing checks', code == 1 and 'test_one.py' in line and line.rstrip().endswith('one'), said.getvalue())
         t('the receipts live in the state folder', os.path.isdir(os.path.join(llmshare.SHARED, 'receipts')))
     finally: cli.HOME, cli.TESTS, cli.swiftc = saved
 
