@@ -61,6 +61,31 @@
 - Name the family id, not a replica (`:2`). Set `limit.context` to the family's `context` in `models.json`. `X-Kind: chat` puts OpenCode's requests ahead of queued batch requests. Attribution needs no header: the gateway reads `OPENCODE_SESSION_ID` from the client process and credits a subagent's requests to its root session.
 - OpenCode's background service (`opencode service`) keeps running after the desktop app quits. It applies a changed provider address at once (2.4.3); for any other change, run `opencode service stop` (or `restart`), then start OpenCode. To check: `opencode models` lists only `hub/…` for local models, and `lsof -nP -iTCP:1234`, repeated for a minute, shows no OpenCode process (a discovery connection lasts about 5 s, so one look can miss it).
 
+### Codex
+- Codex (CLI 0.177) takes the gateway as a custom provider over the Responses API; `wire_api = "chat"` is no longer accepted. In `~/.codex/config.toml`:
+
+  ```toml
+  [model_providers.hub]
+  name = "Local models (hub)"
+  base_url = "http://localhost:1235/v1"
+  wire_api = "responses"
+
+  [model_providers.hub.http_headers]
+  X-Kind = "chat"
+  ```
+
+- The provider is inert until selected. A profile selects it without changing Codex's default model: `~/.codex/hub.config.toml`, then `codex -p hub` or `codex exec -p hub`:
+
+  ```toml
+  model_provider = "hub"
+  model = "qwen/qwen3.6-35b-a3b"
+  model_context_window = 65536
+  ```
+
+- Name the family id, not a replica (`:2`), and set `model_context_window` to the family's `context` in `models.json`: Codex has no metadata for a local model and otherwise assumes a fallback window. A custom provider sends no OpenAI credentials.
+- Don't use `codex --oss` or `--local-provider lmstudio`: that provider connects to port 1234 directly and loads the model through `lms` with its own settings, outside the instance manager.
+- Expected at start: a `failed to refresh available models` error (Codex reads `/v1/models` as its own catalog format) and a warning that the model's metadata is missing. Neither affects requests.
+
 ## Request attribution (optional)
 - **The levels: project, run, phase, item.** The *project* is who is using the models (shown on every screen); a *run* (`X-Run`) is one named piece of work inside a project, shown as one bar with its finish time; a *phase* (`X-Phase`, or the phase in `X-Step: extract files 8 of 360`) is one stage of a run, done before the next; an *item* is one unit of a phase (a document checked, a record extracted), however many requests it takes. "Call this project research" sets the project's name (the `name` tool, below), not `X-Run`.
 - **A project names itself once:** the `local-models` MCP tool `name` (`name="research"`, `formerly=["lab"]` for an `X-Project` its scripts used to send, `private=true` to hide its session titles). It covers the project's folder and every name listed, for past requests too, on every screen at once; no restart. From a terminal: `localmodels name project <as seen> <shown>`.
