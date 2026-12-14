@@ -104,7 +104,7 @@ def manual(ident, before, peers=False):
     with llmshare.flocked(OFF + '.lock'):
         now = time.time()
         rec = switched_off() or dict(v=1, at=now, why='', before=sorted(set(before or [])))
-        _write(dict(rec, manual=ident, peers=bool(peers), unloaded=rec.get('unloaded') or now), OFF, locked=True)
+        _write(dict(rec, manual=ident, manual_at=now, peers=bool(peers), unloaded=rec.get('unloaded') or now), OFF, locked=True)
 
 
 def switch_on():
@@ -184,7 +184,7 @@ def read(now=None):
     reads as maintenance that is on, with no end (off=True)."""
     off = switched_off()
     if off: return dict(v=1, off=True, phase='on', set_at=off['at'], start=off['at'], end=None, minutes=0, why=off.get('why') or '',
-                        unloaded=off.get('unloaded'), before=off.get('before') or [], peers=bool(off.get('peers')), manual=off.get('manual'))
+                        unloaded=off.get('unloaded'), before=off.get('before') or [], peers=bool(off.get('peers')), manual=off.get('manual'), manual_at=off.get('manual_at'))
     rec = _raw()
     if not rec: return None
     now = now or time.time()
@@ -286,7 +286,7 @@ def words(m, now=None):
     now = now or time.time()
     why = f": {m['why']}" if m.get('why') else ''
     if m.get('manual'):
-        return (f"{m['manual']} loaded for manual use since {_clock(m['start'])}; " + ('requests go to peers only' if m.get('peers') else 'requests get 503')
+        return (f"manual use since {_clock(m.get('manual_at') or m['start'])} of {m['manual']}; " + ('requests go to peers only' if m.get('peers') else 'requests get 503')
                 + '; turn on: localmodels on')
     if m.get('off') and m.get('peers'):
         return (f"local models switched off since {_clock(m['start'])}{why}; requests go to peers only"

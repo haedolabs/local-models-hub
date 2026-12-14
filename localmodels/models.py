@@ -692,6 +692,7 @@ def _switch_off(force, why, peers_only):
     rows = llmshare.loaded(fresh=True, force=True)
     if not llmshare.read_ok() and server_up():
         return 503, dict(ok=False, error='switch-off deferred: the loaded instances could not be read')
+    _remember(rows)
     ids = [r['id'] for r in rows]
     blockers = llmshare.swap_blockers(ids) if ids and not peers_only else []
     if blockers and not force:
@@ -760,6 +761,7 @@ def switch_on():
         with llmshare.swapping(wait=120) as got:             # an unload under way finishes first; then no pass reads the record
             if not got: return ['a swap or an unload is under way: retry in a moment (localmodels on)']
             rows = llmshare.loaded(fresh=True, force=True)
+            _remember(rows)
             manual, chat = rec.get('manual'), [b for b in rec.get('before') or [] if not llmshare.embedding(b)]
             kept = [r['id'] for r in rows if r['id'] == manual] if chat and llmshare.family(manual) not in chat else []
             if kept:                                         # the model for manual use gives its memory back first
@@ -917,16 +919,47 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120):
 
 
 # ---------------------------------------------------------------- the dashboard's model switch (GET /hub/models, POST /hub/use)
+LAST_USED = None                                         # last-used.json: {model key: {context, parallel}} for models not in the settings
+
+
+@llmshare.on_state
+def _state_paths(root):
+    global LAST_USED
+    LAST_USED = os.path.join(root, 'last-used.json')
+
+
+def _last_used():
+    try: rec = json.load(open(LAST_USED))
+    except (OSError, ValueError): return {}
+    good = lambda v: type(v) is int and v > 0
+    return {k: v for k, v in rec.items() if isinstance(v, dict) and good(v.get('context')) and good(v.get('parallel'))} if isinstance(rec, dict) else {}
+
+
+def _remember(rows):
+    """Keep the context and slots of each chat model in `rows` that is not in the settings, so a later switch to it offers
+    them again. Called before a model is unloaded, so one loaded by hand is kept too; a failure to write stops nothing."""
+    fams = llmshare.settings().get('families') or {}
+    keys = {f.get('key', b) for b, f in fams.items() if isinstance(f, dict)}
+    new = {r['key']: dict(context=int(r['context']), parallel=int(r['parallel'])) for r in llmshare.chat_rows(rows, fams)
+           if r.get('key') and r['key'] not in keys and r.get('context') and r.get('parallel')}
+    if not new: return
+    try:
+        with llmshare.flocked(LAST_USED + '.lock'):
+            old = _last_used()
+            if any(old.get(k) != v for k, v in new.items()): llmshare._write(LAST_USED, dict(old, **new))
+    except OSError as e: errors.record('model switch: last-used.json', e)
+
+
 def catalog():
     """The downloaded chat models, each with what a switch to it would load and unload: {models: [...], off, peers}, or
     {models: [], error}. A family keeps its settings; another model keeps the context and slots it is loaded with, else
-    32,768 (or its maximum) and 4. `refused` says why it cannot be loaded on this Mac at all."""
+    those it was last loaded with (_remember), else 32,768 (or its maximum) and 4. `refused` says why it cannot be loaded on this Mac at all."""
     disk, rows = downloaded(), llmshare.loaded(fresh=True, force=True)
     conf, off = llmshare.settings(), maint.switched_off()
     out = dict(models=[], off=bool(off), peers=sorted(conf.get('peers') or {}))
     if disk is None: return dict(out, error='lms could not list the downloaded models')
     if not llmshare.read_ok(): return dict(out, error='the loaded instances could not be read')
-    fams, g = conf.get('families') or {}, gpu()
+    fams, g, last = conf.get('families') or {}, gpu(), _last_used()
     chat = {r['id'] for r in llmshare.chat_rows(rows, fams)}
     beside = sum(gb(r.get('size')) for r in rows if r['id'] not in chat)
     for m in disk:
@@ -936,8 +969,9 @@ def catalog():
         mine = [r for r in rows if r['id'] in chat and r.get('key') == key]
         most = int(m.get('maxContextLength') or 0)
         if f is None and mine: ident = mine[0]['id']
-        now = mine[0] if f is None and mine else {}
-        context = int((f or now).get('context') or min(32768, most or 32768))
+        now = mine[0] if f is None and mine else {} if f is not None else last.get(key) or {}
+        context = int((f or now).get('context') or 32768)
+        if f is None and most: context = min(context, most)
         parallel = int((f or now).get('parallel') or 4)
         want, drop = plan(ident, context, parallel, rows)
         size = (m.get('sizeBytes') or 0) / 2**30
@@ -1006,8 +1040,10 @@ def switch_to(key, ident, context=None, parallel=None, serve=True):
             off, conf = maint.switched_off(), llmshare.settings()
             fams = conf.get('families') or {}
             before = sorted({llmshare.family(r['id']) for r in llmshare.loaded(fresh=True, force=True)} & set(fams))
+            _remember(llmshare.loaded())
             code, words = use(key, ident, context, parallel)
             ok = code == 0
+            if ok: _remember(llmshare.loaded(fresh=True, force=True))
             if ok and serve and off:
                 crashes.after_maintenance(llmshare.loaded(fresh=True, force=True), switch_on=True)
                 maint.switch_on()

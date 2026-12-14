@@ -313,6 +313,33 @@ def switching(box):
                 maint.use_started(other, False); models.switch_to(other, other, serve=False)
                 t('manual use that fails to load turns the local models back on', maint.switched_off() is None and [r['id'] for r in here] == [B]
                   and maint.using()['ok'] is False, (here, maint.using()))
+        def offered(key):
+            m = next(m for m in models.catalog()['models'] if m['key'] == key); return m['context'], m['parallel']
+        hand = lambda context, parallel, key=other: dict(row(key, context, parallel), key=key)
+        with patch.object(models, 'load', side_effect=lambda k, i, c, p: (here.append(hand(c, p, k)), (True, 'ok'))[1]), \
+             patch.object(models, 'unload', side_effect=unloading), patch.object(models.recycle, 'oldest_first', return_value=None), \
+             patch.object(models, 'unload_exactly', side_effect=lambda i, **k: (*unloading(i), [i])):
+            models.switch_to(other, other, 16384, 2); models.switch_to(B, B)
+            t('a model is offered again with the context and slots it was last switched to with', offered(other) == (16384, 2), offered(other))
+            here[:] = [hand(65536, 1)]
+            models.switch_to(B, B)
+            t('...or was loaded with by hand, once a switch replaces it', offered(other) == (65536, 1), offered(other))
+            here[:] = [hand(8192, 8)]
+            maint.manual(other, [B]); models.switch_on()
+            t('...or once turning the local models on replaces it', offered(other) == (8192, 8), offered(other))
+            here[:] = [hand(24576, 3)]
+            models.switch_off(force=True); here.clear(); maint.switch_on()
+            t('...or once they are switched off', offered(other) == (24576, 3), offered(other))
+            t("a family keeps its settings, whatever it was loaded with", offered(B) == (4096, 4), offered(B))
+            for bad in ('{', '[]', json.dumps({other: 'x', small: dict(context=999999, parallel=2)}), json.dumps({other: dict(context=True, parallel=0)})):
+                with open(models.LAST_USED, 'w') as f: f.write(bad)
+                if offered(other) != (32768, 4) or offered(small)[0] > 4096: break
+            else: bad = None
+            t('an unreadable or impossible record falls back to the defaults, never past what the model has', bad is None, bad)
+        maint.manual('qwen-style/id', [], peers=True)
+        words = maint.words(maint.read()); maint.switch_on()
+        t("the words for manual use never start with the model's id, so no screen capitalizes it", not words.startswith('qwen') and 'qwen-style/id' in words, words)
+        here[:] = [row()]
         with patch.object(models, 'load', side_effect=lambda k, i, c, p: loading(k, i, c, p) if k == B else (False, 'engine refused')), \
              patch.object(models, 'unload', side_effect=unloading), patch.object(models.recycle, 'oldest_first', return_value=None):
             maint.use_started(other); models.switch_to(other, other)
