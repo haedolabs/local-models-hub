@@ -253,6 +253,20 @@ def server_up(timeout=3):
     return llmshare.server_up(timeout, UP)
 
 
+_switches = []                                           # threads loading models for a person; a draining worker waits for them
+
+
+def switching():
+    """Whether a switch-on or a model switch started here is still loading: cut short, it could leave nothing loaded."""
+    _switches[:] = [th for th in _switches if th.is_alive()]
+    return bool(_switches)
+
+
+def _in_background(name, fn, *args):
+    th = threading.Thread(target=fn, args=args, name=name, daemon=True)
+    th.start(); _switches.append(th)
+
+
 def _switch_on():
     from . import models
     try:
@@ -793,13 +807,13 @@ class Door(http.server.BaseHTTPRequestHandler):
         try: options = json.loads(self._body() or b'{}', parse_constant=invalid_constant)
         except (ValueError, RecursionError): options = None
         if not isinstance(options, dict): raise InputError(400, 'model switch options must be a JSON object')
-        for flag in ('force', 'peers'):
+        for flag in ('force', 'peers', 'serve'):
             if flag in options and not isinstance(options[flag], bool): raise InputError(400, f'{flag} must be a JSON boolean')
         return options
 
     def _switch_on_now(self):
         if not maint.switched_off(): return self._send(200, dict(ok=True, note='not switched off', maintenance=maint.view()))
-        threading.Thread(target=_switch_on, name='switch-on', daemon=True).start()
+        _in_background('switch-on', _switch_on)
         return self._send(202, dict(ok=True, note='switching on: the families loaded before are being loaded'))
 
     def over_link(self, method):
@@ -1496,6 +1510,19 @@ class Door(http.server.BaseHTTPRequestHandler):
                 j = self._switch_options()
                 return self._send(*models.switch_off(j.get('force', False), llmshare.clean(j.get('why'), 100), peers_only=j.get('peers', False)))
             if route == '/hub/on' and method == 'POST': return self._switch_on_now()     # and on again: the reload runs in the background
+            if route == '/hub/models' and method == 'GET':                           # the models this Mac can switch to
+                from . import models
+                return self._send(200, models.catalog())
+            if route == '/hub/use' and method == 'POST':                              # switch to one: checked now, loaded in the background
+                from . import models
+                j = self._switch_options()
+                model, serve = j.get('model'), j.get('serve', True)
+                if not isinstance(model, str) or not model.strip(): return self._send(400, dict(error='model must be a nonempty id'))
+                code, out = models.switch_check(model, j.get('context'), j.get('parallel'), serve)
+                if code != 200: return self._send(code, out)
+                if not maint.use_started(model, serve): return self._send(409, dict(ok=False, error='another model switch is under way'))
+                _in_background('model-switch', models.switch_to, out['key'], model, out['context'], out['parallel'], serve)
+                return self._send(202, dict(out, serve=serve))
             if route in ('/hub/link/off', '/hub/link/on') and method == 'POST':      # a peer's local models off or on (localmodels peer off|on)
                 j = self._switch_options()
                 if not isinstance(j.get('peer'), str) or not j['peer'].strip(): return self._send(400, dict(error='peer must be a nonempty name'))
@@ -1615,7 +1642,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 history = grouped
             return self._send(200, dict(inflight=flying, leases=leases, loaded=llmshare.loaded(), batches=batches.overview(),
                                         last_hour=history, waiting=llmshare.waiting()))
-        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, POST /hub/runs, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
+        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, /hub/models, POST /hub/runs, POST /hub/use, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
 
 
 class Server(http.server.ThreadingHTTPServer):

@@ -911,6 +911,35 @@ def run(box, transport_only=False):
         code, r, h = ask(tag='peers-only-on')
         t('on: answered here again', code == 200 and Fake.seen and Fake.seen[0][1] == 'peers-only-on', (code, Fake.seen))
 
+        print('the door: the dashboard switches models (GET /hub/models, POST /hub/use)')
+        maint.USING = os.path.join(box, 'using.json')
+        from localmodels import models as models_
+        with patch.object(models_, 'catalog', return_value=dict(models=[dict(id='test/other')])):
+            got = json.loads(urllib.request.urlopen(url + '/hub/models', timeout=10).read())
+        t('the models to switch to', got.get('models') == [dict(id='test/other')], got)
+        entered, release, calls = threading.Event(), threading.Event(), []
+        def switch_(*a):
+            calls.append(a); entered.set(); release.wait(10); maint.use_done(True, 'test/other loaded')
+        with patch.object(models_, 'switch_check', return_value=(200, dict(ok=True, id='test/other', key='test/other', context=8192, parallel=2))), \
+             patch.object(models_, 'switch_to', side_effect=switch_):
+            codes = [hub_post('/hub/use', body)[0] for body in (b'{', [], {}, {'model': 3}, {'model': 'x', 'serve': 1})]
+            t('a switch that names no model: 400', codes == [400] * 5 and not calls, codes)
+            code, body = hub_post('/hub/use', {'model': 'test/other', 'context': 8192, 'parallel': 2, 'serve': False})
+            entered.wait(5)
+            t('accepted at once (202), the load in the background', code == 202 and calls == [('test/other', 'test/other', 8192, 2, False)], (code, body, calls))
+            web._cache.clear()
+            snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+            t("the dashboard's snapshot carries it", (snap.get('model_switch') or {}).get('phase') == 'loading' and snap['model_switch']['model'] == 'test/other', snap.get('model_switch'))
+            t('a second switch meanwhile: 409', hub_post('/hub/use', {'model': 'test/other'})[0] == 409 and len(calls) == 1, calls)
+            t('a worker told to drain waits for the switch', gateway.switching())
+            release.set()
+            end = time.time() + 5
+            while gateway.switching() and time.time() < end: time.sleep(0.05)
+            t('...and no longer once it is done', not gateway.switching())
+        with patch.object(models_, 'switch_check', return_value=(409, dict(ok=False, error='in use'))), patch.object(models_, 'switch_to') as never:
+            code, body = hub_post('/hub/use', {'model': 'test/other'})
+            t('a refused switch: its code and why, nothing started', code == 409 and body.get('error') == 'in use' and not never.called, (code, body))
+
         print('the door: an instance that stalls (watchdog.py): its request cut and sent again, nothing new routed to it')
         plan('hang', 'ok'); Fake.hang = 10.0
         got = {}

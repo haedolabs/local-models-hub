@@ -376,7 +376,7 @@ class Worker:
         peers.LINK.leader = False
 
     def drained(self):
-        if self.closing.is_alive() or any(th.is_alive() for th in self.role_threads) or gateway.conns(): return False
+        if self.closing.is_alive() or any(th.is_alive() for th in self.role_threads) or gateway.conns() or gateway.switching(): return False
         if self.im_released_at is not None:                              # the instance manager has moved on, or nobody is there to take it
             holder = llmshare.Role('instance-manager').holder()
             others = [r for r in llmshare.live_gateways() if r.get('pid') != os.getpid()]

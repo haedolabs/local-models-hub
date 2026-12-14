@@ -50,6 +50,7 @@ LOADER = os.path.expanduser('~/Library/LaunchAgents/com.local-models.load-at-log
 START_TRIES, START_GAP = 3, 30                            # loads tried at start, and seconds between them
 EMBED_ROOM = 1.0                                          # GiB free an embedding model's load needs beside its weights
 EMBED_PAUSES = (60, 120, 300)                             # seconds before an embedding family's next try after 1, 2, 3+ failed loads
+DRAIN_WAIT = 1500                                         # seconds a switch to manual use waits for the requests in flight here
 PEER_EMBED_TTL = 180                                      # a front renews a missing embedding once a minute
 KV_ROOM = 1.5                                             # GiB an instance needs within the GPU's limit beside its weights, at least
 _gpu, _cond = {'at': 0.0, 'v': None}, {'at': 0.0, 'v': (0, 0)}
@@ -759,6 +760,17 @@ def switch_on():
         with llmshare.swapping(wait=120) as got:             # an unload under way finishes first; then no pass reads the record
             if not got: return ['a swap or an unload is under way: retry in a moment (localmodels on)']
             rows = llmshare.loaded(fresh=True, force=True)
+            manual, chat = rec.get('manual'), [b for b in rec.get('before') or [] if not llmshare.embedding(b)]
+            kept = [r['id'] for r in rows if r['id'] == manual] if chat and llmshare.family(manual) not in chat else []
+            if kept:                                         # the model for manual use gives its memory back first
+                with llmshare.swap_guard(kept) as why:
+                    out = unload_exactly(kept[0])[1:] if not why else ('; '.join(why), [])
+                if kept[0] not in out[1]:
+                    words = f'{kept[0]} is loaded for manual use and was not unloaded: {out[0]}'
+                    maint.on_started([]); maint.on_done(False, words)
+                    return [f'switch on failed: {words}']
+                crashes.unloaded_now(out[1])
+                rows = llmshare.loaded(fresh=True, force=True)
             crashes.after_maintenance(rows, switch_on=True)
         fams = rec.get('before')
         if fams is None: fams = list(llmshare.settings().get('families') or {})
@@ -850,14 +862,15 @@ def plan(ident, context=None, parallel=None, rows=None):
     return want, drop
 
 
-def use(key, ident=None, context=None, parallel=None, dry=False):
-    """Swap to one model, with all its copies when it is a family. -> (0 done / 3 refused / 1 failed, words)."""
+def use(key, ident=None, context=None, parallel=None, dry=False, wait=120):
+    """Swap to one model, with all its copies when it is a family; `wait` seconds for another swap to end.
+    -> (0 done / 3 refused / 1 failed, words)."""
     ident = ident or key
     if not (_ok_id(key) and _ok_id(ident)): return 1, f'{key!r} is not a model key'
     f = (llmshare.settings().get('families') or {}).get(llmshare.family(ident)) or {}
     if f.get('kind') == 'embedding': context, parallel = f.get('context'), f.get('parallel')   # its family's settings (load() uses them)
     else: context, parallel = int(context or f.get('context') or 32768), int(parallel or f.get('parallel') or 4)
-    with llmshare.swapping(wait=120) as got:
+    with llmshare.swapping(wait=wait) as got:
         if not got: return 3, 'another swap is under way: try again in a moment'
         rows = llmshare.loaded(fresh=True, force=True)
         if not llmshare.read_ok(): return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
@@ -901,3 +914,112 @@ def use(key, ident=None, context=None, parallel=None, dry=False):
             if not crashes.swapped(ident, want): return 3, 'a requested instance stalled during the swap; awaiting recovery'
     n = len(want)
     return 0, f"{ident} loaded" + (f" as {n} replicas" + (f", {n * parallel} slots" if parallel else '') if n > 1 else '')
+
+
+# ---------------------------------------------------------------- the dashboard's model switch (GET /hub/models, POST /hub/use)
+def catalog():
+    """The downloaded chat models, each with what a switch to it would load and unload: {models: [...], off, peers}, or
+    {models: [], error}. A family keeps its settings; another model keeps the context and slots it is loaded with, else
+    32,768 (or its maximum) and 4. `refused` says why it cannot be loaded on this Mac at all."""
+    disk, rows = downloaded(), llmshare.loaded(fresh=True, force=True)
+    conf, off = llmshare.settings(), maint.switched_off()
+    out = dict(models=[], off=bool(off), peers=sorted(conf.get('peers') or {}))
+    if disk is None: return dict(out, error='lms could not list the downloaded models')
+    if not llmshare.read_ok(): return dict(out, error='the loaded instances could not be read')
+    fams, g = conf.get('families') or {}, gpu()
+    chat = {r['id'] for r in llmshare.chat_rows(rows, fams)}
+    beside = sum(gb(r.get('size')) for r in rows if r['id'] not in chat)
+    for m in disk:
+        key = m.get('modelKey') if isinstance(m, dict) and m.get('type') == 'llm' else None
+        if not _ok_id(key): continue
+        ident, f = next(((b, f) for b, f in fams.items() if isinstance(f, dict) and f.get('key', b) == key), (key, None))
+        mine = [r for r in rows if r['id'] in chat and r.get('key') == key]
+        most = int(m.get('maxContextLength') or 0)
+        if f is None and mine: ident = mine[0]['id']
+        now = mine[0] if f is None and mine else {}
+        context = int((f or now).get('context') or min(32768, most or 32768))
+        parallel = int((f or now).get('parallel') or 4)
+        want, drop = plan(ident, context, parallel, rows)
+        size = (m.get('sizeBytes') or 0) / 2**30
+        need, limit = len(want) * (size + KV_ROOM) + beside, g.get('limit_gb')
+        quant = m.get('quantization')
+        out['models'].append(dict(
+            id=ident, key=key, name=str(m.get('displayName') or key), params=m.get('paramsString'), size=round(size, 1),
+            quant=quant.get('name') if isinstance(quant, dict) else None, max_context=most or None, configured=f is not None,
+            copies=len(want), context=context, parallel=parallel, loaded=len(mine), unloads=drop,
+            current=not drop and all(c in chat for c in want),
+            refused=f'needs {need:.0f} GiB with its KV cache; the GPU limit is {limit:.0f} GiB' if size and limit and need > limit else None))
+    out['models'].sort(key=lambda m: (not m['loaded'], not m['configured'], m['name'].lower()))
+    return out
+
+
+def switch_check(ident, context=None, parallel=None, serve=True):
+    """Whether a switch to this model may start, before anything is unloaded. A run using the models here refuses it, except
+    for manual use with peers: its requests move there (switch_to). -> (HTTP code, body)."""
+    no = lambda code, words: (code, dict(ok=False, error=words))
+    m, off = maint.on(), maint.switched_off()
+    if m and not off: return no(409, 'in maintenance: end it first (localmodels maintenance off)')
+    if off and not off.get('unloaded'): return no(409, 'switching off: the instances here are still being unloaded')
+    have = catalog()
+    if have.get('error'): return no(503, have['error'])
+    row = next((r for r in have['models'] if r['id'] == ident), None)
+    if not row: return no(404, f'{ident} is not a downloaded chat model')
+    if row['refused']: return no(409, f"{row['name']} {row['refused']}")
+    for name, value, most in (('context', context, row['max_context'] or 2**24), ('parallel', parallel, 64)):
+        if value is None: continue
+        if type(value) is not int or not 1 <= value <= most: return no(400, f'{name} must be an integer from 1 to {most}')
+        if row['configured'] and value != row[name]: return no(400, f"{name} is {row[name]} in models.json for this family")
+    if serve or off or not have['peers']:
+        code, words = use(row['key'], ident, context or row['context'], parallel or row['parallel'], dry=True, wait=0)
+        if code: return no(409, words)
+    return 200, dict(ok=True, id=ident, key=row['key'], context=context or row['context'], parallel=parallel or row['parallel'])
+
+
+def _drain_to_peers():
+    """This Mac's local models switched off to peers only, and its instances unloaded once the requests on them finish.
+    -> why it did not happen, or None."""
+    code, body = switch_off(peers_only=True, why='model switch')
+    if code != 200: return body.get('error') or 'the local models could not be switched off'
+    end = time.time() + DRAIN_WAIT
+    while time.time() < end:
+        off = maint.switched_off()
+        if not off: return 'the local models were turned on meanwhile'
+        if off.get('unloaded'): return None
+        off_pass(off)
+        if not (maint.switched_off() or {}).get('unloaded'): time.sleep(2)
+    return f'requests were still in flight on this Mac after {DRAIN_WAIT // 60} min'
+
+
+def switch_to(key, ident, context=None, parallel=None, serve=True):
+    """Switch to one model and record the outcome (maint.use_done). serve: projects reach it through the gateway, and local
+    models that were off are turned on once it is loaded. Otherwise it is for manual use: the local models are off with it
+    loaded, and requests go to the peers, if there are any; the requests in flight here finish first. A switch that fails
+    while on loads the earlier families again; one that fails while off leaves them off."""
+    ok, words, drained = False, '', False
+    try:
+        if not serve and not maint.switched_off() and llmshare.settings().get('peers'):
+            row = next((m for m in catalog()['models'] if m['id'] == ident), None)
+            drained = not (row and row['current'] and (context or row['context'], parallel or row['parallel']) == (row['context'], row['parallel']))
+            why = _drain_to_peers() if drained else None
+            if why: raise RuntimeError(why)
+        with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')):
+            off, conf = maint.switched_off(), llmshare.settings()
+            fams = conf.get('families') or {}
+            before = sorted({llmshare.family(r['id']) for r in llmshare.loaded(fresh=True, force=True)} & set(fams))
+            code, words = use(key, ident, context, parallel)
+            ok = code == 0
+            if ok and serve and off:
+                crashes.after_maintenance(llmshare.loaded(fresh=True, force=True), switch_on=True)
+                maint.switch_on()
+            elif ok and not serve:
+                maint.manual(ident, before, peers=bool(conf.get('peers')))
+            elif not ok and not off:
+                have = _listed()
+                if have is not None and any(b not in have for b in before):
+                    words += '; ' + '; '.join(_load_back(before, have, 'the failed switch'))
+    except Exception as e:
+        errors.record('model switch', e); ok, words = False, str(e) or type(e).__name__
+    if drained and not ok and maint.switched_off(): words += '; ' + '; '.join(switch_on())
+    maint.use_done(ok, words)
+    crashes.nudge()
+    return ok, words

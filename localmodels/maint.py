@@ -24,19 +24,23 @@ Peers only (`localmodels off --peers`, the dashboard's "peers only"): this Mac's
 with peers=True: nothing is loaded, reloaded or started here, every instance is unloaded once the requests in flight on it
 finish), while the gateway keeps admitting requests and sends every one to its peers' slots; a request no peer can take
 gets 503 with Retry-After. refusing() is what the gateway reads: maintenance that is on, or switched off without peers.
+
+Manual use (the dashboard's "switch model", models.switch_to): one model is loaded here while the local models are switched
+off (off.json with manual=<its id>), so a person has it alone and projects' requests go to the peers.
 """
 import contextlib, json, os, re, time
 
 from . import llmshare
 
-FILE = OFF = SWITCHING = None                            # maintenance.json, off.json, switching.json in the shared state (_state_paths)
-SHOWN_FOR = 120                                          # seconds switching.json shows a switch-on's outcome after it ends
+FILE = OFF = SWITCHING = USING = None                    # maintenance.json, off.json, switching.json, using.json in the shared state (_state_paths)
+SHOWN_FOR = 120                                          # seconds a switch-on's or a model switch's outcome shows after it ends
+FAILED_FOR = 1800                                        # ... and a failed model switch, unless a later one replaces it
 
 
 @llmshare.on_state
 def _state_paths(root):
-    global FILE, OFF, SWITCHING
-    FILE, OFF, SWITCHING = (os.path.join(root, f) for f in ('maintenance.json', 'off.json', 'switching.json'))
+    global FILE, OFF, SWITCHING, USING
+    FILE, OFF, SWITCHING, USING = (os.path.join(root, f) for f in ('maintenance.json', 'off.json', 'switching.json', 'using.json'))
 
 
 QUIET_FOR = 120          # "after the batches": no batch request for this long, then it starts
@@ -94,6 +98,15 @@ def off_done(at, words=''):
             _write(dict(rec, unloaded=time.time(), unload_words=str(words)[:300]), OFF, locked=True)
 
 
+def manual(ident, before, peers=False):
+    """`ident` is loaded for manual use: the local models are switched off with it left loaded, and projects' requests go
+    to the peers, if there are any. Already off: the families to restore stay as they were."""
+    with llmshare.flocked(OFF + '.lock'):
+        now = time.time()
+        rec = switched_off() or dict(v=1, at=now, why='', before=sorted(set(before or [])))
+        _write(dict(rec, manual=ident, peers=bool(peers), unloaded=rec.get('unloaded') or now), OFF, locked=True)
+
+
 def switch_on():
     """Clear the off record under the same transaction lock as switch_off/off_done."""
     with llmshare.flocked(OFF + '.lock'):
@@ -115,8 +128,8 @@ def on_done(ok, words=''):
         if rec: _write(dict(rec, done=time.time(), ok=bool(ok), words=str(words)[:300]), SWITCHING, locked=True)
 
 
-def _switching_raw():
-    try: rec = json.load(open(SWITCHING))
+def _switching_raw(path=None):
+    try: rec = json.load(open(path or SWITCHING))
     except (OSError, ValueError): return None
     return rec if isinstance(rec, dict) and rec.get('at') else None
 
@@ -124,14 +137,36 @@ def _switching_raw():
 def switching(now=None):
     """The switch-on the screens show: {at, families, done, ok, words, phase}; phase 'loading' while it runs, 'done' for
     SHOWN_FOR seconds after it ends; None otherwise, and when the process that ran it died mid-way."""
-    rec, now = _switching_raw(), now or time.time()
+    # A successful notice is transient; a failed restore stays visible until a later attempt replaces it.
+    return _progress(_switching_raw(), now or time.time(), float('inf'))
+
+
+def _progress(rec, now, failed_for):
     if not rec: return None
-    if rec.get('done'):
-        # A successful notice is transient; a failed restore stays visible until a later attempt replaces it.
-        return dict(rec, phase='done') if not rec.get('ok') or now - rec['done'] < SHOWN_FOR else None
+    if rec.get('done'): return dict(rec, phase='done') if now - rec['done'] < (SHOWN_FOR if rec.get('ok') else failed_for) else None
     try: os.kill(int(rec.get('pid') or 0), 0); alive = bool(rec.get('pid'))
     except (OSError, ValueError): alive = False
     return dict(rec, phase='loading') if alive and now - rec['at'] < 1800 else None
+
+
+def use_started(model, serve=True):
+    """Reserve the one model switch that may run at a time (models.switch_to). -> False while another is under way."""
+    with llmshare.flocked(USING + '.lock'):
+        cur = using()
+        if cur and cur['phase'] == 'loading': return False
+        _write(dict(v=1, at=time.time(), pid=os.getpid(), model=model, serve=bool(serve), done=None, ok=None, words=''), USING, locked=True)
+        return True
+
+
+def use_done(ok, words=''):
+    with llmshare.flocked(USING + '.lock'):
+        rec = _switching_raw(USING)
+        if rec: _write(dict(rec, done=time.time(), ok=bool(ok), words=str(words)[:400]), USING, locked=True)
+
+
+def using(now=None):
+    """The model switch the screens show: {at, model, serve, done, ok, words, phase}, with switching()'s phases, or None."""
+    return _progress(_switching_raw(USING), now or time.time(), FAILED_FOR)
 
 
 def _raw():
@@ -149,7 +184,7 @@ def read(now=None):
     reads as maintenance that is on, with no end (off=True)."""
     off = switched_off()
     if off: return dict(v=1, off=True, phase='on', set_at=off['at'], start=off['at'], end=None, minutes=0, why=off.get('why') or '',
-                        unloaded=off.get('unloaded'), before=off.get('before') or [], peers=bool(off.get('peers')))
+                        unloaded=off.get('unloaded'), before=off.get('before') or [], peers=bool(off.get('peers')), manual=off.get('manual'))
     rec = _raw()
     if not rec: return None
     now = now or time.time()
@@ -250,6 +285,9 @@ def words(m, now=None):
     if not m: return ''
     now = now or time.time()
     why = f": {m['why']}" if m.get('why') else ''
+    if m.get('manual'):
+        return (f"{m['manual']} loaded for manual use since {_clock(m['start'])}; " + ('requests go to peers only' if m.get('peers') else 'requests get 503')
+                + '; turn on: localmodels on')
     if m.get('off') and m.get('peers'):
         return (f"local models switched off since {_clock(m['start'])}{why}; requests go to peers only"
                 + ('' if m.get('unloaded') else ' (unloading once the requests in flight here finish)') + '; turn on: localmodels on')
@@ -280,7 +318,7 @@ def view(now=None):
     """What the screens show: {phase, start, end, minutes, why, words}, or None."""
     m = read(now=now)
     return dict(phase=m['phase'], start=m.get('start'), end=m.get('end'), minutes=m['minutes'], why=m.get('why'), words=words(m, now),
-                off=bool(m.get('off')), unloaded=m.get('unloaded'), peers=bool(m.get('peers')),
+                off=bool(m.get('off')), unloaded=m.get('unloaded'), peers=bool(m.get('peers')), manual=m.get('manual'),
                 inflight=(len(local_work()) if m.get('peers') else len(llmshare.inflight())) if m.get('off') and not m.get('unloaded') else None) if m else None
 
 

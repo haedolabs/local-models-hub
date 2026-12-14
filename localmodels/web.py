@@ -206,6 +206,8 @@ def _snapshot():
     except Exception as e: out['maintenance'] = None; errors.record('snapshot: maintenance', e)
     try: out['switching'] = maint.switching()
     except Exception as e: out['switching'] = None; errors.record('snapshot: switching', e)
+    try: out['model_switch'] = maint.using()
+    except Exception as e: out['model_switch'] = None; errors.record('snapshot: model switch', e)
     try:                                          # this Mac's peers (each one's state, the link, the families it serves) and this Mac as a peer
         out['peers'] = peers.view()
         for p in out['peers']:

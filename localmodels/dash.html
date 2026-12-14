@@ -121,6 +121,29 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .act-say .fading { opacity: 0; transition: opacity .8s; }
 @media (prefers-reduced-motion: reduce) { .btn.busy::after, .act-say .busy i { animation: none; } .act-say .fading { transition: none; } }
 #alerts:empty { display: none; }
+dialog#use { width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 0; border-radius: 6px; background: var(--plane); color: var(--ink);
+  box-shadow: 0 0 0 1px var(--axis), 0 18px 60px rgba(0,0,0,0.35); overflow: hidden; }
+dialog#use::backdrop { background: color-mix(in srgb, var(--plane) 62%, transparent); }
+dialog#use form { display: flex; flex-direction: column; max-height: calc(100vh - 48px); }
+dialog#use h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; margin: 0; padding: 14px 18px 8px; }
+.use-list { overflow-y: auto; min-height: 120px; border-top: 1px solid var(--ring); border-bottom: 1px solid var(--ring); }
+.use-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; padding: 8px 18px; cursor: pointer; }
+.use-row + .use-row { border-top: 1px solid var(--grid); }
+.use-row:hover { background: var(--hover); } .use-row:has(input:checked) { background: var(--track); }
+.use-row:has(input:disabled) { cursor: default; color: var(--muted); } .use-row:has(input:disabled):hover { background: none; }
+.use-row input, .use-mode input { accent-color: var(--brand); margin: 0; }
+.use-row .nm { font-weight: 500; } .use-row .nm, .use-row .id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.use-row .id { grid-column: 2; color: var(--muted); font-size: 11px; user-select: text; }
+.use-row .sz { grid-column: 3; color: var(--ink-2); font-size: 12px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.use-row .tag { grid-column: 3; font-size: 11px; color: var(--ink-2); text-align: right; white-space: nowrap; }
+.use-mode { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px 18px 4px; }
+.use-mode label { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 2px 6px; padding: 8px 10px; border-radius: 4px; box-shadow: 0 0 0 1px var(--ring); cursor: pointer; align-items: center; }
+.use-mode label:has(input:checked) { box-shadow: 0 0 0 1px var(--pin); } .use-mode small { grid-column: 2; color: var(--ink-2); font-size: 11.5px; line-height: 1.35; }
+.use-opts { display: flex; gap: 18px; padding: 8px 18px 0; color: var(--ink-2); min-height: 24px; align-items: center; }
+.use-opts select { font: inherit; color: var(--ink); background: var(--plane); border: 0; border-radius: 4px; box-shadow: 0 0 0 1px var(--ring); padding: 2px 6px; margin-left: 6px; }
+.use-foot { display: flex; align-items: center; gap: 10px; padding: 8px 18px 14px; } .use-plan { flex: 1 1 auto; min-width: 0; min-height: 2.8em; font-size: 12px; line-height: 1.4; color: var(--ink-2); }
+.use-plan.fail { color: var(--ink); } .use-foot .btn { flex: none; padding: 4px 12px; } .use-foot .btn:disabled { color: var(--muted); box-shadow: 0 0 0 1px var(--ring); }
+@media (max-width: 560px) { .use-mode { grid-template-columns: 1fr; } }
 .kpis { display: flex; gap: 6px; }
 .kpis > .card { flex: 1 1 0; min-width: 0; }   /* fixed shares of the row, as the two lines usually need: a value that changes never moves a tile */
 .kpis > :nth-child(1) { flex-grow: 1.4; } .kpis > :nth-child(2) { flex-grow: 1.05; } .kpis > :nth-child(4) { flex-grow: 1.15; } .kpis > :nth-child(5) { flex-grow: 1.6; }
@@ -365,7 +388,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="body" id="runs"></div></section>
 
   <section class="row a">
-    <article class="card" id="models"><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
+    <article class="card" id="models"><div class="card-head"><div><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div></div><button class="btn act" id="use-open" title="Load another downloaded model on this Mac, to serve projects or for manual use">switch model</button></div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
     <article class="card"><div class="card-head"><div><h2>Memory used</h2><div class="hint" id="mem-hint">sampled every 15 s</div></div><button class="btn" data-table="mem">table</button></div>
       <div class="legend" id="mem-legend"></div><div class="chart" id="mem"></div></article>
     <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
@@ -384,6 +407,15 @@ footer b { color: var(--ink-2); font-weight: 500; }
   <footer><span id="foot-left"><span id="clock" class="muted"></span><button class="btn" id="theme" title="Light, dark or the Mac's setting">theme: auto</button><select id="accent" title="The dashboard's color: Haedo Labs™ Sapphire, the Mac's system accent (System Settings > Appearance), or a color of your own" aria-label="Color"><option value="sapphire">color: Haedo Labs™ Sapphire</option><option value="system">color: system accent</option><option value="own">color: your own</option></select><input type="color" id="accent-own" value="#0f52ba" title="Your own color" aria-label="Your own color" hidden></span><span id="about"></span></footer>
 </div>
 <div id="tip"></div>
+<dialog id="use" aria-labelledby="use-title"><form method="dialog">
+  <h2 id="use-title">Switch model on this Mac</h2>
+  <div class="use-list" id="use-list" role="radiogroup" aria-labelledby="use-title"></div>
+  <div class="use-mode" role="radiogroup" aria-label="Who uses it">
+    <label><input type="radio" name="use-mode" value="serve"><b>Serve projects</b><small id="use-serve"></small></label>
+    <label><input type="radio" name="use-mode" value="manual"><b>Manual use</b><small id="use-manual"></small></label></div>
+  <div class="use-opts" id="use-opts"></div>
+  <div class="use-foot"><div class="use-plan" id="use-plan" role="status" aria-live="polite"></div><button class="btn" value="cancel">cancel</button><button class="btn act" id="use-go" type="button">switch</button></div>
+</form></dialog>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -751,6 +783,7 @@ function renderNow() {
     if (up.length < ps.length && ps.every(p => p.state === 'up' || p.state === 'maintenance')) $('chip-peers').querySelector('i').style.background = 'var(--warning)';
     $('ans-hint').textContent = 'by project; dashed line: slots on this Mac and its peers; right edge: now';
   }
+  renderUse();
   const mt = S.maintenance, mc = $('chip-maint');
   mc.style.display = mt ? '' : 'none';
   mc.title = mt ? mt.words : '';
@@ -897,6 +930,8 @@ function renderAlerts() {
   if (S.settings_error) out.push(el('div', {class: 'alert warning', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'), el('span', {}, el('b', {}, 'Settings file not taken: '), S.settings_error)));
   if (S.switching && S.switching.phase === 'done' && S.switching.ok === false) out.push(el('div', {class: 'alert critical', role: 'status'},
     el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'), el('span', {}, el('b', {}, 'Switch-on failed; local models remain off. '), S.switching.words || 'Run localmodels on to retry.')));
+  if (S.model_switch && S.model_switch.phase === 'done' && !S.model_switch.ok) out.push(el('div', {class: 'alert critical', role: 'status'},
+    el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'), el('span', {}, el('b', {}, `Model switch failed: ${S.model_switch.model}. `), S.model_switch.words || '')));
   if (S.write_problem) out.push(el('div', {class: 'alert warning', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'), el('span', {}, el('b', {}, 'Records not written: '), S.write_problem)));
   if (S.errors) out.push(el('div', {class: 'alert warning', role: 'status'}, el('span', {class: 'ico', 'aria-hidden': 'true'}, '!'),
     el('span', {}, el('b', {}, `${S.errors.count} error${S.errors.count === 1 ? '' : 's'} recorded in the last ${S.errors.minutes} min. `),
@@ -943,7 +978,8 @@ function renderModels() {
     el('span', {class: 'fam-name'}, e.id), el('div', {}, el('span', {class: 'badge down', title: e.words || ''}, 'embedding model not loaded')),
     el('div', {class: 'fam-meta'}, e.down ? `reloading after a crash: ${e.words || e.down}` : e.words || '')));
   const seen = new Set(), there = peerBlocks(seen, new Set(fams.map(f => f.id))), mt = S.maintenance;
-  const why = mt && mt.off ? `This Mac: local models switched off since ${clock(mt.start)}` + (mt.unloaded ? ', no instance loaded' : mt.peers ? ', unloading once the requests in flight here finish' : ', unloading once the requests in flight finish')
+  const why = mt && mt.manual ? `This Mac: ${mt.manual} is loaded for manual use` + (mt.peers ? '; requests go to peers only' : '; requests get 503')
+    : mt && mt.off ? `This Mac: local models switched off since ${clock(mt.start)}` + (mt.unloaded ? (fams.length ? '' : ', no instance loaded') : mt.peers ? ', unloading once the requests in flight here finish' : ', unloading once the requests in flight finish')
       + (mt.peers ? '; requests go to peers only' : '; requests get 503')
     : mt && mt.phase === 'on' ? `This Mac: in maintenance; the instance manager loads nothing until it ends` : '';
   if (why) down.unshift(el('div', {class: 'fam-note'}, why + (there.length || fams.length ? '' : '.')));
@@ -1468,6 +1504,85 @@ async function powerSwitch(b, key, peer, post) {     // the click: confirm a swi
   else { delete pend[key]; was[key] = null; b.disabled = false; b.classList.remove('busy'); b.textContent = (peer ? `turn ${peer}` : 'turn models') + (on ? ' on' : ' off'); if (said.get(key) && said.get(key).tone === 'busy') say(key, ''); }
   tickNow();
 }
+// ---- switch model (GET /hub/models, POST /hub/use): a downloaded model loaded here in place of what is loaded, to serve
+// projects through the gateway, or for manual use, with projects' requests going to the peers
+let USE = null, useSeen = 0;
+const useRow = () => USE && USE.models.find(m => m.id === ($('use-list').querySelector('input:checked') || {}).value);
+const useManual = () => $('use').querySelector('input[value="manual"]').checked;
+function renderUse() {                 // the button and the words beside the actions follow the snapshot
+  const u = S.model_switch, b = $('use-open'), busy = !!(u && u.phase === 'loading'), off = S.maintenance && S.maintenance.off && !S.maintenance.unloaded;
+  b.disabled = busy; b.classList.toggle('busy', busy); b.textContent = busy ? 'switching model…' : 'switch model';
+  if (busy) {
+    useSeen = u.at;
+    say('use', off ? `${u.model}: waiting for ${S.maintenance.inflight || 0} request${S.maintenance.inflight === 1 ? '' : 's'} in flight here` : `loading ${u.model} · ${span(Math.max(0, Date.now() / 1000 - u.at))}`, 'busy');
+  } else if (useSeen) {
+    useSeen = 0;
+    say('use', u && u.ok ? u.words + (u.serve ? '' : ' for manual use') : 'model switch failed', u && u.ok ? 'done' : 'fail', u && u.ok ? 10000 : 20000);
+  }
+}
+function useList() {
+  $('use-list').replaceChildren(...USE.models.map(m => {
+    const radio = el('input', {type: 'radio', name: 'use-model', value: m.id, 'aria-label': m.name});
+    radio.disabled = !!m.refused;
+    return el('label', {class: 'use-row', title: m.refused || m.id}, radio, el('span', {class: 'nm'}, m.name),
+      el('span', {class: 'sz'}, [m.params, m.quant, `${m.size} GB`].filter(Boolean).join(' · ')), el('span', {class: 'id'}, m.id),
+      el('span', {class: 'tag'}, m.refused ? 'does not fit' : m.loaded ? (m.loaded > 1 ? `loaded · ${m.loaded} replicas` : 'loaded') : m.copies > 1 ? `${m.copies} replicas` : ''));
+  }));
+}
+function useOptions() {                // a family's context and slots are its settings'; another model's are chosen here
+  const m = useRow(), box = $('use-opts');
+  if (!m) { box.replaceChildren(); return; }
+  if (m.configured) { box.replaceChildren(`${full(m.context)} context · ${m.parallel} slots${m.copies > 1 ? ' per replica' : ''} (models.json)`); return; }
+  const pick = (id, label, values, now, words) => { const s = el('select', {id}, ...values.map(v => el('option', {value: v}, words(v)))); s.value = String(now); return el('label', {}, label, s); };
+  const sizes = [8192, 16384, 32768, 65536, 131072, 262144].filter(n => !m.max_context || n <= m.max_context), sort = a => [...new Set(a)].sort((x, y) => x - y);
+  box.replaceChildren(pick('use-context', 'Context', sort([...sizes, m.context]), m.context, v => full(v) + ' tokens'),
+    pick('use-slots', 'Slots', sort([1, 2, 4, 8, m.parallel]), m.parallel, String));
+}
+function usePlan() {
+  const m = useRow(), go = $('use-go'), box = $('use-plan'), manual = useManual(), mt = S.maintenance || {};
+  box.classList.remove('fail');
+  if (!m) { go.disabled = true; box.textContent = 'Choose a model.'; return; }
+  const context = +($('use-context') || {value: m.context}).value, slots = +($('use-slots') || {value: m.parallel}).value;
+  const same = m.current && context === m.context && slots === m.parallel, others = m.loaded && !same ? [...new Set([...m.unloads, m.id])] : m.unloads;
+  const n = (S.maintenance && S.maintenance.off) ? 0 : S.lmstudio.families.reduce((s, f) => s + (f.kind === 'embedding' ? 0 : f.busy), 0);
+  const steps = same ? [`${m.name} stays loaded`] : [...(others.length ? [`unloads ${others.join(', ')}` + (manual && USE.peers.length && n ? ` once the ${n} request${n === 1 ? '' : 's'} on this Mac finish` : '')] : []),
+    `loads ${m.copies > 1 ? `${m.copies} replicas, ` : ''}${Math.round(m.size * m.copies)} GB`];
+  if (manual !== !!mt.off) steps.push(manual ? 'turns this Mac off for projects' : 'turns local models on');
+  const words = steps.join('; ') + '.';
+  box.textContent = words[0].toUpperCase() + words.slice(1);
+  go.disabled = same && (manual ? mt.manual === m.id : !mt.off);
+  go.textContent = same && !go.disabled ? (manual ? 'keep for manual use' : 'serve projects') : 'switch';
+}
+$('use-open').addEventListener('click', async () => {
+  const d = $('use'), off = !!(S && S.maintenance && S.maintenance.off);
+  USE = null; $('use-list').replaceChildren(el('div', {class: 'empty', style: 'padding: 14px 18px'}, 'Reading the downloaded models…')); $('use-opts').replaceChildren();
+  d.querySelector(`input[value="${off ? 'manual' : 'serve'}"]`).checked = true;
+  $('use-go').disabled = true; $('use-plan').textContent = ''; $('use-plan').classList.remove('fail');
+  $('use-serve').textContent = 'Projects request it by its id through the gateway.'; $('use-manual').textContent = 'This model is left to you.';
+  d.showModal();
+  let why = '';
+  try { const got = await get('/hub/models'); why = got.error || ''; USE = got; } catch (e) { why = 'the gateway did not answer'; }
+  if (why || !USE) { $('use-list').replaceChildren(el('div', {class: 'empty', style: 'padding: 14px 18px'}, why)); USE = null; return; }
+  $('use-manual').textContent = USE.peers.length ? `This model is left to you; projects use ${USE.peers.join(', ')}.` : 'This model is left to you; projects get 503 (no peer is set).';
+  useList();
+  const now = USE.models.find(m => m.current) || USE.models.find(m => m.loaded), r = now && $('use-list').querySelector(`input[value="${CSS.escape(now.id)}"]`);
+  if (r) r.checked = true;
+  useOptions(); usePlan();
+});
+$('use').addEventListener('change', ev => { if (!USE) return; if (ev.target.name === 'use-model') useOptions(); usePlan(); });
+$('use').addEventListener('click', ev => { if (ev.target === $('use')) $('use').close(); });
+$('use-go').addEventListener('click', async () => {
+  const m = useRow(), go = $('use-go'); if (!m || go.disabled) return;
+  const body = {model: m.id, serve: !useManual()};
+  if (!m.configured) Object.assign(body, {context: +$('use-context').value, parallel: +$('use-slots').value});
+  go.disabled = true;
+  let r = null;
+  try { r = await fetch('/hub/use', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); } catch (e) { r = null; }
+  const j = r ? await r.json().catch(() => ({})) : {};
+  if (r && r.ok) { $('use').close(); useSeen = 1; say('use', `${m.id}: switch accepted`, 'busy'); tickNow(); return; }
+  go.disabled = false; $('use-plan').classList.add('fail');
+  $('use-plan').textContent = 'Nothing switched: ' + (j.error || (r ? 'HTTP ' + r.status : 'the gateway did not answer'));
+});
 // ---- the extensions (GET /hub/extensions): programs on this Mac with a section in the menu-bar app (GUIDE.md
 // "Extensions"), each a chip in the header's second row: its page, opened in a new tab; not answering, Start, which runs the
 // start verb its manifest lists (POST /hub/extensions/run) and opens its page in a tab the click opened, once it answers

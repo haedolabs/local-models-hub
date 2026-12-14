@@ -525,6 +525,9 @@ def main():
           and "'started'" in page and "stat('items / hour'" in page and "stat('time / item'" in page and "stat('requests / item'" in page
           and "stat('tokens / item'" in page and "stat('answering on'" in page and "stat('failed'" in page and 'function paceSpark(s)' in page
           and "phaseBar(b, 'segbar')" in page and 'id="users"' not in page and 'id="run-tile"' not in page)
+        t('the dashboard switches models: a button on Loaded models, a dialog that says what is unloaded and loaded, and its outcome',
+          'id="use-open"' in page and '<dialog id="use"' in page and "get('/hub/models')" in page and "fetch('/hub/use'" in page
+          and 'S.model_switch' in page and 'Model switch failed' in page)
         head = page[page.find('<header>'):page.find('</header>')]
         t("no row of its own for the alerts: they sit in the header's second row, between the window and the actions, the banner with them",
           'class="hrow two"' in head and 'id="alerts"' in head and 'id="banner"' in head and head.find('id="range"') < head.find('id="alerts"') < head.find('id="power"')

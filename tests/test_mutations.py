@@ -213,9 +213,121 @@ def run(box):
       code == 1 and 'could not be verified' in words, words)
 
 
+def switching(box):
+    """The dashboard's model switch: the catalog it offers, what it refuses before anything is unloaded, and its outcome."""
+    maint.OFF, maint.SWITCHING, maint.USING = (os.path.join(box, f) for f in ('off-use.json', 'switching-use.json', 'using.json'))
+    maint._off_cache.update(mtime=None, rec=None); maint._cache.update(mtime=None, rec=None)
+    G, other, big, small = 2**30, 'test/other', 'test/big', 'test/small'
+    disk = [dict(type='llm', modelKey=B, displayName='Family', sizeBytes=10 * G, paramsString='10B', quantization=dict(name='8bit'), maxContextLength=8192),
+            dict(type='llm', modelKey=other, displayName='Other', sizeBytes=20 * G, maxContextLength=131072),
+            dict(type='llm', modelKey=small, displayName='Small', sizeBytes=2 * G, maxContextLength=4096),
+            dict(type='llm', modelKey=big, displayName='Big', sizeBytes=200 * G, maxContextLength=131072),
+            dict(type='embedding', modelKey='test/embedding', sizeBytes=G), dict(type='llm', modelKey='--flag', sizeBytes=G), 'noise']
+    conf = dict(families={B: dict(key=B, copies=2, context=4096, parallel=4, recycle=False)})
+    here = [row(), row(B + ':2')]
+    with models.crashes._state() as st: st['stalled'], st['down'] = {}, {}
+    with patch.object(llmshare, 'settings', return_value=conf), patch.object(llmshare, 'loaded', side_effect=lambda *a, **k: list(here)), \
+         patch.object(llmshare, 'read_ok', return_value=True), patch.object(models, 'downloaded', return_value=disk) as listing, \
+         patch.object(models, 'gpu', return_value=dict(limit_gb=100)), patch.object(models, 'free_gb', return_value=60), \
+         patch.object(models, '_listed', side_effect=lambda: {r['id'] for r in here}), patch.object(models, 'ensure_server', return_value=True), \
+         patch.object(llmshare, 'leases', return_value=[]), patch.object(llmshare, 'busy_slots', return_value={}):
+        rows = {m['id']: m for m in models.catalog()['models']}
+        t('the catalog offers every downloaded chat model, and no embedding model or unsafe key', set(rows) == {B, other, big, small}, sorted(rows))
+        t('a family in the settings keeps its replicas, context and slots; it is current when all of it is loaded',
+          (rows[B]['copies'], rows[B]['context'], rows[B]['parallel'], rows[B]['configured'], rows[B]['current']) == (2, 4096, 4, True, True), rows[B])
+        t('another model gets 32,768 tokens and 4 slots, never more context than it has',
+          (rows[other]['context'], rows[other]['parallel'], rows[small]['context']) == (32768, 4, 4096) and not rows[other]['configured'], (rows[other], rows[small]))
+        t('each names what it would unload', rows[other]['unloads'] == [B + ':2', B] or rows[other]['unloads'] == [B, B + ':2'], rows[other]['unloads'])
+        t('a model over the GPU limit says so before anything is unloaded', rows[big]['refused'] and 'GPU' in rows[big]['refused'] and not rows[other]['refused'], rows[big]['refused'])
+        checks = {k: models.switch_check(*a)[0] for k, a in dict(fits=(other,), big=(big,), unknown=('test/none',), embedding=('test/embedding',),
+                  context=(small, 8192), text=(other, '4096'), flag=(other, True), slots=(other, None, 0), family=(B, 2048), chosen=(other, 8192, 2)).items()}
+        t('the switch is checked first: unknown 404, what does not fit 409, options out of range or fixed by the settings 400',
+          checks == dict(fits=200, big=409, unknown=404, embedding=404, context=400, text=400, flag=400, slots=400, family=400, chosen=200), checks)
+        with patch.object(llmshare, 'leases', return_value=[dict(project='busy-project', pid=1, kind='batch', since=1, models=[B])]):
+            code, body = models.switch_check(other)
+        t('a run using the loaded model refuses the switch and is named', code == 409 and 'busy-project' in body['error'], body)
+        maint.announce()
+        t('refused during maintenance', models.switch_check(other)[0] == 409)
+        maint.end()
+        listing.return_value = None
+        t('an unreadable list of models is an error, not an empty catalog', models.catalog().get('error') and models.switch_check(other)[0] == 503)
+        listing.return_value = disk
+
+        def loading(key, ident, context, parallel):
+            here.append(row(ident, context, parallel)); return True, 'ok'
+        def unloading(ident):
+            here[:] = [r for r in here if r['id'] != ident]; return True, 'ok'
+        with patch.object(models, 'load', side_effect=loading) as load, patch.object(models, 'unload', side_effect=unloading), \
+             patch.object(models.recycle, 'oldest_first', return_value=None):
+            t('one switch at a time', maint.use_started(other) and not maint.use_started(small) and maint.using()['phase'] == 'loading', maint.using())
+            models.switch_to(other, other, 8192, 2)
+            v = maint.using()
+            t('a switch loads the model with the options chosen and records its outcome',
+              [r['id'] for r in here] == [other] and load.call_args.args == (other, other, 8192, 2) and v['ok'] and v['phase'] == 'done', (here, v))
+            t('a finished switch leaves the screens after a while', maint.using(now=time.time() + maint.SHOWN_FOR + 5) is None)
+            maint.switch_off([B]); maint.off_done(maint.switched_off()['at'])
+            maint.use_started(B); models.switch_to(B, B)
+            t('switched off: the switch loads the model, then turns the local models on', {r['id'] for r in here} == {B, B + ':2'}
+              and maint.switched_off() is None and maint.using()['ok'], (here, maint.using()))
+            maint.use_started(other, False); models.switch_to(other, other, serve=False)
+            off = maint.switched_off() or {}
+            t('manual use: the model is loaded, the local models are off, and the family it replaced is kept to restore',
+              [r['id'] for r in here] == [other] and off.get('manual') == other and off.get('before') == [B] and off.get('unloaded')
+              and 'manual use' in maint.words(maint.read()), (here, off))
+            t('...and the instance manager leaves it alone', models.off_pass(off) and [r['id'] for r in here] == [other], here)
+            maint.use_started(small, False); models.switch_to(small, small, serve=False)
+            off = maint.switched_off() or {}
+            t('from one manual model to another: still off, the same family to restore', off.get('manual') == small and off.get('before') == [B], off)
+            with patch.dict(conf, peers={'other-mac': {}}):
+                maint.use_started(small, False); models.switch_to(small, small, serve=False)
+            t("manual use sends projects' requests to the peers, even from off without peers", maint.peers_only() and maint.refusing() is None, maint.switched_off())
+            with patch.object(llmshare, 'swap_blockers', return_value=['in use by hand']):
+                words = models.switch_on()
+            t('turned on while the manual model is in use: refused, nothing unloaded', maint.switched_off() and [r['id'] for r in here] == [small], words)
+            models.switch_on()
+            t('turned on: the manual model is unloaded before the family is loaded', [r['id'] for r in here] == [B] and maint.switched_off() is None, here)
+            with patch.dict(conf, peers={'other-mac': {}}), patch.object(models, 'server_up', return_value=True), patch.object(models.time, 'sleep'), \
+                 patch.object(models, 'unload_exactly', side_effect=lambda i, **k: (*unloading(i), [i])), \
+                 patch.object(llmshare, 'leases', return_value=[dict(project='busy-project', pid=1, kind='batch', since=1, models=[B])]), \
+                 patch.object(maint, 'local_work', side_effect=[[1], [1], []]) as work:
+                t('a run here does not refuse manual use when there are peers', models.switch_check(other, serve=False)[0] == 200 and models.switch_check(other)[0] == 409)
+                maint.use_started(other, False); models.switch_to(other, other, serve=False)
+                t('...its requests finish before anything is unloaded, then new ones go to the peers', work.call_count == 3 and [r['id'] for r in here] == [other]
+                  and maint.peers_only() and maint.switched_off().get('manual') == other and maint.using()['ok'], (work.call_count, here, maint.using()))
+            with patch.dict(conf, peers={'other-mac': {}}), patch.object(models, '_drain_to_peers', return_value='stop here') as drain:
+                maint.switch_on(); maint.use_started(other, False); models.switch_to(other, other, 32768, 4, serve=False)
+                same = drain.called
+                maint.switch_on(); maint.use_started(other, False); models.switch_to(other, other, 8192, 4, serve=False)
+                t('manual use of the model already loaded waits for nothing; with another context it drains first', not same and drain.called, (same, drain.called))
+            with patch.object(models, '_load_back', return_value=[]), patch.object(models, 'unload_exactly') as never:
+                for name, ident, before in (('the family to restore is the manual model itself', B, [B]), ('only an embedding model is to be restored', other, ['test/embedding'])):
+                    here[:] = [row(ident)]
+                    with patch.dict(conf['families'], {'test/embedding': dict(key='test/embedding', kind='embedding')}):
+                        maint.manual(ident, before); models.switch_on()
+                    t(f'turned on when {name}: it stays loaded', not never.called and maint.switched_off() is None, never.call_args)
+            here[:] = [row()]
+            models.switch_on()
+            with patch.dict(conf, peers={'other-mac': {}}), patch.object(models, 'server_up', return_value=True), \
+                 patch.object(models, 'unload_exactly', side_effect=lambda i, **k: (*unloading(i), [i])), \
+                 patch.object(models, 'load', side_effect=lambda k, i, c, p: loading(k, i, c, p) if k == B else (False, 'engine refused')):
+                maint.use_started(other, False); models.switch_to(other, other, serve=False)
+                t('manual use that fails to load turns the local models back on', maint.switched_off() is None and [r['id'] for r in here] == [B]
+                  and maint.using()['ok'] is False, (here, maint.using()))
+        with patch.object(models, 'load', side_effect=lambda k, i, c, p: loading(k, i, c, p) if k == B else (False, 'engine refused')), \
+             patch.object(models, 'unload', side_effect=unloading), patch.object(models.recycle, 'oldest_first', return_value=None):
+            maint.use_started(other); models.switch_to(other, other)
+            v = maint.using()
+            t('a failed load puts back the family that was loaded, and says both', B in {r['id'] for r in here} and v['ok'] is False
+              and 'engine refused' in v['words'] and 'reloaded' in v['words'], (here, v))
+            maint.switch_off([B]); maint.off_done(maint.switched_off()['at'])
+            here.clear(); maint.use_started(other); models.switch_to(other, other)
+            t('switched off: a failed switch leaves the local models off, with nothing loaded', maint.switched_off() and not here and maint.using()['ok'] is False, here)
+            maint.switch_on()
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-mutationtest-')
-    try: run(box)
+    try: run(box); switching(box)
     finally: shutil.rmtree(box, ignore_errors=True)
     print(f'{sum(ok)} of {len(ok)} ok')
     return 0 if all(ok) else 1
