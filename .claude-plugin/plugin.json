@@ -1,6 +1,6 @@
 {
   "name": "local-models",
-  "description": "A gateway in front of LM Studio, for a Mac where several programs and Claude Code sessions share the same local models. MCP tools: status, guide, ask, batch, job_status, run_control, name, swap_check.",
+  "description": "A gateway in front of LM Studio, for a Mac where several programs and Claude Code sessions share the same local models. MCP tools: status, guide, ask, batch, workflow, search_project, verify_citation, job_status, run_control, name, swap_check.",
   "version": "4.0.7",
   "author": {
     "name": "Haedo Labs\u2122",

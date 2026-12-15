@@ -9,6 +9,11 @@ logs hold the prompt and the answer (they are the project's own record of the jo
 A job: {"label": "...", "prompt": "...", "schema": {JSON Schema} or null, "max_turns": 16, "max_tokens": 4000,
         "think": true, "think_schema": false, "retry_empty": 1, "nonempty": false, "wait_down": 3600,
         "system": "extra system text", plus whatever the project's own tools read}
+Optional profile: lookup or extract defaults thinking off, check or judgment on, auto chooses conservatively. An explicit
+think wins. With single_pass and a locally checkable schema the agent asks for JSON in the conversation itself. Tool
+turns and reasoning stay free of the strict grammar. A rejected candidate is never evidence for its replacement.
+Optional review: documentation, diff, impact, or tests. Reviews use only the job's existing evidence and read tools.
+Only pinned durable extractions without tools may request reuse. A private digest points back to a committed result.
 "think": false turns the model's thinking off for the whole job: measured on Qwen 3.6, 1.1 to 7 times faster and as right
 on lookups and extraction, but it missed a wrong sum in 2 of 3 consistency checks that thinking caught every time. So off
 for lookups and extraction, on (the default) for checks and judgment. The last step, the answer as JSON matched to the
@@ -26,11 +31,12 @@ that follow (same model, max_tokens, thinking, schema and tools) start with twic
 of support checks at max_tokens 2,500 with thinking on: 9 of its first 12 items were cut off at 2,499 tokens and asked
 again, 39% of the tokens it was given.
 """
-import concurrent.futures as cf, fnmatch, hashlib, http.client, json, os, re, socket, subprocess, sys, threading, time, urllib.error
+import concurrent.futures as cf, fnmatch, hashlib, http.client, json, math, os, re, socket, subprocess, sys, threading, time, urllib.error
 
-from . import llmshare, runs, sessions
+from . import VERSION, llmshare, runs, sessions
 
 RESULT_CAP, HISTORY_CAP = 8000, 80000                 # characters: one tool result, the whole conversation (~20k tokens)
+MAX_TEXT_BYTES = 5_000_000
 GREP_TIMEOUT = 20                                      # hard wall clock, enforced by a killable child process
 CHARS_PER_TOKEN, CONTEXT_SHARE = 3.5, 0.8             # measured: about 3.6 characters a token (recalibrated from each
                                                       # answer's prompt_tokens); the conversation may use 80% of the loaded context
@@ -45,6 +51,54 @@ SYSTEM = ("You are a local helper on this Mac. You do one well-defined job with 
           "cannot change anything. Use plain words. If something is unclear or missing, say so plainly.")
 SKIP = {'.git', '__pycache__', 'node_modules', '.venv', 'venv', 'envs', '.wrangler', '.next', 'dist', 'build'}
 TEXT = ('.md', '.json', '.txt', '.py', '.sh', '.csv', '.yaml', '.yml', '.toml', '.log', '.js', '.ts', '.html', '.css', '.swift')
+PROFILES = ('lookup', 'extract', 'check', 'judgment', 'auto')
+STAGES = ('answer', 'format', 'repair')
+REVIEW_TASKS = {
+    'documentation': 'Compare documentation against the implementation. Identify stale examples, defaults, and omissions.',
+    'diff': 'Review the supplied diff for regressions and missing tests. If no diff is available, say so.',
+    'impact': 'Trace the impact of the proposed change through its callers, interfaces, and persisted data.',
+    'tests': 'Compare the behavior in scope with existing tests. Identify uncovered cases and the assertions they need.',
+}
+REVIEWS = tuple(REVIEW_TASKS)
+REVIEW_TURNS, REVIEW_CALLS, REVIEW_TOKENS = 8, 16, 4000
+
+
+def validate_options(job):
+    """Validate opt-in controls at submission and again when running a stored job."""
+    if 'profile' in job and job['profile'] not in PROFILES:
+        raise ValueError('profile must be one of ' + ', '.join(PROFILES))
+    if 'review' in job and job['review'] not in REVIEWS:
+        raise ValueError('review must be one of ' + ', '.join(REVIEWS))
+    if job.get('review'):
+        for key in ('max_turns', 'max_tokens'):
+            if key in job and (type(job[key]) is not int or job[key] <= 0):
+                raise ValueError(f'{key} must be a positive integer for reviews')
+    if not isinstance(job.get('single_pass', False), bool):
+        raise ValueError('single_pass must be a boolean')
+    if job.get('single_pass') and not isinstance(job.get('schema'), (bool, dict)):
+        raise ValueError('single_pass requires a schema')
+    if job.get('single_pass') and unchecked(job['schema']) == 'invalid schema':
+        raise ValueError('single_pass requires a valid JSON schema')
+    if not isinstance(job.get('reuse', False), bool):
+        raise ValueError('reuse must be a boolean')
+    if job.get('reuse') and (job.get('profile') != 'extract' or not job.get('single_pass') or job.get('review')
+                             or job.get('think', False) is not False or job.get('think_schema', False) is not False
+                             or unchecked(job['schema']) is not None):
+        raise ValueError('reuse requires a single-pass extract job with a locally checkable schema, thinking off, and no review')
+
+
+def task_profile(job):
+    """Resolve only explicit auto requests. An unfamiliar or mixed task keeps reasoning enabled."""
+    profile = job.get('profile', 'judgment' if job.get('review') else None)
+    if profile != 'auto': return profile
+    prompt = job['prompt'].strip().lower()
+    if job.get('review'): return 'judgment'
+    if re.search(r'\b(check|verify|validate|compare|audit|reconcile|calculate|sum|consisten\w*)\b', prompt): return 'check'
+    if re.search(r'\b(review|evaluate|assess|decide|explain|analy[sz]e|why|recommend|judge|infer|whether|should)\b', prompt):
+        return 'judgment'
+    if re.match(r'(please\s+)?(extract|transcribe|copy)\b', prompt): return 'extract'
+    if re.match(r'(please\s+)?(find|locate|look up|list|where is|where are)\b', prompt): return 'lookup'
+    return 'judgment'
 
 
 # ---------------------------------------------------------------- the model, through the hub
@@ -120,7 +174,7 @@ class Files:
 
     @staticmethod
     def is_text(p):
-        try: return os.path.getsize(p) <= 5_000_000 and b'\0' not in open(p, 'rb').read(2048)
+        try: return os.path.getsize(p) <= MAX_TEXT_BYTES and b'\0' not in open(p, 'rb').read(2048)
         except OSError: return False
 
     def read_file(self, path, start=1, lines=200):
@@ -261,6 +315,18 @@ def _invalid_number(token):
     raise ValueError(f'{token} is not a JSON number')
 
 
+def _finite(token):
+    value = float(token)
+    if not math.isfinite(value): raise ValueError('JSON number out of range')
+    return value
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs): raise ValueError('ambiguous JSON object')
+    return obj
+
+
 def reply_json(message, finish, kind=None, missing=None, *, prose=False):
     """Decode a whole structured answer; a bracket inside malformed JSON cannot start a second answer."""
     if finish not in (None, 'stop') or not isinstance(message, dict): return missing
@@ -271,12 +337,13 @@ def reply_json(message, finish, kind=None, missing=None, *, prose=False):
     if prose:
         fence = re.fullmatch(r'```(?:json)?\s*(.*?)\s*```', text, re.S)
         if fence: text = fence[1]
-    try: value = json.loads(text, parse_constant=_invalid_number)
-    except ValueError:
+    decode = lambda s: json.loads(s, parse_constant=_invalid_number, parse_float=_finite, object_pairs_hook=_unique)
+    try: value = decode(text)
+    except (ValueError, RecursionError):
         first = re.search(r'[\[{]', text) if prose else None
         if not first or not first.start(): return missing
-        try: value = json.loads(text[first.start():], parse_constant=_invalid_number)
-        except ValueError: return missing
+        try: value = decode(text[first.start():])
+        except (ValueError, RecursionError): return missing
     if kind == 'object' and not isinstance(value, dict): return missing
     if kind == 'array' and not isinstance(value, list): return missing
     return value
@@ -299,7 +366,20 @@ def unchecked(schema):
     if not isinstance(schema, dict): return 'invalid schema'
     for key in schema:
         if key not in _SCHEMA_KEYS: return key
-    subs = list((schema.get('properties') or {}).values())
+    props, required = schema.get('properties', {}), schema.get('required', [])
+    if not isinstance(props, dict) or not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+        return 'invalid schema'
+    if 'type' in schema:
+        ty = schema['type']
+        types = ty if isinstance(ty, list) else [ty]
+        if not types or any(k not in ('array', 'boolean', 'integer', 'null', 'number', 'object', 'string') for k in types):
+            return 'invalid schema'
+    if 'enum' in schema and (not isinstance(schema['enum'], list) or not schema['enum']): return 'invalid schema'
+    for key in ('minLength', 'maxLength', 'minItems', 'maxItems'):
+        if key in schema and (type(schema[key]) is not int or schema[key] < 0): return 'invalid schema'
+    for key in ('minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum'):
+        if key in schema and not _is(schema[key], 'number'): return 'invalid schema'
+    subs = list(props.values())
     subs.extend(schema[k] for k in ('items', 'additionalProperties') if k in schema)
     return next((why for sub in subs if (why := unchecked(sub)) is not None), None)
 
@@ -356,6 +436,16 @@ def empty(obj):
     return False
 
 
+def strict_format(schema):
+    return {'type': 'json_schema', 'json_schema': {'name': 'result', 'strict': True, 'schema': schema}}
+
+
+def visible_json(message, missing, prose=False):
+    """The single-pass contract excludes reasoning, refusals, and incomplete or intermediate tool turns."""
+    if message.get('tool_calls') or message.get('refusal') or message.get('_finish') != 'stop': return missing
+    return reply_json({'content': message.get('content')}, 'stop', missing=missing, prose=prose)
+
+
 def trim(msgs, cap=HISTORY_CAP):
     """Keep the conversation inside the model's context: the oldest tool results go first. -> how many were cut."""
     total, cut = sum(len(str(m.get('content') or '')) for m in msgs), 0
@@ -396,10 +486,13 @@ def unique_labels(jobs):
 
 def step_words(fn, a):
     """Shared telemetry without file names, paths, search text, or other project content; details stay in the private job log."""
-    if fn == 'read_file': return 'reading a project file' + (f" from line {a['start']}" if a.get('start') else '')
+    if fn == 'read_file':
+        start = a.get('start')
+        if type(start) is int and 1 <= start <= MAX_TEXT_BYTES + 1: return f'reading a project file from line {start}'
+        return 'reading a project file'
     if fn == 'grep': return 'searching the project'
     if fn == 'list_files': return 'listing a project folder'
-    return f"using {fn}"
+    return 'using a tool'
 
 
 # ---------------------------------------------------------------- the room a step needs
@@ -408,12 +501,14 @@ _room, _room_lock = {}, threading.Lock()          # a kind of step -> the max_to
 
 def room(kind, n):
     """The max_tokens a step of this kind starts with: its job's own n, or twice n once a step of its kind in this process
-    was cut off at n (module docstring)."""
+    was cut off at n (module docstring). None isolates a deterministic job from this process's history."""
+    if kind is None: return n
     with _room_lock: return _room.get(kind, n)
 
 
 def roomier(kind, n):
     """A step of this kind was cut off at its job's max_tokens n: the ones that follow start with twice n."""
+    if kind is None: return
     with _room_lock: _room[kind] = max(_room.get(kind, n), 2 * n)
 
 
@@ -426,7 +521,7 @@ class Deferred(Exception):
 
 
 def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None, system=SYSTEM, words=step_words, kind='batch', headers=None,
-            transport=None, context=None, persist=True):
+            transport=None, context=None, persist=True, learn_room=True):
     """One job, start to answer. defs(job) -> the tools it may use (MCP-style dicts); call(name, args, job) -> a result.
     headers: more for the hub on each request (a dict, or a function returning one, read at each request): the run and
     phase it belongs to, e.g. agent.phase_headers(run, phase, total, done).
@@ -451,19 +546,24 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
     n_out = int(job.get('max_tokens') or 4000)
     shape = (hashlib.sha256(json.dumps(job.get('schema'), sort_keys=True, default=str).encode()).hexdigest()[:16] if job.get('schema') is not None else None,
              tuple(sorted(t['function']['name'] for t in tools)))
-    kind_of = lambda where, think: (model, where, n_out, bool(think), shape)     # a kind of step: room() and roomier()
-    turn_kind = kind_of('turn', job.get('think') is not False)
+    kind_of = lambda where, think: (model, where, n_out, bool(think), shape) if learn_room else None
+    usage.update(requests=0, answer=0, format=0, repair=0, single_pass=0, fallback=0, verified=0, reused=0)
 
-    def ask(body, think=None):
+    def ask(body, think=None, stage='answer'):
         req = dict(model=model, **SAMPLING)
         req.update(body)
         req.update(extra or {})                           # the project's own fields win, except that thinking off is off
-        if (job.get('think') is False and think is None) or think is False: req.update(THINK_OFF)
+        if (not thinking and think is None) or think is False: req.update(THINK_OFF)
+        if review: req['max_tokens'] = body['max_tokens']
         t_first, k = time.time(), 0
         wait_down = WAIT_DOWN if job.get('wait_down') is None else float(job['wait_down'])
         while True:
             more = (headers() if callable(headers) else headers) or {}
-            try: r = (transport or post)('/v1/chat/completions', req, project, kind, headers={**more, 'X-Step': f'{lab}: {now_step[0]}'[:120]}); break
+            metadata = {**more, 'X-Step': f'{lab}: {now_step[0]}'[:120], 'X-Hub-Stage': stage}
+            if profile: metadata['X-Hub-Profile'] = profile
+            usage[stage] += 1
+            usage['requests'] += 1
+            try: r = (transport or post)('/v1/chat/completions', req, project, kind, headers=metadata); break
             except Deferred: raise
             except Exception as e:                       # not recorded: a failed request is retried or raised to the job, whose log holds it
                 again, pause, _ = transient(e)
@@ -482,26 +582,67 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
         chars = sum(len(str(m.get('content') or '')) for m in body.get('messages', []))
         if (u.get('prompt_tokens') or 0) > 500 and chars: cpt[0] = max(1.5, min(5.0, chars / u['prompt_tokens']))   # this model's own ratio
         c = (r.get('choices') or [{}])[0]
-        m = c.get('message') or {}
+        if not isinstance(c, dict) or not isinstance(c.get('message'), dict): return {}
+        m = dict(c['message'])
         m['_finish'] = c.get('finish_reason')
         return m
 
+    def turn(body, stage='answer'):
+        """Ask for the final shape without constraining tool calls or the model's reasoning."""
+        nonlocal direct, rejected_format
+        if not direct: return ask(body, stage=stage)
+        candidate = dict(body, messages=[msgs[0], dict(msgs[1], content=msgs[1]['content'] + instruction)] + msgs[2:])
+        if not thinking and not tools: candidate['response_format'] = strict_format(schema)
+        try: return ask(candidate, stage=stage)
+        except urllib.error.HTTPError as e:
+            if 'response_format' not in candidate or e.code not in (400, 422, 501): raise
+            if not re.search(r'format|schema|grammar|structured output', err_text(e), re.I): raise
+            # The server declined the grammar. Return to the original prompt and locally validate plain JSON.
+            direct, rejected_format = False, True
+            usage['fallback'] = 1
+            return ask(body, stage='repair')
+
     out = dict(label=lab, ok=False, model=model)
     try:
-        for turns in range(1, int(job.get('max_turns') or 16) + 1):
+        validate_options(job)
+        if job.get('reuse'): raise ValueError('reuse requires a pinned durable batch with read_files=false')
+        profile, review = task_profile(job), job.get('review')
+        if profile: out['profile'] = profile
+        thinking = job.get('think', profile not in ('lookup', 'extract')) is not False
+        usage['think'] = int(thinking)
+        max_turns = int(job.get('max_turns') or 16)
+        if review:
+            msgs[0]['content'] += '\n' + REVIEW_TASKS[review] + ' Cite evidence for each finding and identify gaps in the available evidence.'
+            max_turns, n_out = min(max_turns, REVIEW_TURNS), min(n_out, REVIEW_TOKENS)
+        schema = job.get('schema')
+        if job.get('nonempty') and isinstance(schema, dict): schema = nonempty(schema)
+        direct, rejected_format = bool(job.get('single_pass')), False
+        if direct and unchecked(schema) is not None:
+            direct = False
+            usage['fallback'] = 1
+        if direct:
+            instruction = '\nGive the final answer as one JSON value matching this schema, and nothing else:\n' + json.dumps(schema)
+        turn_kind = kind_of('structured' if direct else 'turn', thinking)
+        for turns in range(1, max_turns + 1):
             usage['trimmed'] += trim(msgs, cap())
             step(f'thinking (step {turns})')
             start = room(turn_kind, n_out)                   # its own cap, or twice it once a step of its kind was cut off
             if start != n_out: usage['room'] = start
             body = dict(messages=msgs, max_tokens=start)
             if tools: body['tools'] = tools
-            m = ask(body)
+            m = turn(body)
             if m.get('_finish') == 'length' and not m.get('tool_calls') and start == n_out and not usage.get('cut'):   # cut off: once more, with room,
-                roomier(turn_kind, n_out); usage['cut'] = 1; body['max_tokens'] = 2 * n_out; m = ask(body)        # and the next of its kind starts there
+                roomier(turn_kind, n_out); usage['cut'] = 1; body['max_tokens'] = 2 * n_out; m = turn(body, 'repair')
             if m.get('_finish') == 'length' and not m.get('tool_calls'): out['cut'] = True
             tcs = m.get('tool_calls') or []
+            if direct and not tools and tcs: break          # unsolicited tool calls cannot be structured answers
+            if direct and not isinstance(m.get('content'), str): m['content'] = ''
             if not tcs and tools:                            # a call written as text (Llama 3.x in LM Studio's MLX engine)
                 tcs, cut = text_calls(m.get('content'))
+                if tcs and direct and isinstance(schema, dict) and 'name' in schema.get('required', []):
+                    # A user may be extracting the calls themselves. Explicit tool_calls remain unambiguous.
+                    obj = visible_json(m, None)
+                    if isinstance(obj, dict) and valid(obj, schema): tcs = []
                 if tcs: m['content'] = ''; usage['text_calls'] = usage.get('text_calls', 0) + len(tcs)
                 elif cut and usage.get('cut_calls', 0) < 2:
                     usage['cut_calls'] = usage.get('cut_calls', 0) + 1
@@ -510,6 +651,8 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                     continue
             msgs.append(dict({'role': 'assistant', 'content': m.get('content') or ''}, **({'tool_calls': tcs} if tcs else {})))
             if not tcs: final = answer(m); break
+            if review and len(calls) + len(tcs) > REVIEW_CALLS:
+                raise ValueError(f'a review permits at most {REVIEW_CALLS} tool calls')
             for tc in tcs:
                 fn, raw = tc['function']['name'], tc['function'].get('arguments') or '{}'
                 try: a = json.loads(raw) if isinstance(raw, str) else (raw or {})
@@ -528,39 +671,65 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
             usage['trimmed'] += trim(msgs, cap())
             start = room(turn_kind, n_out)
             if start != n_out: usage['room'] = start
-            m = ask(dict(messages=msgs, max_tokens=start))
+            m = turn(dict(messages=msgs, max_tokens=start))
             if m.get('_finish') == 'length' and start == n_out and not usage.get('cut'):
-                roomier(turn_kind, n_out); usage['cut'] = 1; m = ask(dict(messages=msgs, max_tokens=2 * n_out))
+                roomier(turn_kind, n_out); usage['cut'] = 1; m = turn(dict(messages=msgs, max_tokens=2 * n_out), 'repair')
             final = answer(m)
             msgs.append({'role': 'assistant', 'content': final})
         missing = object()                                 # JSON null is a result; a parse failure is not
         result = missing
-        if job.get('schema') is not None:
+        retry_empty = False
+        if direct:
+            # Trust only the entire visible answer. Never salvage a nested value or an intermediate thought.
+            obj = visible_json(m, missing)
+            if obj is not missing and valid(obj, schema):
+                retry_empty = empty(obj) or obj == {} or isinstance(obj, str) and not obj.strip()
+                if not retry_empty: result = obj
+            if result is missing:
+                usage['fallback'] = 1
+                if retry_empty: usage['empty'] += 1
+                else: usage['invalid'] = 1
+                if msgs[-1]['role'] == 'assistant': msgs.pop()
+                final = ''
+            else:
+                usage['single_pass'] = usage['verified'] = 1
+                final = m['content'].strip()
+        if schema is not None and result is missing:
             step('writing its answer')
-            ask_json = msgs + [{'role': 'user', 'content': 'Now give that answer as one JSON object matching this schema, '
-                                'and nothing else:\n' + json.dumps(job['schema'])}]
-            think = True if job.get('think_schema') else False          # measured: a strict schema with thinking on answers empty
+            if direct:
+                prompt = 'Review the evidence again and list every applicable item.' if retry_empty else 'Answer the original request.'
+                prompt += instruction
+            else:
+                prompt = 'Now give that answer as one JSON object matching this schema, and nothing else:\n' + json.dumps(schema)
+            if msgs[-1]['role'] == 'user':
+                ask_json = msgs[:-1] + [dict(msgs[-1], content=msgs[-1]['content'] + '\n' + prompt)]
+            else:
+                ask_json = msgs + [{'role': 'user', 'content': prompt}]
+            think = thinking if direct else bool(job.get('think_schema'))
             answer_kind = kind_of('answer', think)
-            tokens, empties, modes = room(answer_kind, n_out), 0, ['schema', 'plain']
+            modes = ['plain'] if retry_empty or rejected_format or (direct and thinking) else ['schema', 'plain']
+            tokens, empties = room(answer_kind, n_out), int(retry_empty)
             grown = tokens != n_out                                      # it starts with the room the last of its kind needed
             if grown: usage['answer_room'] = tokens
-            schema = nonempty(job['schema']) if job.get('nonempty') and isinstance(job['schema'], dict) else job['schema']
             last_err, strict, kept = None, True, missing
             usage['trimmed'] += trim(ask_json, cap())
             while modes and len(ask_json) < len(msgs) + 8:
                 mode = modes[0]
                 body = dict(messages=ask_json, max_tokens=tokens)
-                if mode == 'schema' and strict: body['response_format'] = {'type': 'json_schema', 'json_schema': {'name': 'result', 'strict': True, 'schema': schema}}
+                if mode == 'schema' and strict: body['response_format'] = strict_format(schema)
                 else:
                     unsupported = unchecked(schema)
                     if unsupported is not None:
                         if kept is not missing: result = kept; break
                         raise ValueError(f'plain JSON cannot validate the schema keyword {unsupported!r}')
-                try: m = ask(body, think=think)
+                stage = 'repair' if direct or rejected_format or usage['format'] else 'format'
+                try: m = ask(body, think=think, stage=stage)
                 except urllib.error.HTTPError as e:
                     last_err = (e.code, err_text(e)); modes.pop(0); continue
-                kind = schema.get('type') if isinstance(schema, dict) else None
-                obj = reply_json(m, m.get('_finish'), kind, missing, prose='response_format' not in body)
+                root_type = schema.get('type') if isinstance(schema, dict) else None
+                plain = 'response_format' not in body
+                obj = (visible_json(m, missing, prose=plain) if job.get('single_pass') else
+                       reply_json(m, m.get('_finish'), root_type, missing, prose=plain))
                 if obj is missing and m.get('_finish') == 'length' and not grown:             # cut off: once more with room,
                     roomier(answer_kind, n_out)                                               # and the next of its kind starts there
                     grown, tokens = True, 2 * n_out; usage['cut'] = usage.get('cut', 0) + 1; continue
@@ -580,6 +749,9 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                 out['error'] = (f"the conversation outgrew the model's {ctx:,}-token context (load it with more, or ask for less): {body_}" if big
                                 else f'HTTP {code_} from LM Studio on the answer as JSON: {body_}')
             elif result is missing: out['error'] = 'incomplete or invalid structured answer'
+            if result is not missing:
+                if unchecked(schema) is None: usage['verified'] = 1
+                if direct: final = json.dumps(result, ensure_ascii=False)
         out.update(ok=bool(final) if job.get('schema') is None else result is not missing, answer=final, result=None if result is missing else result)
     except Deferred: raise
     except urllib.error.HTTPError as e:
@@ -607,6 +779,70 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
         try: os.remove(mark)
         except OSError: pass
     return out
+
+
+def run_pinned_job(task, spec, *, transport, headers):
+    """Reuse only an exact, deterministic, tool-free extraction. Never store another copy of the result.
+
+    The bounded private index is a hint. A slot collision, interrupted commit, deleted job, or damaged
+    reference costs a new request. Only a validated, committed outcome in this same namespace can hit.
+    """
+    import sqlite3
+    import tempfile
+    from . import batches, mcp_server
+
+    validate_options(task)
+    if not task.get('reuse') or spec['read_files'] or not spec.get('pin'):
+        raise ValueError('reuse requires a pinned durable batch with read_files=false')
+    current = batches.locate(mcp_server.AGENTS, spec['job'])
+    if not current: raise ValueError('missing private batch directory')
+    folder = os.path.dirname(current)
+    options = {k: task[k] for k in sorted(task) if k not in ('label', 'custom_id', 'reuse')}
+    scope = [spec.get(k) for k in ('project_root', 'checkout', 'root', 'project', 'model', 'pin', 'context', 'peers')]
+    sampling = dict(SAMPLING, temperature=0, seed=0)
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, allow_nan=False, separators=(',', ':')).encode()).hexdigest()
+    key = digest([VERSION, SYSTEM, sampling, folder, scope, options])
+    path = os.path.join(folder, '.reuse-' + key[:3])       # at most 4096 pointers per project
+    schema = task['schema']
+    if task.get('nonempty') and isinstance(schema, dict): schema = nonempty(schema)
+    try:
+        ref = batches._private_json(path)
+        if isinstance(ref, dict) and ref.get('key') == key and type(ref.get('seq')) is int and 0 < ref['seq'] < 2**63:
+            source = batches.locate(mcp_server.AGENTS, ref.get('job'))
+            if source and os.path.dirname(source) == folder:
+                with batches.database(source) as db:
+                    record = db.execute('SELECT result FROM item WHERE seq=? AND ok=1', (ref['seq'],)).fetchone()
+                row = json.loads(record[0]) if record else {}
+                if not isinstance(row, dict): raise ValueError('invalid private result')
+                value = row.get('result')
+                counters = row.get('usage')
+                if (isinstance(counters, dict) and counters.get('single_pass') == counters.get('verified') == 1
+                        and row.get('ok') and 'result' in row
+                        and ref.get('proof') == digest([key, ref['job'], ref['seq'], value]) and valid(value, schema)):
+                    usage = dict(requests=0, answer=0, format=0, repair=0, single_pass=0, fallback=0, verified=1,
+                                 reused=1, prompt=0, completion=0, reasoning=0, peak_prompt=0, think=0,
+                                 trimmed=0, retries=0, empty=0, context=spec['context'])
+                    return dict(ok=True, label=task['label'], profile='extract', model=spec['model'], result=value,
+                                answer=json.dumps(value), seconds=0, turns=0, calls=[], usage=usage)
+    except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError):
+        pass                                              # Pruned or corrupt reference. Run normally.
+    result = run_job(options, spec['model'], lambda j: [], None, spec['project'], extra=sampling, headers=headers,
+                     transport=transport, context=spec['context'], persist=False, learn_room=False)
+    result['label'] = task['label']
+    if result['ok'] and result['usage']['single_pass'] and result['usage']['requests'] == 1:
+        try:
+            # Only the private batch owns custom IDs. A pointer may remain after that batch is pruned.
+            with batches.database(current) as db:
+                item = db.execute('SELECT seq FROM item WHERE id=?', (task.get('custom_id', task['label']),)).fetchone()
+            if item is None: return result
+            ref = dict(key=key, job=spec['job'], seq=item[0], proof=digest([key, spec['job'], item[0], result['result']]))
+            with tempfile.NamedTemporaryFile(mode='w', dir=folder, delete=False) as f:
+                json.dump(ref, f)
+            os.replace(f.name, path)
+        except (OSError, ValueError, sqlite3.Error):
+            result['usage']['reuse_index_error'] = 1
+    return result
 
 
 def phase_headers(run, phase, total=None, done=None, run_id=None):

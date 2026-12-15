@@ -4,7 +4,7 @@ ever loaded or unloaded): the recycle policy, the door's queue with people first
 server-start guard, a partial model listing, a client that gives up, the agent engine's retries. `localmodels check` runs it;
 so can you: python3 tests/test_rules.py
 """
-import json, os, shutil, socket, stat, subprocess, sys, tempfile, time
+import json, os, shlex, shutil, socket, stat, subprocess, sys, tempfile, time
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -2261,7 +2261,7 @@ def test_shared(box):
 
         s = socket.socket(); s.bind(('127.0.0.1', 0)); port = s.getsockname()[1]; s.close()
         fake, log, pidf = os.path.join(box, 'lms-start'), os.path.join(box, 'lms-start.log'), os.path.join(box, 'server.pid')
-        open(fake, 'w').write(f'#!/bin/sh\necho "$@" >> {log}\nsleep 1\n{sys.executable} -c "import http.server as h; '
+        open(fake, 'w').write(f'#!/bin/sh\necho "$@" >> {log}\nsleep 1\n{shlex.quote(sys.executable)} -c "import http.server as h; '
                               f"h.HTTPServer(('127.0.0.1', {port}), h.BaseHTTPRequestHandler).serve_forever()\" >/dev/null 2>&1 &\necho $! > {pidf}\nsleep 0.5\n")
         os.chmod(fake, stat.S_IRWXU)
         env = dict(LMS=fake, LMSTUDIO_URL=f'http://127.0.0.1:{port}')

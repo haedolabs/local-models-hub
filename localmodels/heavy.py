@@ -70,7 +70,14 @@ def holder():
     with _guard(): return _holder_locked()
 
 
-def _holder_locked():
+def active():
+    """Read the current turn for a capacity report without reclaiming a stale holder."""
+    if not os.path.isdir(_lock()): return False
+    with llmshare.reader_lock(os.path.join(_dir(), 'owner.lock')):
+        return bool(_holder_locked(reclaim=False))
+
+
+def _holder_locked(reclaim=True):
     lock = _lock()
     if not os.path.isdir(lock): return ''
     path = os.path.join(lock, 'pid')
@@ -79,7 +86,7 @@ def _holder_locked():
     try: young = time.time() - os.stat(lock).st_mtime < 10
     except OSError: return ''
     if not pid and young: return 'starting'              # taken a moment ago, its pid not written yet
-    _rm_lock()
+    if reclaim: _rm_lock()
     return ''
 
 

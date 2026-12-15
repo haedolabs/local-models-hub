@@ -22,6 +22,8 @@ The order (order(), the one place it is built; gateway.Door._candidates gives it
              normal order of the rest.
   affinity   a conversation's own copy (affinity.py) goes first; while shifted, first among the peers when it is on a
              peer, or first after them when it is on this Mac.
+  measured   optional "performance_routing": true ranks comparable copies by recent service time within that CPU
+             order, before applying affinity. The estimates live in this worker only.
 Admission by context size (admission.fits, peers.Link.ctx_fits) applies to whichever copy the order offers.
 
 Each request's row in requests.jsonl keeps this Mac's CPU busy fraction over the request (`cpu`) and, when the shift put
@@ -33,7 +35,7 @@ both addresses, the check's sandbox suites) runs STRETCH times longer while this
 over the wait, and a limit that runs out then proves nothing about the code it waited for. Measured with every core held
 by another program's work (0.6% idle): a cold worker's self-test request took more than its 20 s, the release was marked
 bad, and the same release deployed in 5.4 s once the CPU was 58% idle. models.json's "cpu_routing" does not change this."""
-import collections, ctypes, ctypes.util, time
+import collections, ctypes, ctypes.util, math, statistics, threading, time
 
 from . import llmshare
 
@@ -143,6 +145,8 @@ def conf():
 
 def sample(now=None):
     """One reading for the memory sampler's file: {at, busy, saturated, since, above, below}, or None without mach."""
+    from . import hardware
+    hardware.sample_power()
     now = time.time() if now is None else now
     busy = METER.add(now, ticks())
     c = conf()
@@ -179,7 +183,108 @@ def peer_saturated(copy):
     return bool(peer_cpu(copy).get('saturated'))
 
 
-def order(local, there, kind, first_free=lambda c: True, prefer=None, shifted=False, busy_peer=lambda c: False):
+class Service:
+    """A worker's recent service durations and interactive use. No prompts, project IDs, queue time or failed attempts."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.times = collections.OrderedDict()
+        self.recent = {}
+
+    def record(self, key, seconds):
+        if not (seconds > 0 and math.isfinite(seconds)): return
+        with self.lock:
+            samples = self.times.setdefault(key, collections.deque(maxlen=9))
+            samples.append((time.monotonic(), seconds))
+            self.times.move_to_end(key)
+            if len(self.times) > 2048: self.times.popitem(last=False)
+
+    def rank(self, copies, size):
+        """Sort only positions with enough comparable observations. Keep unknown copies and ties in normal order."""
+        if len(copies) < 2: return copies
+        active = collections.Counter(c for c, _ in llmshare.answering_here())
+        measured, cutoff = {}, time.monotonic() - 600
+        with self.lock:
+            for c in copies:
+                key = c, size, min(2, active[c])
+                recent = [s for t, s in self.times.get(key, ()) if t >= cutoff]
+                if len(recent) >= 3: measured[c] = statistics.median(recent)
+        ranked = iter(sorted((c for c in copies if c in measured), key=measured.get))
+        return [next(ranked) if c in measured else c for c in copies]
+
+
+SERVICE = Service()
+
+
+def _parallel(copy):
+    """A soft limit from the listing or the peer's last offer, both already in memory. The slot take checks again."""
+    from . import peers
+    model, name = peers.split(copy)
+    if not name:
+        value = next((r.get('parallel') for r in llmshare.listed() if isinstance(r, dict) and r.get('id') == copy), None)
+    else:
+        with peers.LINK.lock:
+            peer = peers.LINK.peers.get(name)
+            value = peer.cap.get(model) if peer and isinstance(peer.cap, dict) else None
+    return value if type(value) is int and value > 0 else 1
+
+
+class Plan:
+    """One request, possibly retried. Capture load when a grant succeeds, before dispatch, not at completion."""
+    def __init__(self, kind, stage, need, asked, embeds, profile, enabled, embedding_inputs=None):
+        self.person = kind in llmshare.PEOPLE
+        self.profile, self.enabled = profile, enabled
+        self.short = (enabled and not self.person and not embeds and stage in ('format', 'repair')
+                      and 0 < asked <= 512 and 0 < need <= 8192)
+        context = sum(need > n for n in (2048, 8192, 32768))
+        output = sum(asked > n for n in (128, 512, 2048)) if asked else None
+        # An embedding model's context limit can conceal large differences in batch size.
+        if embeds: output = sum(embedding_inputs > n for n in (1, 8, 32, 128)) if embedding_inputs else None
+        self.size = (embeds, context, output)
+        self.load = 0
+
+    def available(self, candidates, active):
+        """Under the grant lock. Limit background grants on hosts serving people and briefly after they finish."""
+        if self.person: return candidates
+        from . import hardware, peers
+        background = collections.Counter(c for c, person in active if not person)
+        interactive = {peers.split(c)[1] for c, person in active if person}
+        now = time.monotonic()
+        with SERVICE.lock:
+            interactive.update(k for k, until in SERVICE.recent.items() if until > now)
+
+        def allowed(copy):
+            if not background[copy]: return True
+            adaptive = self.enabled and peers.split(copy)[1] in interactive
+            if not adaptive and self.profile in ('balanced', 'batch'): return True
+            parallel = _parallel(copy)
+            limit = hardware.background_slots(parallel, self.profile)
+            if adaptive: limit = min(limit, max(1, parallel // 2))
+            return background[copy] < limit
+
+        return [c for c in candidates if allowed(c)]
+
+    def released(self, copy):
+        if not self.person or not self.enabled: return
+        from . import peers
+        now = time.monotonic()
+        with SERVICE.lock:
+            SERVICE.recent = {k: until for k, until in SERVICE.recent.items() if until > now}
+            SERVICE.recent[peers.split(copy)[1]] = now + 5
+
+    def observe(self, copy, seconds):
+        if self.enabled: SERVICE.record((copy, self.size, self.load), seconds)
+
+
+def request(kind, stage, need, asked, embeds, embedding_inputs=None):
+    """Read settings once per request, outside the queue and grant loops."""
+    from . import hardware
+    enabled = llmshare.settings().get('performance_routing', False)
+    profile = hardware.profile()
+    if not enabled and profile in ('balanced', 'batch'): return None
+    return Plan(kind, stage, need, asked, embeds, profile, enabled, embedding_inputs)
+
+
+def order(local, there, kind, first_free=lambda c: True, prefer=None, shifted=False, busy_peer=lambda c: False, plan=None):
     """The copies in the order a request takes them (module docstring). local: this Mac's usable copies, first instance
     first; there: the peers' copies; first_free(copy): a peer's first instance still has room for this Mac; prefer: the
     conversation's own copy; shifted: this Mac's CPU saturated; busy_peer(copy): that peer's CPU saturated."""
@@ -189,7 +294,15 @@ def order(local, there, kind, first_free=lambda c: True, prefer=None, shifted=Fa
         normal = local[:1] + first + local[1:] + [c for c in there if c not in first]
     else: normal = local + there
     calm = [c for c in there if not busy_peer(c)] if shifted else []
-    out = calm + [c for c in normal if c not in calm]
+    rest = [c for c in normal if c not in calm]
+    if plan and plan.enabled:
+        if shifted:
+            calm = SERVICE.rank(calm, plan.size)
+            # Never promote a saturated peer on the basis of a duration measured before saturation.
+            ranked = iter(SERVICE.rank(local, plan.size))
+            rest = [next(ranked) if c in local else c for c in rest]
+        else: rest = SERVICE.rank(rest, plan.size)
+    out = calm + rest
     if prefer in out and out[0] != prefer:
         at = 0 if prefer in calm or not calm else len(calm)
         out.remove(prefer); out.insert(at, prefer)

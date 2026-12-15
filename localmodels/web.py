@@ -9,6 +9,7 @@
                     project, waits, tokens a second (measured from the requests that finished; `inflight`: the requests
                     still answering, estimated at their instance's measured rate, rates()), requests by project, and the
                     memory the door samples every 15 s. The bucket under way holds the average over its elapsed part.
+  /hub/efficiency   request costs and latency by stage and host, with the operating profile and capacity recommendations
   /hub/recent       the last requests (project, kind, copy, seconds, waits, tokens, the step; never the content)
   /hub/accent       the Mac's system accent color (System Settings > Appearance), for the page's color setting
 
@@ -315,6 +316,22 @@ def _history(minutes):
                 colors=colors(shown))
 
 
+def efficiency(hours=24):
+    """Read the log once per window and profile. Keep the active operating state fresh across a switch."""
+    from . import efficiency as metrics, hardware
+    try: hours = max(1, min(24, int(hours)))
+    except (ValueError, TypeError, OverflowError): hours = 24
+    active = hardware.view()
+
+    def measure():
+        rows = llmshare.requests_log(hours)
+        plan = hardware.plan(hours=hours, rows=rows)
+        return dict(metrics.summary(rows), hours=hours, recommendations=plan['families'])
+
+    key = ('efficiency', hours, active['profile'], active['effective'], bool(names.presenting()))
+    return dict(_cached(key, 10, measure), operating=active)
+
+
 def recent(n=25):
     try: n = max(1, min(int(float(n or 25)), 200))
     except (TypeError, ValueError, OverflowError): n = 25
@@ -379,5 +396,6 @@ def asset(name):
 
 
 def page():
-    try: return open(PAGE, 'rb').read().replace(b'__HUB_NAME__', NAME.encode())     # one name, from the package
+    try:
+        with open(PAGE, 'rb') as f: return f.read().replace(b'__HUB_NAME__', NAME.encode())     # one name, from the package
     except OSError: return b'<p>dash.html is missing from the installed code (localmodels install)</p>'

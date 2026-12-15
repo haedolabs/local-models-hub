@@ -83,10 +83,21 @@
                                  (definition, weights, model-data.json records, default load config); LM Studio closed there
   localmodels peer test [name]   force a poll from the gateway and probe from this terminal (separates macOS Local
                                  Network blocking of the gateway from a link failure); print the route
-  localmodels ask "<question>" [--dir FOLDER] [--no-files] [--no-think] [--schema FILE] [--max-turns N]
-                                 (--no-think: no thinking: several times faster, for lookups and extraction)
+  localmodels ask "<question>" [--dir FOLDER] [--model ID] [--no-files] [--no-think] [--schema FILE|JSON] [--max-turns N]
+                  [--profile lookup|extract|check|judgment|auto] [--review documentation|diff|impact|tests] [--single-pass]
+                                 --no-think disables reasoning for this task. Use for lookups and extraction.
+                                 --single-pass requires --schema and validates the first answer before reformatting
+  localmodels search QUERY [--dir FOLDER] [--limit 1..20] [--model EMBEDDING] [--peers NAME,NAME]
+                                 read exact source lines and revisions. Offline unless an embedding model is specified
+  localmodels index --model EMBEDDING [--dir FOLDER] [--peers NAME,NAME]   refresh this folder's private vector index
+  localmodels index --clear [--dir FOLDER]   remove this folder's vector index
+  localmodels profile [balanced|interactive|batch|development|economy]   read or set this Mac's operating profile
+  localmodels efficiency [--hours 1..24]   queue costs and input/output throughput by stage and host, first-content p95
+  localmodels optimize [--hours 1..168]   compare interactive and background waits and suggest replica benchmarks
+  localmodels optimize --compare REPORT [REPORT ...]   compare loadbench results on matched inputs
   localmodels batch <jobs.json|requests.jsonl> [--dir FOLDER] [--parallel N] [--model ID] [--peers NAME,NAME] [--submission-key KEY]
-                                 submit a durable batch; default: this Mac only. An identical keyed retry returns the original ID
+                                 submit a durable batch or a workflow with stages. An identical keyed retry returns the original ID
+                                 [--opportunistic] yields under load. The default permits only this Mac
   localmodels jobs [ID [--results | --retry-failed]]   recent jobs, one job's status, JSONL results, or retry only errors
   localmodels prune [--days 30]  remove old private job folders and logs; keep running jobs and unfinished durable batches
   localmodels check              self-test: sandbox suites, then live checks against the installed gateway
@@ -143,7 +154,9 @@ _HOME_SHOWN = '~' + HOME[len(os.path.expanduser('~')):] if HOME.startswith(os.pa
 SIGNPOST = (f"Local models on this Mac (LM Studio) are shared through the local-models hub: its rules live in {_HOME_SHOWN}/GUIDE.md "
             f"(or the local-models tools' guide). Send requests to {llmshare.HUB}/v1, never directly to LM Studio's port 1234. "
             "<!-- local-models hub signpost -->")
-TESTS = ('test_crashes.py', 'test_rules.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py', 'test_code.py', 'test_handoff.py', 'test_supervisor.py')
+TESTS = ('test_crashes.py', 'test_rules.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py',
+         'test_hardware.py', 'test_efficiency.py', 'test_routing5.py', 'test_retrieval.py', 'test_workflows.py', 'test_integration5.py',
+         'test_code.py', 'test_handoff.py', 'test_supervisor.py')
 
 
 def ago(t): return time.strftime('%H:%M', time.localtime(t))
@@ -659,6 +672,10 @@ def keep():
     return 0
 
 
+def _job_paths(root):
+    return glob.glob(os.path.join(root, '*', '*')) + glob.glob(os.path.join(root, '.v5', '*', '*'))
+
+
 def jobs(n=8, args=()):
     from . import batches, mcp_server
     if args:
@@ -676,10 +693,10 @@ def jobs(n=8, args=()):
             except ValueError as e: print(e, file=sys.stderr); return 1
         st = mcp_server.job_status(ids[0], results='--results' in args, retry_failed='--retry-failed' in args, within=scope)
         print(json.dumps(st, indent=2)); return 0 if st['ok'] else 1
-    ds = sorted(glob.glob(os.path.join(mcp_server.AGENTS, '*', '*')), key=os.path.getmtime)[-n:]
+    ds = sorted(_job_paths(mcp_server.AGENTS), key=os.path.getmtime)[-n:]
     if not ds: print('no local-agent jobs started through the gateway yet'); return 0
     for d in ds:
-        job = os.path.relpath(d, mcp_server.AGENTS)
+        job = batches.job_id(mcp_server.AGENTS, d)
         durable = batches.locate(mcp_server.AGENTS, job)
         st = batches.status(durable) if durable else mcp_server.job_status(job)
         state = st.get('state') or ('finished' if st.get('finished') else 'running')
@@ -708,12 +725,12 @@ def prune(days=30, root=None):
     from . import batches, mcp_server
     root = os.path.realpath(root or mcp_server.AGENTS)
     cutoff, folders, files, size = time.time() - days * 86400, 0, 0, 0
-    for p in glob.glob(os.path.join(root, '*', '*')) + glob.glob(os.path.join(root, '*.json')):   # a run_job log can sit at the root
+    for p in _job_paths(root) + glob.glob(os.path.join(root, '*.json')):   # a run_job log can sit at the root
         try: m = os.path.getmtime(p)
         except OSError: continue
         if m >= cutoff or os.path.realpath(p) != p: continue
         if os.path.isdir(p):
-            job = os.path.relpath(p, root)
+            job = batches.job_id(root, p)
             try:
                 # Submission holds this same lock before publishing the database. Retry and prune also exclude each other.
                 with batches.prune_lock(p) if batches.JOB_ID.fullmatch(job) else contextlib.nullcontext(True) as acquired:
@@ -743,13 +760,22 @@ def ask(a):
     from . import agent, mcp_server, whois
     root, err = mcp_server._root(a.get('dir'))
     if err: print(err); return 2
+    try:
+        schema = None
+        if a.get('schema'):
+            if os.path.isfile(a['schema']):
+                with open(a['schema']) as f: schema = json.load(f)
+            else: schema = json.loads(a['schema'])
+            if not isinstance(schema, (dict, bool)): raise ValueError('--schema requires a JSON schema')
+        job = dict(label='ask', prompt=a['prompt'], schema=schema, max_turns=int(a.get('max_turns') or 16),
+                   **{k: a[k] for k in ('profile', 'review', 'single_pass') if a.get(k) is not None})
+        if a.get('think') is False: job['think'] = False
+        agent.validate_options(job)
+    except (OSError, ValueError, TypeError, OverflowError) as e: print(e); return 2
     m, err = agent.loaded_model(a.get('model'))
     if err: print(err); return 1
     project = whois.project_of(root) or os.path.basename(root)
     files = agent.Files([root], where=f'the {project} project\'s folder')
-    schema = None
-    if a.get('schema'): schema = json.load(open(a['schema'])) if os.path.exists(a['schema']) else json.loads(a['schema'])
-    job = dict(label='ask', prompt=a['prompt'], schema=schema, max_turns=int(a.get('max_turns') or 16), **({} if a.get('think', True) else {'think': False}))
     defs = (lambda j: []) if a.get('no_files') else (lambda j: files.defs())
     with llmshare.lease(project, [m['id']], 'ask'):
         r = agent.run_job(job, m['id'], defs, lambda n, x, j: files.call(n, x), project,
@@ -765,13 +791,17 @@ def batch(a):
         with open(a['jobs'], 'rb') as f: spec = batches.decode(f.read(), a['jobs'].lower().endswith(('.jsonl', '.ndjson')))
         allowed = a['peers'].split(',') if a.get('peers') else spec.get('peers')
         parallel = a.get('parallel') if a.get('parallel') is not None else spec.get('parallel')
-        job, d = mcp_server.start('batch', spec['jobs'], parallel, a.get('dir') or spec.get('folder'), spec.get('read_files', True),
+        items = spec.get('stages', spec.get('jobs'))
+        job, d = mcp_server.start('batch', items, parallel, a.get('dir') or spec.get('folder'), spec.get('read_files', True),
                                   within=None if a.get('dir') else mcp_server._session_folder(), run=spec.get('run'), phase=spec.get('phase'),
                                   model=a.get('model') or spec.get('model'), peers=allowed, run_id=spec.get('run_id'),
+                                  workflow='stages' in spec, roles=spec.get('roles'),
+                                  opportunistic=a.get('opportunistic') or spec.get('opportunistic', False),
                                   submission_key=batches.submission_key(spec, a.get('submission_key')))
     except batches.SubmissionConflict as e: print(f'conflict (409): {e}', file=sys.stderr); return 1
     except (ValueError, TypeError, OSError) as e: print(e); return 1
-    print(f"submitted {len(spec['jobs'])} items as {job}; status: localmodels jobs {job}; results in {d}")
+    unit = 'stages' if 'stages' in spec else 'items'
+    print(f"submitted {len(items)} {unit} as {job}. Check localmodels jobs {job}. Results in {d}")
     print(f'run_id: {batches.identity(d)}')
     return 0
 
@@ -2260,8 +2290,10 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'status': ((), ()), 'st': ((), ()), 'open': ((), ()), 'log': (('--hours',), ()), 'swapcheck': ((), ()),
     'use': (('--context', '--parallel'), ('--dry',)), 'keep': ((), ()), 'recycle': ((), ('--status',)),
     'demo': (('--minutes', '--project', '--workers', '--model', '--seed'), ('--dry',)), 'pictures': (('--out',), ('--dry',)), 'peer': (('--hours',), ('--dry', '--force')), 'peers': (('--hours',), ('--dry', '--force')), 'crashes': (('--days',), ('--scan',)),
-    'errors': (('--minutes',), ('--trace',)), 'ask': (('--dir', '--schema', '--max-turns', '--model'), ('--no-files', '--no-think')),
-    'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ()), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
+    'errors': (('--minutes',), ('--trace',)), 'ask': (('--dir', '--schema', '--max-turns', '--model', '--profile', '--review'), ('--no-files', '--no-think', '--single-pass')),
+    'search': (('--dir', '--limit', '--model', '--peers'), ()), 'index': (('--dir', '--model', '--peers'), ('--clear',)),
+    'efficiency': (('--hours',), ()), 'optimize': (('--hours',), ('--compare',)), 'profile': ((), ()),
+    'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ('--opportunistic',)), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
     'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')),
     'pause': (('--why', '--run-id'), ()), 'resume': (('--run-id',), ()), 'inspect': (('--run-id',), ()),
@@ -2288,6 +2320,60 @@ def checked_args(verb, a):
         if x in alone or not x.startswith('-'): i += 1; continue
         return f'unknown option {x} for {verb} (localmodels help)'
     return None
+
+
+def positional(verb, args):
+    """Positionals left after checked_args has validated all option values."""
+    words = []
+    it = iter(args)
+    for word in it:
+        if word in FLAGS[verb][0]: next(it)
+        elif word not in FLAGS[verb][1]: words.append(word)
+    return words
+
+
+def reports(verb, args):
+    from . import hardware, web
+    words = positional(verb, args)
+    try:
+        if verb == 'profile':
+            if len(words) > 1: raise ValueError('expected at most one operating profile')
+            result = hardware.set_profile(words[0]) if words else hardware.view()
+        elif '--compare' in args:
+            if not words or '--hours' in args: raise ValueError('localmodels optimize --compare REPORT [REPORT ...]')
+            result = hardware.compare(words)
+        else:
+            hours = opt(args, '--hours', '24')
+            maximum = 168 if verb == 'optimize' else 24
+            if words or not re.fullmatch(r'[1-9][0-9]{0,2}', hours) or int(hours) > maximum:
+                raise ValueError(f'localmodels {verb} [--hours 1..{maximum}]')
+            result = web.efficiency(int(hours)) if verb == 'efficiency' else hardware.plan(int(hours))
+    except ValueError as e: print(e); return 2
+    except OSError as e: print(e); return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def project_search(verb, args):
+    from . import mcp_server, retrieval, whois
+    root, err = mcp_server._root(opt(args, '--dir'))
+    if err: print(err); return 2
+    words, model, peers = positional(verb, args), opt(args, '--model'), opt(args, '--peers')
+    options = dict(model=model, peers=peers.split(',') if peers else None,
+                   project=whois.project_of(root) or os.path.basename(root))
+    try:
+        if verb == 'search':
+            if len(words) != 1: raise ValueError('localmodels search "query" [--model EMBEDDING]')
+            result = retrieval.search(root, words[0], limit=int(opt(args, '--limit', '5')), **options)
+        elif words: raise ValueError('localmodels index --model EMBEDDING | --clear')
+        elif '--clear' in args:
+            if model is not None or peers is not None: raise ValueError('--clear cannot be combined with --model or --peers')
+            result = retrieval.clear(root)
+        else: result = retrieval.index(root, **options)
+    except ValueError as e: print(e); return 2
+    except OSError as e: print(e); return 1
+    print(json.dumps(result, indent=2))
+    return 0
 
 
 def main(argv):
@@ -2346,19 +2432,24 @@ def main(argv):
         d = num(a, '--days', 7.0); return crashes_cmd(d, '--scan' in a) if d is not None else 2
     if verb == 'errors':
         m = num(a, '--minutes', 1440.0); return errors_cmd(m, '--trace' in a) if m is not None else 2
+    if verb in ('efficiency', 'profile', 'optimize'): return reports(verb, a)
+    if verb in ('search', 'index'): return project_search(verb, a)
     if verb == 'ask':
-        skip = {opt(a, '--dir'), opt(a, '--schema'), opt(a, '--max-turns'), opt(a, '--model')}
-        q = next((x for x in a if not x.startswith('-') and x not in skip), None)
+        words = positional(verb, a)
+        q = words[0] if len(words) == 1 else None
         if not q: print('localmodels ask "<question>"'); return 2
         mt = num(a, '--max-turns', 16)
         if mt is None: return 2
-        return ask(dict(prompt=q, dir=opt(a, '--dir'), schema=opt(a, '--schema'), max_turns=int(mt), model=opt(a, '--model'), no_files='--no-files' in a, think='--no-think' not in a))
+        if not 1 <= mt or not float(mt).is_integer(): print('--max-turns requires a positive integer'); return 2
+        return ask(dict(prompt=q, profile=opt(a, '--profile'), review=opt(a, '--review'), single_pass='--single-pass' in a,
+                        dir=opt(a, '--dir'), schema=opt(a, '--schema'), max_turns=int(mt), model=opt(a, '--model'), no_files='--no-files' in a, think='--no-think' not in a))
     if verb == 'batch':
-        if not a or a[0].startswith('-'): print('localmodels batch <jobs.json|requests.jsonl>'); return 2
+        if not a or a[0].startswith('-') or positional(verb, a) != [a[0]]:
+            print('localmodels batch <jobs.json|requests.jsonl> [--opportunistic]'); return 2
         par = opt(a, '--parallel')
         if par is not None and not par.isdecimal(): print('--parallel needs a positive integer'); return 2
         return batch(dict(jobs=a[0], dir=opt(a, '--dir'), parallel=int(par) if par is not None else None, model=opt(a, '--model'),
-                          peers=opt(a, '--peers'), submission_key=opt(a, '--submission-key')))
+                          peers=opt(a, '--peers'), submission_key=opt(a, '--submission-key'), opportunistic='--opportunistic' in a))
     if verb == 'check': return check()
     if verb == 'install':
         w = num(a, '--wait', 1.5)

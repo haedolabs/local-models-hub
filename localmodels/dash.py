@@ -200,12 +200,14 @@ def embedding_words(models=None):
 def batch(log_dir):
     """A batch folder's progress (plan.json, one .running file per job at work, one .json per job done)."""
     if not log_dir or not os.path.isdir(log_dir): return None
-    plan = _file(os.path.join(log_dir, 'plan.json'), lambda p: json.load(open(p)))
+    def read_json(path):
+        with open(path) as f: return json.load(f)
+    plan = _file(os.path.join(log_dir, 'plan.json'), read_json)
     plan = plan if isinstance(plan, dict) else {}         # a client's file: a shape it did not mean is no plan, never an exception
     done = [f for f in glob.glob(os.path.join(log_dir, '*.json')) if os.path.basename(f) not in ('summary.json', 'plan.json', 'jobs.json', 'runner.json')]
     times = []
     for f in done:
-        r = _file(f, lambda p: json.load(open(p)))
+        r = _file(f, read_json)
         if isinstance(r, dict): times.append(r.get('seconds') or 0)
     jobs = plan.get('jobs')
     total = len(jobs) if isinstance(jobs, list) and jobs else None

@@ -10,6 +10,10 @@ atexit.register(shutil.rmtree, BOX, True)
 
 
 def _free_port():
+    if os.environ.get('LOCALMODELS_TEST_OFFLINE') == '1':
+        # Pure unit tests on a host that prohibits even loopback listeners.
+        # Port zero cannot reach a live service. Network tests still require bind().
+        return 0
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
 

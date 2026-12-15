@@ -551,10 +551,14 @@ def _sub(path, a, b):
 
 def migration(ld, logf, procs, tail):
     legacy = os.path.join(BOX, 'legacy')
-    r = subprocess.run(f'git -C {ROOT} archive {LEGACY_TAG} localmodels bin LICENSE .claude-plugin | tar -x -C {legacy}', shell=True,
-                       capture_output=True, text=True) if not os.makedirs(legacy) else None
-    if r is None or r.returncode:
-        print(f'  skip the migration: no {LEGACY_TAG} in this checkout ({(r.stderr if r else "").strip()[:120]})'); return
+    os.makedirs(legacy)
+    r = subprocess.run(['git', '-C', ROOT, 'archive', LEGACY_TAG, 'localmodels', 'bin', 'LICENSE', '.claude-plugin'],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if not r.returncode:
+        r = subprocess.run(['tar', '-x', '-C', legacy], input=r.stdout, capture_output=True)
+    if r.returncode:
+        detail = r.stderr.decode('utf-8', 'replace').strip()[:120]
+        print(f'  skip the migration: no {LEGACY_TAG} in this checkout ({detail})'); return
     for d in ('releases', 'run'): shutil.rmtree(os.path.join(STATE, d), ignore_errors=True)
     os.makedirs(os.path.join(STATE, 'releases'))
     hub = os.path.join(STATE, 'hub')

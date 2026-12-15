@@ -402,6 +402,45 @@ def stream_lines(resp, api, rename):
         first = False
 
 
+def visible_text(api, event):
+    """First user-visible streamed text. Ignore role, reasoning and tool argument events."""
+    if not isinstance(event, dict): return False
+    def text(s): return isinstance(s, str) and bool(s.strip())
+    delta = event.get('delta')
+    if api == 'responses': return event.get('type') == 'response.output_text.delta' and text(delta)
+    if api == 'native': return event.get('type') == 'message.delta' and text(event.get('content'))
+    if api == 'anthropic':
+        return (event.get('type') == 'content_block_delta' and isinstance(delta, dict)
+                and delta.get('type') == 'text_delta' and text(delta.get('text')))
+    choices = event.get('choices')
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict): continue
+            delta = choice.get('delta')
+            if text(choice.get('text')) or (isinstance(delta, dict) and text(delta.get('content'))): return True
+    return False
+
+
+def embedding_count(value):
+    """Count embedding inputs without retaining data. A flat token array represents one input."""
+    def tokens(v):
+        return isinstance(v, list) and bool(v) and all(type(t) is int and t >= 0 for t in v)
+    if isinstance(value, str) or tokens(value): return 1
+    if isinstance(value, list) and value and (all(isinstance(s, str) for s in value) or all(map(tokens, value))):
+        return len(value)
+    return None
+
+
+def agent_tags(headers):
+    """Only known categories may enter shared metrics or travel to a peer."""
+    from . import agent
+    tags = {}
+    stage, profile = headers.get('X-Hub-Stage'), headers.get('X-Hub-Profile')
+    if stage in agent.STAGES: tags['stage'] = stage
+    if profile in agent.PROFILES: tags['profile'] = profile
+    return tags
+
+
 def counts(obj):
     """The token counts in an answer or in one stream event, wherever its API puts them: `usage` (OpenAI, Anthropic's
     message_delta), `message.usage` (Anthropic's message_start), `response.usage` (OpenAI's responses), `stats` or
@@ -916,7 +955,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         if isinstance(value, str) and value:
             ownership.remember(api, value, self._answer_host if peer else ownership.host())
 
-    def _candidates(self, model, skip=(), kind=None, prefer=None):
+    def _candidates(self, model, skip=(), kind=None, prefer=None, plan=None):
         """The copies this request may go to right now, in the order it takes them: the model's loaded copies, less those
         down after a crash or being drained for a recycle, and the family's copies on peers (peers.LINK: those up, with
         the same model, and not skipped because this request failed there), in the slot order of routing.order: a person
@@ -954,7 +993,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 there = [c for c in there if peers.split(c)[1] in self._batch_peers
                          and batches.pin(peers.LINK.batch_fingerprint(c, self._batch_context)) == self._batch_pin]
         shifted = bool(there) and routing.saturated()
-        got = routing.order(out, there, kind, peers.LINK.first_free, prefer, shifted, routing.peer_saturated)
+        got = routing.order(out, there, kind, peers.LINK.first_free, prefer, shifted, routing.peer_saturated, plan=plan)
         self._shifted = shifted and bool(got) and peers.split(got[0])[1] is not None
         return got
 
@@ -1012,6 +1051,10 @@ class Door(http.server.BaseHTTPRequestHandler):
             return self._send(400, dict(error='generation requests require a nonempty model id'))
         t0, host, front = time.time(), self.client_address[0], self._link
         started = time.monotonic()
+        self._stream_start, self._first_content = started, None
+        tags = agent_tags(self.headers)
+        embeds = path.split('?')[0].rstrip('/').endswith('/embeddings')
+        inputs = embedding_count(j.get('input')) if embeds else None
         refusal = self._conversation(path, j)
         if refusal: return self._send(refusal[0], dict(error=refusal[1]))
         if front:                                          # over the link: the front named the program; nothing here to look up
@@ -1073,14 +1116,17 @@ class Door(http.server.BaseHTTPRequestHandler):
                 rec.update(state='queued', copy=None, cands=list(cands), until=round(u, 1)); mark_write(mark, rec)
             sent_along = {k: llmshare.clean(v, 120) for k, v in ((k, self.headers.get(k)) for k in LINK_PASS) if v}
             sent_along.update({'X-Project': project, 'X-Kind': kind, **({'X-Session': who['session']} if who.get('session') else {})})
+            if tags: sent_along.update({'X-Hub-' + k.title(): v for k, v in tags.items()})
             if runname: sent_along['X-Run'] = runname
             if self._run_id: sent_along['X-Run-ID'] = self._run_id
-            embeds = path.split('?')[0].rstrip('/').endswith('embeddings')
             need = admission.estimate(body, j, admission.window(model), not embeds)   # its context; room[0]: why it last waited for room
             akey = None if embeds else affinity.key(j, model)                       # its conversation: back to the copy that served it
             prefer = None                                                           # (affinity.py; a digest, in memory only)
             try: asked = max(0, int(next((j[k] for k in ('max_tokens', 'max_completion_tokens', 'max_output_tokens') if j.get(k) is not None), 0)))
             except (TypeError, ValueError, OverflowError): asked = 0          # the answer it asked for, in tokens (0: none said)
+
+            plan = routing.request(kind, tags.get('stage'), need, asked, embeds, embedding_inputs=inputs)
+            if plan and plan.short: rec['short'] = True
 
             def waiting(unfit):                            # admission: the copies it waits on for room, not for a slot
                 words = admission.why_waiting(unfit, llmshare.load_here(unfit), need) if unfit else None
@@ -1107,7 +1153,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             def eligible():                                # the slot order, the conversation's own copy first (routing.order)
                 self._check_run(project, runname)
                 check_pause()
-                candidates = self._candidates(model, skip, kind, affinity.preferred(akey))
+                candidates = self._candidates(model, skip, kind, affinity.preferred(akey), plan=plan)
                 if self._batch_pin and not candidates: raise NoBatchReplica
                 if self._owner and not candidates: raise NoConversationHost
                 if self._legacy_peers and not candidates: raise NoConversationHost
@@ -1157,7 +1203,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     try:
                         with llmshare.slot_any(eligible, wait=min(3600.0, remaining(until)) if until else 3600,
                                                ticket=llmshare._mark_key(rec), publish=publish, need=need, fits=admission.fits, waiting=waiting,
-                                               cancelled=lambda: client_gone(self.connection), validate_grant=validate_grant) as (chosen, w):
+                                               cancelled=lambda: client_gone(self.connection), validate_grant=validate_grant, plan=plan) as (chosen, w):
                             waited += w
                             if until: remaining(until)
                             shifted = self._shifted and peers.split(chosen)[1] is not None
@@ -1172,6 +1218,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                                        ep=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1].lower(), answer=asked)   # the watchdog leaves embeddings out,
                             mark_write(mark, rec)                                                                       # and gives a long answer longer
                             peer = peers.split(chosen)[1]
+                            service_start = time.monotonic()
                             if peer:                                    # a copy on a peer: it is asked for the family, and names it back
                                 sent = json.dumps(dict(j, model=base)).encode()
                                 peer_path = path
@@ -1186,6 +1233,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                             else:
                                 sent = json.dumps(dict(j, model=chosen)).encode() if chosen != j.get('model') else body
                                 code, usage, why = self.forward('POST', path, sent, bool(j.get('stream')), (chosen, model) if chosen != model else None, model, copy=chosen)
+                            if plan and code == 200 and not why and not getattr(self, '_note', None):
+                                plan.observe(chosen, time.monotonic() - service_start)
                     except (NoReplica, Paused):
                         waited += time.time() - queue_start
                         tries -= 1; continue
@@ -1265,6 +1314,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                      **({'held': round(held, 2)} if held else {}), **({'paused': round(paused, 1)} if paused else {}), **({'note': note} if note else {}), **({'step': step} if step else {}),
                      **({'tries': tries} if tries > 1 else {}), **({'affinity': 'same' if chosen == prefer else 'moved'} if prefer and code == 200 else {}), **run, **({'peer': peers.split(chosen)[1]} if peers.split(chosen)[1] else {}),
                      **({'from': front} if front else {}), **({'cpu': cpu} if cpu is not None else {}),   # this Mac's CPU busy over it
+                     **tags, **({'embedding_inputs': inputs} if inputs else {}),
+                     **({'first_content': self._first_content} if self._first_content is not None else {}),
                      **({'peers_first': True} if shifted else {})))
 
     def _response_meta(self, resp):
@@ -1388,6 +1439,9 @@ class Door(http.server.BaseHTTPRequestHandler):
                     usage = merge(usage, counts(ev))
                     self.wfile.write(data)
                     self.wfile.flush()
+                    if (getattr(self, '_stream_start', None) is not None and self._first_content is None
+                            and visible_text(self._dialect, ev)):
+                        self._first_content = round(time.monotonic() - self._stream_start, 4)
                 if gone[0]: return 499, usage, 'client closed the connection during the response'
                 look = peers.WAKE.set if peer else crashes.nudge                # who looks at once: the link, or this Mac's keeper
                 if whole and failed: self._note = f'{who}: stream ended with an error event' if peer else 'LM Studio stream ended with an error event'; look()
@@ -1483,6 +1537,20 @@ class Door(http.server.BaseHTTPRequestHandler):
                                         listeners=SELF['listeners'], gateways=llmshare.live_gateways(), roles=llmshare.roles()))
         q = urllib.parse.parse_qs(path.partition('?')[2])
         try:
+            if route == '/hub/efficiency' and method == 'GET':
+                values = urllib.parse.parse_qs(path.partition('?')[2], keep_blank_values=True).get('hours', ['24'])
+                if len(values) != 1 or not re.fullmatch(r'(?:[1-9]|1[0-9]|2[0-4])', values[0]):
+                    return self._send(400, dict(error='hours must be an integer from 1 to 24'))
+                return self._send(200, web.efficiency(int(values[0])))
+            if route == '/hub/profile' and method == 'POST':
+                from . import hardware
+                try: options = json.loads(self._body())
+                except (ValueError, RecursionError): options = None
+                if not isinstance(options, dict) or set(options) != {'profile'} or not isinstance(options['profile'], str):
+                    return self._send(400, dict(error='expected a JSON object with one profile name'))
+                try: state = hardware.set_profile(options['profile'])
+                except ValueError as e: return self._send(400, dict(error=str(e)))
+                return self._send(200, state)
             if route == '/hub/snapshot': return self._send(200, web.snapshot())
             if route == '/hub/history': return self._send(200, web.history((q.get('minutes') or [60])[0]))
             if route == '/hub/recent': return self._send(200, web.recent((q.get('n') or [25])[0]))
@@ -1642,7 +1710,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 history = grouped
             return self._send(200, dict(inflight=flying, leases=leases, loaded=llmshare.loaded(), batches=batches.overview(),
                                         last_hour=history, waiting=llmshare.waiting()))
-        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, /hub/models, POST /hub/runs, POST /hub/use, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
+        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/efficiency, POST /hub/profile, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, /hub/models, POST /hub/runs, POST /hub/use, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
 
 
 class Server(http.server.ThreadingHTTPServer):

@@ -12,6 +12,10 @@ The instructions for any project live in GUIDE.md at the root of this repo; the 
   sessions    recent Claude Code and OpenCode sessions on this Mac, by project
   agent       local agents: one well-defined job on the loaded model, with tools that only read
   batches     durable submission, pinned inference, and project-scoped results
+  workflows   dependent agent stages, model roles and typed conditions
+  retrieval   scoped project search, private vector indexes and citation verification
+  hardware    operating profiles, background capacity and benchmark comparisons
+  efficiency  admission, first visible text and throughput by stage and host
   dash        the terminal dashboard; web and dash.html, the web dashboard the gateway serves
   mcp_server  the hub's MCP tools for every Claude Code session (registered once, or shipped by the plugin)
   cli         the `localmodels` command

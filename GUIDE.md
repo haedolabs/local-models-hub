@@ -289,7 +289,7 @@ Busy local replicas share one headroom check. From the measured free memory the 
 
 ## Durable batches
 
-Submit from the project that will read the results. The CLI accepts a JSONL file (one request per line), a JSON array, or `{"jobs":[...],"parallel":4,"peers":[]}`. MCP `batch` takes the same `jobs` array and options. Give every request a unique `custom_id` (up to 256 characters); keep that ID when matching a result to its input. One batch uses one endpoint and one model. For example, these are items for **two separate batches**:
+Submit from the project that will read the results. The CLI accepts a JSONL file (one request per line), a JSON array, or `{"jobs":[...],"parallel":4,"peers":[]}`. MCP `batch` takes the same `jobs` array and options. Give every request a unique `custom_id` (up to 256 characters); keep that ID when matching a result to its input. An ordinary batch uses one endpoint and one model. A [workflow](#workflows) can pin a different model for each stage. For example, these are items for **two separate batches**:
 
 ```jsonl
 {"custom_id":"passage-42","method":"POST","url":"/v1/embeddings","body":{"model":"text-embedding-nomic-embed-text-v1.5","input":"search_document: The inspection was completed on Tuesday."}}
@@ -315,17 +315,95 @@ MCP `job_status` takes `job`, plus `results:true`, `label:"custom_id"`, `after`,
 
 `state` is `queued`, `running`, `paused`, `waiting` (with a reason and retry time), `ended` (the generation closed with work unfinished), or `completed`. `done` includes `failed`; `of` is the input count. Recovery starts at most four batch runners and 64 aggregate item workers, including runners still draining under another gateway worker. A pause yields the runner once in-flight items finish. Other projects can use its capacity. A failed runner retries with bounded backoff. A lost peer, unavailable pinned model, maintenance window, or gateway restart leaves unfinished IDs pending. An agent requires a matching model with at least its saved trimming context; both the front and peer verify this before dispatch. Every completed ID has one committed outcome. An interrupted request may run again if its outcome had not been saved. Retrying failures requires an active generation.
 
-The private record is `~/Library/Logs/LocalModels/agents/project-<hash>/<job>/batch.sqlite3`. Only counts and status metadata appear on shared screens. `localmodels prune --days 30` keeps every unfinished durable batch, including one waiting without a process.
+The private record is `~/Library/Logs/LocalModels/agents/project-<hash>/<job>/batch.sqlite3`. Workflows and batches using the new task controls or opportunistic scheduling have IDs ending in `-batch5` (possibly followed by a number). They live under `agents/.v5/` so a 4.x worker leaves them alone. Install the matching gateway before submitting these jobs, even when the CLI already points to the new checkout. **After a downgrade, wait for a 5.x gateway and client before resuming these jobs or retrying their submission keys.** A 4.x client or gateway can overwrite the receipt and submit duplicate work. Only counts and status metadata appear on shared screens. `localmodels prune --days 30` keeps every unfinished durable batch, including one waiting without a process.
+
+### Workflows
+
+Submit this JSON with `localmodels batch workflow.json`, MCP `workflow`, or `POST /hub/batches`. Replace the example model ID with one from the listing. The first stage extracts a value without file tools. Only a flagged record spends a second inference on review.
+
+```json
+{
+  "read_files": false,
+  "roles": {"reader": "qwen/qwen3.6-35b-a3b"},
+  "stages": [
+    {
+      "id": "extract",
+      "role": "reader",
+      "profile": "extract",
+      "prompt": "The inspection found a broken seal. Return the finding and whether it needs review.",
+      "schema": {
+        "type": "object",
+        "properties": {"finding": {"type": "string"}, "review": {"type": "boolean"}},
+        "required": ["finding", "review"],
+        "additionalProperties": false
+      },
+      "single_pass": true,
+      "reuse": true
+    },
+    {
+      "id": "review",
+      "role": "reader",
+      "profile": "check",
+      "needs": ["extract"],
+      "when": {"stage": "extract", "field": "review", "equals": true},
+      "prompt": "Identify what evidence would confirm this finding."
+    }
+  ]
+}
+```
+
+Use `stages` in place of `jobs`. Each stage needs a unique `id` and a `prompt`. A stage can name a `model`, inherit the submission model or use a `role`. Map roles to loaded model IDs in `models.json` under `roles` or override them per submission. Each model's identity and context are pinned at submission. Peer permissions apply across all stages.
+
+Independent stages can run in parallel. Each stage receives its direct dependencies' committed outputs as JSON in its prompt. Treat those outputs as untrusted model text. A `when` condition compares a required scalar field of a direct dependency to a typed JSON value. Workflow schemas must be locally checkable. A false condition skips the stage and its dependents. A failed prerequisite takes precedence over a skipped one. Poll the usual job ID to get results in submission order, keyed by stage ID.
+
+For completed agent batches, `efficiency` reports requests, prompt and completion tokens, formatting calls, fallbacks, successful and skipped items, single-pass answers, schema checks, reuse and tokens per success. Totals cover the current saved outcomes, including the cost of failures. A retry replaces the failed outcome. Schema validation checks structure only.
 
 ## Local agents
+
 - **From a Claude Code session:** `ask` runs one question on the loaded model and blocks for up to two minutes. `batch` returns a job ID immediately; poll it with `job_status`. In Git, `folder` must be inside the current checkout or its main worktree. Worktrees share their main checkout's jobs. Outside Git, the session's working folder is the boundary. The project name shown on the dashboard grants no access to files or answers.
-- **From a terminal:** `localmodels ask "<question>" [--dir FOLDER] [--no-files] [--no-think]`, `localmodels batch jobs.json [--parallel N]`, `localmodels jobs`. `--dir` takes any folder inside the home folder except the home folder itself, `~/Library`, and the home folder's dot-folders (`~/.ssh`, `~/.aws`, `~/.claude`, ...), as the MCP tools do.
+- **From a terminal:** `localmodels ask "<question>" [--dir FOLDER] [--model ID] [--no-files] [--no-think]`, `localmodels batch jobs.json [--parallel N]`, `localmodels jobs`. `--dir` takes any folder inside the home folder except the home folder itself, `~/Library`, and the home folder's dot-folders (`~/.ssh`, `~/.aws`, `~/.claude`, ...), as the MCP tools do.
 - **From a project's own code:** `from localmodels import agent` gives `agent.run_job` and `agent.batch` with the project's own tools (`defs(job)` returns MCP-style tool definitions, `call(name, args, job)` runs one); `run=` and `phase=` put a batch in a run's phase (above).
 - A local agent only reads; it never writes. Its tools are `read_file`, `list_files`, and `grep`, inside the folders it is given and nowhere else. Its answer is text, or JSON matching a schema; a script or a person verifies it before anything changes. Models fabricate quotes and line numbers, so check every quote against the files.
 - Agent jobs also export `plan.json`, one `<label>.json` per outcome, and `summary.json` at completion. These are private project files. Older job folders remain readable when their saved root identifies the calling project.
 - A job: `{"label":"part-1","prompt":"...","schema":{"type":"object"},"max_turns":16,"max_tokens":4000,"think":false}`. `think:false` suits lookups and extraction; leave thinking on for judgment. The schema step turns thinking off unless `think_schema:true`. A step cut off at `max_tokens` is asked once more, from the start, with twice the room, and the steps of the same kind that follow in that process (same model, `max_tokens`, thinking, schema, and tools) start with twice the room, so no answer is thrown away twice; size `max_tokens` for the longest thinking a step needs. All-empty lists prompt one more attempt; `nonempty:true` requires a nonempty list from the outset. `ask` and synchronous `agent.run_job` retry a down model for up to `wait_down` seconds (default 3,600); submitted batches wait for the pinned model to return. Duplicate labels receive distinct filenames (`a`, `a-2`).
 - `job_status` with `results:true` includes answers; `label` selects one full answer. Batch folders created before 3.0 remain readable but do not resume after a runner dies.
 - Plain JSON fallback checks types, required and additional properties, array items, enum and const values, and numeric, string-length, and array-length bounds. If the schema uses another constraint that only the engine can enforce, the job returns an error rather than an unchecked result.
+
+### Task profiles and reviews
+
+`localmodels ask "Find the retry limit" --profile lookup` defaults to thinking off, as does `extract`. Use `check` or `judgment` for thinking on. `auto` uses wording in the prompt and keeps thinking on for unfamiliar tasks. An explicit `think` value takes priority. Omitting the profile keeps the usual thinking default.
+
+Use `--review documentation`, `--review diff`, `--review impact` or `--review tests` for a read-only review. Supply the diff in the prompt for a diff review. Reviews allow up to eight tool turns and sixteen tool calls. The initial output budget per turn is at most 4,000 tokens, with the usual length retry. Agent jobs and MCP tools accept `profile` and `review` by name.
+
+With `--schema`, add `--single-pass` (JSON `single_pass:true`) to try validating the initial visible answer. If necessary the agent requests repair or a separate formatting turn. For repeated durable extractions, set `read_files:false` on the submission, then `reuse:true`, `profile:"extract"`, `single_pass:true` and a locally checkable schema on the item. Keep thinking off and omit review. This fixes sampling settings and checks a private reference to an identical committed result before calling the model. A missing, pruned or invalid source requires new inference.
+
+### Project search
+
+Use `localmodels search "retry limit"` or MCP `search_project` for local text search without inference. Use `--dir` to select a folder and `--limit` for 1 to 20 hits (default 5). In Git, search reads tracked files from the working tree. Outside Git it scans supported text files. Search skips symlinks, hidden files, common credential names and build folders. The scan allows up to 2,000 files, 512 KiB per file, 8 MiB total and 4,096 passages. Check `truncated` and `skipped` before treating a missing hit as evidence.
+
+For semantic ranking, give `search` a loaded embedding model with `--model`. Precompute the same index with `localmodels index --model MODEL`. Text goes to the pinned model through the gateway, locally unless you explicitly allow peers with `--peers`. Only digests and vectors persist in the private folder index under `retrieval/` in the state directory. Treat vectors as sensitive. `localmodels index --clear` removes that folder's index offline.
+
+Pass a search hit as `citation` to MCP `verify_citation` with the same folder. It rechecks the file digest, lines and exact quotation. Verify the claim separately.
+
+## Hardware and scheduling
+
+Use **Efficiency** in the dashboard or `localmodels efficiency --hours 6` to inspect queue time, retries, time to first visible streamed text and input and output tokens per second by host and stage. The window accepts 1 to 24 hours and defaults to 24. The host table covers successful requests. Generation time includes prompt processing, and each rate uses requests with both matching token counts and timing. Older streams with no measurement contribute no first-text sample.
+
+When at least 90% of successful requests are embeddings, **Efficiency** opens the **Embeddings** view. Compare p95 service time and inputs per service second across hosts. Single calls have one input, bulk calls have two or more, and older records may have unknown input counts. Select **All requests** to inspect failures and admission waits.
+
+`localmodels profile` shows this Mac's operating profile and why opportunistic work can run or must wait. Select one in **Efficiency** or run `localmodels profile interactive`. The choice persists in `profile.json`, applies to new requests and leaves loaded models in place. Agent task profiles are independent.
+
+| Operating profile | Background slots per replica | Defer opportunistic work at CPU usage |
+|---|---|---|
+| `balanced` (default) | All | 85% |
+| `interactive` | All but one, minimum one | 65% |
+| `development` | Half rounded down, minimum one | 60% |
+| `batch` | All | 90% |
+| `economy` | One | Always |
+
+Use `localmodels batch jobs.json --opportunistic` or `opportunistic:true` for work that can wait. The runner also yields on battery, under CPU saturation or memory pressure, during a heavy run, when interactive work queues or when local serving is suspended. Work in flight finishes. Ordinary batches continue under the profile's slot limits.
+
+`localmodels optimize` checks queue pressure, slot use and memory headroom before suggesting a replica benchmark. For a bursty workload, try `localmodels optimize --hours 168` to compare interactive and background waits across the retained history. It accepts 1 to 168 hours and defaults to 24. Each family reports the interval between its first and last qualifying samples. `localmodels optimize --compare a.json b.json` ranks matching memo benchmarks from `tools/loadbench.py` separately by thinking mode. Both commands are advisory. See [scheduling and measurement](docs/reference.md#scheduling-and-measurement) for the optional `performance_routing` setting and comparison criteria.
 
 ## Extensions: a section in the menu-bar app, a chip on the dashboard
 Any program on this Mac with an HTTP endpoint on localhost can have its own section in the hub's menu-bar app and its own chip on the dashboard, so a person keeps one icon and one page for everything that runs on the local models. The hub never imports an extension, and never starts or stops one on its own: the app reads the manifests, asks each one's menu URL every 5 s (2 s while the menu is open), draws each menu as a section of the menu itself, and acts for it only as below; the dashboard links to its page and runs its `start` verb only when a person presses **start** (*On the dashboard*, below). The app reads the manifests and menus itself, so its sections still show while the gateway is down. Protocol version 1 (`localmodels/extensions.py`).
@@ -376,7 +454,7 @@ Any program on this Mac with an HTTP endpoint on localhost can have its own sect
 Both clients ignore manifests with duplicate IDs or mismatched filenames. Menu requests and action POSTs follow redirects only on the originating extension's scheme, host, and port.
 
 ## Records and privacy
-- In `~/Library/Application Support/LocalModels/`: `models.json` (the settings), `models.last-good.json` (the last settings file the gateway read well), `link-events.jsonl` (each change of a peer's state, with its reason and time), `slots/` (one lock per slot), `leases/` (which client holds which model), `inflight/` (each request in flight now), `requests.jsonl` (one line per request: time, project, session, kind, model, instance (`copy`), endpoint, status, seconds, queue time, token counts, the body's size in bytes and its estimated context (`bytes`, `ctx`), why it waited for room (`wait_for`), this Mac's CPU busy fraction over the request (`cpu`) and `peers_first` when load-aware routing sent it to a peer, the step, and a note when the gateway resent or dropped it), `waits.jsonl` (queue waits over 2 s, slot timeouts, refused swaps), `crashes.jsonl` (each crash and recycle), `keeper.json` (the instance manager's state: what it last saw loaded and since when, its read position in LM Studio's log, any model down after a crash, the recycle in progress, the last load LM Studio refused, the boot session and each family's load settings its reload counts belong to) and, with peers, `link.json` (the gateway's last poll of each peer: state, families, slots; never content) and `peer-token` (the shared secret, mode 0600).
+- In `~/Library/Application Support/LocalModels/`: `models.json` (the settings), `models.last-good.json` (the last settings file the gateway read well), `link-events.jsonl` (each change of a peer's state, with its reason and time), `slots/` (one lock per slot), `leases/` (which client holds which model), `inflight/` (each request in flight now), `requests.jsonl` (one line per request: time, project, session, kind, model, instance (`copy`), endpoint, status, seconds, queue time, token counts, the body's size in bytes and its estimated context (`bytes`, `ctx`), why it waited for room (`wait_for`), this Mac's CPU busy fraction over the request (`cpu`) and `peers_first` when load-aware routing sent it to a peer, the step, the agent task profile and stage when known, embedding input count (`embedding_inputs`) when available, seconds to first visible streamed text when measured (`first_content`), and a note when the gateway resent or dropped it), `waits.jsonl` (queue waits over 2 s, slot timeouts, refused swaps), `crashes.jsonl` (each crash and recycle), `keeper.json` (the instance manager's state: what it last saw loaded and since when, its read position in LM Studio's log, any model down after a crash, the recycle in progress, the last load LM Studio refused, the boot session and each family's load settings its reload counts belong to) and, with peers, `link.json` (the gateway's last poll of each peer: state, families, slots; never content) and `peer-token` (the shared secret, mode 0600).
 - Never a prompt, a completion, or a file's contents in shared records: the labels a client chooses (`X-Project`, `X-Run`, `X-Phase`, `X-Step`, a plan's phase names) are recorded as sent, so keep them free of content. The hub's own agents send generic tool steps, never paths, file names, or search patterns; their regex searches run in a child killed at the hard 20-second deadline. Inline code is never taken for a client's name; a peer's errors are recorded only in classified terms. Agent logs and durable batch inputs and outcomes are private project records.
 - LM Studio keeps its own: with its "log prompts and responses" setting on, its server logs (`~/.lmstudio/server-logs`, on each Mac that answers a request, peers included) hold every completion whole and the first ~140 characters of each string of each prompt. The hub reads those logs only for crash lines, and neither writes nor prunes them; `localmodels uninstall` leaves them.
 - The gateway listens on loopback only (127.0.0.1 and ::1) and rejects browser requests from other web pages (`Host`, `Origin`, and `Sec-Fetch-Site` checks: from a browser, only the dashboard's own requests, an address typed in, and a link that opens the dashboard page; programs send none of these headers and are unaffected). A host that serves as a peer also binds a link listener on its Thunderbolt Bridge address: token required; inference endpoints, the model list, its peer report, and switching its local models off and on only (*Peers*).

@@ -47,6 +47,8 @@ def main():
     box = tempfile.mkdtemp(prefix='localmodels-agenttest-')
     try:
         run(box)
+        test_profiles()
+        test_reuse(box)
         test_loadbench()
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
@@ -227,6 +229,204 @@ def run(box):
     agent.GREP_TIMEOUT = 20
     words = agent.step_words('grep', dict(pattern='private text', path='secret/folder')) + ' ' + agent.step_words('read_file', dict(path='secret/name.txt'))
     t('shared agent steps contain neither a path nor search text', all(x not in words for x in ('private text', 'secret', 'name.txt')), words)
+    t('file reads retain a valid line number in shared steps',
+      agent.step_words('read_file', dict(start=42)) == 'reading a project file from line 42')
+    t('invalid line numbers cannot place model text in shared steps',
+      all(agent.step_words('read_file', dict(start=v)) == 'reading a project file'
+          for v in ('private text', '42', {'path': 'private'}, [1], True, -1, 0, 1.5, 10**100)))
+    t('unknown tool names stay out of shared steps', agent.step_words('private text', {}) == 'using a tool')
+
+
+def test_profiles():
+    print('the agent engine: task profiles and single-pass answers')
+    def job(script, tools=NO_TOOLS, call=NO_CALL, **options):
+        model = Script(script)
+        options.setdefault('prompt', 'Find the private marker.')
+        result = agent.run_job(options, 'm-profiles', tools, call, 'test', transport=model, context=8192, persist=False)
+        return result, model.calls
+
+    for profile, prompt, chosen, think in [
+        ('lookup', 'x', 'lookup', False), ('extract', 'x', 'extract', False),
+        ('check', 'x', 'check', True), ('judgment', 'x', 'judgment', True),
+        ('auto', 'Find the definition of x', 'lookup', False), ('auto', 'Extract every date.', 'extract', False),
+        ('auto', 'List invoices and check their totals.', 'check', True), ('auto', 'What next?', 'judgment', True)
+    ]:
+        r, calls = job([dict(content='ok')], profile=profile, prompt=prompt)
+        t(f'{profile} resolves to {chosen}, thinking {think}', r.get('profile') == chosen
+          and calls[0]['headers'].get('X-Hub-Profile') == chosen and r['usage'].get('think') == int(think)
+          and (calls[0]['body'].get('reasoning_effort') != 'none') == think)
+    for profile, think in [('lookup', True), ('judgment', False)]:
+        r, calls = job([dict(content='ok')], profile=profile, think=think)
+        t('explicit think takes precedence', (calls[0]['body'].get('reasoning_effort') != 'none') == think)
+    for bad in [dict(profile='guess'), dict(single_pass='yes', schema=SCHEMA), dict(single_pass=True),
+                dict(single_pass=True, schema='schema'), dict(review='tests', max_tokens=-1), dict(review='tests', max_turns=-1)]:
+        r, calls = job([], **bad)
+        t('invalid task options fail before inference', not r['ok'] and r.get('error') and not calls)
+
+    found = dict(content='{"items":["found"]}')
+    task = dict(profile='extract', schema=SCHEMA, single_pass=True)
+    stages = lambda calls: [c['headers'].get('X-Hub-Stage') for c in calls]
+    r, calls = job([found], nonempty=True, **task)
+    t('a validated extraction uses one strict request and carries only bounded metadata', r['ok']
+      and r['result'] == {'items': ['found']} and stages(calls) == ['answer']
+      and 'private marker' not in str(calls[0]['headers'])
+      and calls[0]['body']['response_format']['json_schema']['schema']['properties']['items'].get('minItems') == 1
+      and 'minItems' not in SCHEMA['properties']['items']
+      and all(r['usage'].get(k) == v for k, v in dict(single_pass=1, verified=1, requests=1, answer=1, format=0,
+                                                       repair=0, fallback=0, completion=10).items()), r)
+    r, calls = job([found], profile='check', schema=SCHEMA, single_pass=True)
+    t('a reasoning task can answer once without forcing a grammar during reasoning',
+      r['ok'] and len(calls) == 1 and 'response_format' not in calls[0]['body']
+      and 'reasoning_effort' not in calls[0]['body'] and 'items' in str(calls[0]['body']['messages']))
+    r, calls = job([dict(content='bad evidence'), found], profile='check', schema=SCHEMA, single_pass=True)
+    t('a failed check gets a fresh reasoning turn without contaminated evidence',
+      r['ok'] and stages(calls) == ['answer', 'repair'] and 'reasoning_effort' not in calls[-1]['body']
+      and 'bad evidence' not in str(calls[-1]['body']['messages']))
+    for value, expected in [('null', None), ('0', 0), ('false', False)]:
+        r, calls = job([dict(content=value)], single_pass=True, schema={'enum': [expected]})
+        t('a valid scalar survives single-pass validation', r['ok'] and len(calls) == 1 and r['result'] is expected)
+    r, calls = job([dict(content='1e400'), dict(content='5')], single_pass=True, profile='extract', schema={'type': 'number'})
+    t('an overflowing number is rejected', r['ok'] and r['result'] == 5 and len(calls) == 2)
+    r, calls = job([dict(content='found'), found], schema=SCHEMA)
+    t('without opt-in, the ordinary two requests and original prompt remain intact',
+      stages(calls) == ['answer', 'format'] and 'response_format' not in calls[0]['body']
+      and calls[0]['body']['messages'][1]['content'] == 'Find the private marker.' and r['usage'].get('single_pass') == 0)
+    for bad in [dict(content='{"items":["partial"]', finish='stop'), dict(content='{"items":[1]}'),
+                dict(content='{"items":[]}'), dict(content=''), dict(content='{"items":["blocked"]}', finish='content_filter'),
+                dict(content='{"items":["a"],"items":["b"]}'), dict(content='', reasoning_content=found['content'])]:
+        r, calls = job([bad, found, found], **task)
+        t('a malformed, empty, or incomplete candidate requires a fresh answer', r['ok'] and r['result'] == {'items': ['found']}
+          and r['usage'].get('fallback') == 1 and r['usage'].get('single_pass') == 0 and len(calls) > 1, (bad, r))
+    r, calls = job([dict(content='{"items":["partial"]}', finish='length'), found], max_tokens=202, **task)
+    t('a cut candidate is never accepted, even if it parses', r['ok'] and r['result'] == {'items': ['found']}
+      and stages(calls) == ['answer', 'repair'] and calls[-1]['body']['max_tokens'] == 404 and r['usage'].get('cut') == 1)
+    r, calls = job([http_error(400, 'unsupported response_format'), dict(content='found'), found], **task)
+    t('a model rejecting the grammar can still answer with locally checked JSON',
+      r['ok'] and r['result'] == {'items': ['found']} and r['usage'].get('fallback') == 1
+      and r['usage'].get('requests') == len(calls) and 'response_format' not in calls[1]['body'])
+    r, calls = job([http_error(403, 'denied'), found], **task)
+    t('an authorization failure never triggers an alternative request', not r['ok'] and len(calls) == 1)
+    r, calls = job([dict(content='found'), http_error(400, 'format unavailable'), found],
+                   schema=dict(SCHEMA, dependentRequired={'items': ['other']}), single_pass=True)
+    t('unsupported constraints bypass the fast path and preclude plain fallback',
+      not r['ok'] and len(calls) == 2 and 'response_format' not in calls[0]['body'] and 'dependentRequired' in r.get('error', ''))
+    r, calls = job([dict(content='bad')] * 6, **task)
+    t('repeatedly malformed answers fail within a bounded number of requests',
+      not r['ok'] and r.get('result') is None and 1 < len(calls) <= 4 and r['usage'].get('verified') == 0)
+    r, calls = job([dict(content='', reasoning_content=found['content'])] * 4, **task)
+    t('single-pass repairs cannot use hidden reasoning as an answer', not r['ok'] and r.get('result') is None)
+    r, calls = job([dict(content='{"items":[]}'), dict(content='{"items":[]}')], **task)
+    t('a genuinely empty extraction gets a plain second request', r['ok'] and r['usage']['empty'] == 1
+      and r['result'] == {'items': []} and 'response_format' not in calls[-1]['body'] and stages(calls) == ['answer', 'repair'])
+
+    tools = lambda j: [dict(name='read_file', description='read', inputSchema={'type': 'object'})]
+    read = dict(tool_calls=[dict(id='1', function=dict(name='read_file', arguments='{}'))], finish='tool_calls')
+    r, calls = job([read, found], tools=tools, call=lambda *a: 'evidence', **task)
+    t('tool turns remain free to read before the final validated answer', r['ok'] and len(r['calls']) == 1
+      and stages(calls) == ['answer', 'answer'] and all('response_format' not in c['body'] for c in calls)
+      and r['usage'].get('single_pass') == 1 and 'evidence' in str(calls[-1]['body']['messages']))
+    shaped = {'name': 'read_file', 'arguments': {'path': 'example.txt'}}
+    r, calls = job([dict(content=json.dumps(shaped))], tools=tools, single_pass=True,
+                   schema={'type': 'object', 'required': ['name', 'arguments']})
+    t('a matching final answer takes precedence over the textual tool-call heuristic',
+      r.get('result') == shaped and not r['calls'] and len(calls) == 1)
+    for review in ('documentation', 'diff', 'impact', 'tests'):
+        r, calls = job([dict(content='ok')], review=review, max_tokens=8000)
+        t(f'{review} review adds a rubric, no tools or extra permissions', r['ok'] and 'tools' not in calls[0]['body']
+          and calls[0]['body']['max_tokens'] == 4000 and review in calls[0]['body']['messages'][0]['content'].lower()
+          and r.get('profile') == 'judgment')
+    executed = []
+    r, calls = job([read] * 9, review='tests', max_turns=100, tools=tools, call=lambda *a: executed.append(a))
+    t('a review has at most eight tool turns', len(executed) == 8 and len(calls) == 9 and 'tools' not in calls[-1]['body'])
+    r, calls = job([dict(read, tool_calls=read['tool_calls'] * 17)], review='tests', tools=tools, call=lambda *a: executed.append(a))
+    t('a review refuses an over-budget group of calls', not r['ok'] and '16' in r.get('error', '') and len(executed) == 8)
+    r, calls = job([], review='unknown')
+    t('unknown reviews fail before inference', not r['ok'] and not calls)
+
+
+def test_reuse(box):
+    import sqlite3
+    from localmodels import batches, mcp_server
+    from pathlib import Path
+    print('the agent engine: private reuse of deterministic pinned extractions')
+    task = dict(label='source', custom_id='private-id', prompt='private input', schema=SCHEMA,
+                profile='extract', single_pass=True, reuse=True)
+    for change in [dict(profile='lookup'), dict(think=True), dict(think_schema=True), dict(single_pass=False),
+                   dict(reuse=1), dict(review='diff'), dict(schema={'pattern': 'a'}), dict(schema={'properties': 'bad'}),
+                   dict(schema={'type': [1]}), dict(schema={'required': 'a'}), dict(schema={'minItems': -1}),
+                   dict(schema={'items': {'minimum': True}})]:
+        try: agent.validate_options(dict(task, **change))
+        except ValueError: t('ineligible jobs cannot opt into reuse', True)
+        else: t('ineligible jobs cannot opt into reuse', False, change)
+    model = Script([dict(content='{"items":["private result"]}')] * 20)
+    name = 'project-' + 'a' * 32
+    folder = Path(box, '.v5', name)
+    first = name + '/20261103-120000-batch5'
+    second = first + '-2'
+    for job in (first, second):
+        d = Path(box, '.v5', job)
+        d.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(d / batches.DB)) as db, db:
+            db.execute('CREATE TABLE item(seq INTEGER PRIMARY KEY, id TEXT, ok INTEGER, result TEXT)')
+            db.execute('INSERT INTO item(seq,id) VALUES(1,?)', (task['custom_id'] if job == first else 'item-two',))
+    spec = dict(model='m', project='p', root=box, checkout=box, project_root=box, pin='a' * 64, context=4096,
+                peers=[], read_files=False, job=first)
+    def run(task, **options):
+        return agent.run_pinned_job(task, dict(spec, **options), headers={}, transport=model)
+    with patch.object(mcp_server, 'AGENTS', box):
+        r = run(task)
+        t('deterministic extraction fixes sampling on a miss', r['ok'] and len(model.calls) == 1
+          and model.calls[0]['body']['temperature'] == 0 and model.calls[0]['body']['seed'] == 0)
+        refs = list(folder.glob('.reuse-*'))
+        t('the private index uses row numbers and contains no prompt, custom ID, or result',
+          len(refs) == 1 and b'private' not in refs[0].read_bytes() and json.loads(refs[0].read_text()).get('seq') == 1)
+        db_path = Path(box, '.v5', first, batches.DB)
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            db.execute('UPDATE item SET ok=1,result=? WHERE seq=1', (json.dumps(r),))
+        duplicate = dict(task, label='new', custom_id='item-two')
+        hit = run(duplicate, job=second)
+        t('a committed validated result can serve a new item with no inference', hit.get('result') == r['result']
+          and hit['label'] == 'new' and len(model.calls) == 1 and hit['usage']['reused'] == 1
+          and all(hit['usage'][k] == 0 for k in ('requests', 'prompt', 'completion', 'reasoning')))
+        for changed, opts in [(dict(prompt='new dependency'), {}), (dict(system='different'), {}),
+                              (dict(schema=dict(SCHEMA, title='other')), {}), ({}, dict(pin='b' * 64)),
+                              ({}, dict(root=box + '/other')), ({}, dict(peers=['peer']))]:
+            n = len(model.calls)
+            fresh = run(dict(duplicate, **changed), job=second, **opts)
+            t('changed request, model, or scope prevents reuse', len(model.calls) == n + 1 and fresh['ok'])
+        n = len(model.calls)
+        with contextlib.closing(sqlite3.connect(db_path)) as db, db:
+            db.execute('UPDATE item SET result=?', (json.dumps(dict(r, result={'items':['changed']})),))
+        t('tampered source never supplies an answer', run(duplicate, job=second)['result'] == r['result'] and len(model.calls) == n + 1)
+        run(task)
+        db_path.unlink()
+        n = len(model.calls)
+        t('pruning the source forces new inference', run(duplicate, job=second)['ok'] and len(model.calls) == n + 1)
+        t('a stale reference contains no private ID', all(b'private' not in p.read_bytes() for p in folder.glob('.reuse-*')))
+
+        good = dict(content='{"items":["x"]}')
+        cut = dict(content='', finish='length')
+        ordinary = dict(duplicate, max_tokens=32, reuse=False)
+        warm = Script([cut, good, good])
+        for _ in range(2):
+            agent.run_job(ordinary, 'm', NO_TOOLS, NO_CALL, 'test', transport=warm, context=4096, persist=False)
+        t('ordinary single-pass jobs learn from a cut answer', [c['body']['max_tokens'] for c in warm.calls] == [32, 64, 64])
+        model = Script([cut, good, good])
+        for prompt in ('one', 'two'):
+            run(dict(duplicate, prompt=prompt, max_tokens=32), job=second)
+        t('reuse always starts with the declared budget and still retries a cut answer',
+          [c['body']['max_tokens'] for c in model.calls] == [32, 64, 32])
+
+    with tempfile.TemporaryDirectory(dir=_sandbox.BOX) as root, patch.object(batches, 'model_info', return_value=('m', 'a' * 64, 4096)), \
+            patch.object(batches, 'request', return_value={'choices': [dict(finish_reason='stop', message=dict(content='{"items":["x"]}'))]}) as send:
+        scope = mcp_server._project(root)
+        for label in ('one', 'two'):
+            _, d = batches.submit(mcp_server.AGENTS, scope, root, 'project', [dict(task, label=label)],
+                                  1, False, None, None, None, [])
+            batches.run(d)
+            saved = next(batches.results(d))
+            t('a pinned durable batch commits its own item on a miss or hit', saved.get('ok') and saved['label'] == label
+              and saved['usage'].get('reused') == int(label == 'two') and send.call_count == 1)
 
 
 def test_loadbench():

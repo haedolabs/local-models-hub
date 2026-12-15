@@ -55,14 +55,6 @@ body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-even
   background: var(--brand); -webkit-mask: url("/pcb.svg") 0 0 / 640px repeat; mask: url("/pcb.svg") 0 0 / 640px repeat; }   /* tools/pcb.py, as a mask: one tile, no seam), faint */
 body { font: 13px/1.4 "Libre Franklin", system-ui, -apple-system, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; overflow: hidden; }
 .wrap { height: 100vh; display: grid; grid-template-rows: auto auto auto minmax(0, 3fr) minmax(0, 2fr) auto; gap: 10px; padding: 10px 16px 8px; }
-@media (max-height: 700px), (max-width: 1100px) { body { overflow: auto; } .wrap { height: auto; grid-template-rows: none; } .card { min-height: 220px; } }
-@media (max-width: 700px) {
-  .hrow.one { flex-direction: column; align-items: stretch; } .hrow.one > .title { display: flex; } .hrow.one .sub { margin-left: 0; } .hrow.two, .hrow.two:has(#alerts > .alert, #banner.on) { grid-template-columns: minmax(0, 1fr); }
-  .h-status, .h-actions, .h-ext { justify-content: flex-start; }
-  .kpis { flex-wrap: wrap; } .kpis > .card { flex: 1 1 45%; }
-  .row.a, .row.b, .row.c { grid-template-columns: 1fr; }
-  .card .body { overflow: auto; } .wrap { padding: 8px; }
-}
 header { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .hrow.one { display: flex; align-items: center; gap: 6px 20px; }   /* name | status: the chips at their own width, flush right; the subtitle takes what is left */
 .hrow.one > .title { display: contents; } .hrow.one .sub { flex: 1 9999 auto; margin-left: -6px; }   /* the subtitle gives its width up before a chip is cut */
@@ -121,9 +113,51 @@ button.chip.ext:disabled { cursor: default; } .chip.ext .go { color: var(--muted
 .act-say .fading { opacity: 0; transition: opacity .8s; }
 @media (prefers-reduced-motion: reduce) { .btn.busy::after, .act-say .busy i { animation: none; } .act-say .fading { transition: none; } }
 #alerts:empty { display: none; }
-dialog#use { width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 0; border-radius: 6px; background: var(--plane); color: var(--ink);
+dialog { width: min(680px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; border: 0; border-radius: 6px; background: var(--plane); color: var(--ink);
   box-shadow: 0 0 0 1px var(--axis), 0 18px 60px rgba(0,0,0,0.35); overflow: hidden; }
-dialog#use::backdrop { background: color-mix(in srgb, var(--plane) 62%, transparent); }
+dialog::backdrop { background: color-mix(in srgb, var(--plane) 62%, transparent); }
+#efficiency { width: min(1080px, calc(100vw - 24px)); overflow: auto; font-size: 14px; }
+#efficiency .line { display: flex; gap: 8px 14px; align-items: center; flex-wrap: wrap; }
+#efficiency .top { position: sticky; top: 0; background: var(--plane); padding: 12px 22px; border-bottom: 1px solid var(--ring); z-index: 1; }
+#efficiency h2 { margin: 0 auto 0 0; font-weight: 500; font-size: 20px; }
+#efficiency .btn, #efficiency select, #efficiency .seg button { font-size: 14px; padding: 7px 13px; }
+#efficiency select { font-family: inherit; min-height: 36px; color: var(--ink); background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; }
+#efficiency .btn:disabled { color: var(--muted); box-shadow: 0 0 0 1px var(--ring); }
+#eff-view, #eff-status:not(:empty) { padding: 16px 22px; }
+#eff-status:not(:empty) { color: var(--ink-2); border-bottom: 1px solid var(--ring); }
+#eff-policy { flex: 1 1 300px; }
+#eff-state, #efficiency .note { font-size: 13px; color: var(--ink-2); margin-top: 7px; }
+#eff-state b { color: var(--good-text); }
+#eff-summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 14px 0; margin: 15px 0 4px; background: var(--surface); border-radius: 6px; gap: 10px 0; }
+#eff-summary .stat { padding: 0 16px; }
+#eff-summary .stat:first-child { box-shadow: none; }
+#eff-summary .k, #efficiency h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .1em; font-weight: 500; color: var(--ink-2); }
+#eff-summary .v { font-size: 22px; font-weight: 500; }
+#eff-summary small { font: 400 13px/1.4 "Libre Franklin", system-ui, sans-serif; color: var(--ink-2); }
+#eff-tables { overflow-x: auto; }
+#eff-tables table { min-width: 990px; table-layout: fixed; }
+#eff-tables table:not(.embeddings) thead th:last-child { width: 7%; }
+#eff-tables table.embeddings { min-width: 740px; }
+#eff-tables .embeddings td:nth-child(2) { color: var(--ink-2); }
+#eff-tables .embeddings tbody + tbody tr:first-child > * { border-top: 1px solid var(--axis); }
+#efficiency th, #efficiency td { font-size: 14px; padding: 7px 6px; }
+#efficiency th { font-size: 13px; }
+#efficiency th:first-child { padding-left: 0; white-space: normal; overflow-wrap: anywhere; width: 16%; }
+#efficiency th[scope="row"] { font-size: 14px; color: var(--ink); }
+#efficiency thead th { padding-top: 16px; border-bottom-color: var(--axis); }
+#efficiency thead th:first-child { color: var(--good-text); font-size: 15px; }
+#efficiency tbody tr:hover { background: var(--hover); }
+#efficiency tbody td { vertical-align: middle; }
+#efficiency .share { display: block; height: 3px; margin-top: 3px; background: var(--track); }
+#efficiency .share i { display: block; height: 100%; background: var(--s1); }
+#efficiency h3 { margin: 18px 0 4px; }
+#eff-plan > div { display: grid; grid-template-columns: minmax(130px, 1fr) 3fr; gap: 12px; padding: 7px 0; border-top: 1px solid var(--ring); overflow-wrap: anywhere; }
+@media (max-width: 750px) {
+  #eff-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #eff-summary .stat:nth-child(3) { box-shadow: none; }
+  #efficiency .top, #eff-view, #eff-status:not(:empty) { padding: 10px; }
+  #efficiency .seg button, #eff-summary .stat { padding: 5px 7px; }
+}
 dialog#use form { display: flex; flex-direction: column; max-height: calc(100vh - 48px); }
 dialog#use h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .2em; margin: 0; padding: 14px 18px 8px; }
 .use-list { overflow-y: auto; min-height: 120px; border-top: 1px solid var(--ring); border-bottom: 1px solid var(--ring); }
@@ -361,6 +395,48 @@ footer b { color: var(--ink-2); font-weight: 500; }
 #about a { color: inherit; text-decoration: none; border-bottom: 1px dotted currentColor; }
 #about a:not(.maker):hover { color: var(--ink-2); }
 #about .maker { color: var(--maker-text); background: var(--plane); }
+/* Keep the narrow templates after the desktop rules they override. */
+@media (max-height: 700px), (max-width: 1100px) {
+  body { overflow: auto; }
+  .wrap { height: auto; grid-template-rows: none; grid-template-columns: minmax(0, 1fr); }
+  .row > .card { min-height: 240px; }
+  .card .body { overflow: auto; }
+  #recent table { min-width: 440px; }
+  #sessions table { min-width: 350px; }
+}
+@media (max-width: 1100px) {
+  .row.a, .row.b { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .row.a > :last-child { grid-column: 1 / -1; }
+  .kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .h-actions { flex-wrap: wrap; }
+  #eff-tables table { min-width: 950px; }
+  #eff-tables:not(:empty)::before { content: "Scroll horizontally for more columns"; position: sticky; left: 0; font-size: 12px; color: var(--ink-2); }
+  #efficiency th:first-child { position: sticky; left: 0; background: var(--plane); width: 110px; }
+  #eff-summary .k { white-space: normal; }
+}
+@media (max-width: 700px) {
+  #eff-mode { order: 1; width: 100%; }
+  .wrap { padding: 8px; }
+  .hrow.one { flex-direction: column; align-items: stretch; }
+  .hrow.one > .title { display: flex; }
+  .hrow.one .sub { display: none; }
+  #runs-hint { display: none; }
+  .hrow.two, .hrow.two:has(#alerts > .alert, #banner.on), .row.a, .row.b { grid-template-columns: minmax(0, 1fr); }
+  .h-status, .h-actions, .h-ext { justify-content: flex-start; flex-wrap: wrap; }
+  .h-view > span, .h-alerts:not(:has(.alert, #banner.on)), .h-ext:empty { display: none; }
+  .h-view .btn, .h-view .seg button, .h-actions .btn { padding: 6px 9px; }
+  .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .tile .vrow { flex-wrap: wrap; gap: 2px; }
+  .tile .vrow .foot { flex-basis: 100%; }
+  .soc .pkg { display: none; }
+  #foot-left { flex-wrap: wrap; }
+  #about { white-space: normal; }
+  #eff-summary .k { font-size: 11px; letter-spacing: .06em; }
+  #eff-tables table.embeddings { min-width: 614px; }
+  #eff-tables .embeddings th:first-child { width: 90px; }
+  #eff-tables .embeddings tr > :nth-child(2) { position: sticky; left: 90px; width: 84px; background: var(--plane); }
+  #eff-plan > div { grid-template-columns: 1fr; gap: 2px; }
+}
 </style>
 </head>
 <body>
@@ -369,7 +445,8 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="hrow one"><div class="title"><h1><svg xmlns="http://www.w3.org/2000/svg" viewBox="7 -69 1491 72" role="img" aria-label="__HUB_NAME__"><title>__HUB_NAME__</title><path class="a" fill="currentColor" d="M90.5 -15.2L35.4 -15.2L35.4 -66.8L8.4 -66.8L8.4 0L90.5 0ZM146.9 -67.9C123.6 -67.9 102.9 -58.5 102.9 -33.4C102.9 -8.3 123.6 1.1 146.9 1.1C170.2 1.1 189.8 -8.3 189.8 -33.4C189.8 -58.5 170.2 -67.9 146.9 -67.9ZM146.9 -14.3C136.9 -14.3 131.7 -19.7 131.7 -30.4L131.7 -36.4C131.7 -47.1 136.9 -52.5 146.9 -52.5C157 -52.5 162.2 -47 162.2 -36.4L162.2 -30.4C162.2 -19.8 157 -14.3 146.9 -14.3ZM234.7 -33.4C234.7 -46.4 241.3 -52.7 253.3 -52.7C263.5 -52.7 271.6 -49.3 277.1 -45L289 -61.2C280.8 -65.7 266.8 -67.9 251 -67.9C224.7 -67.9 206 -55.3 206 -33.4C206 -11.8 224.3 1.1 250 1.1C265.8 1.1 281.9 -1.1 290.1 -5.6L278.2 -21.8C272.7 -17.5 263.2 -14.1 253 -14.1C241.3 -14.1 234.7 -20.1 234.7 -33.4ZM325.3 0L328.6 -7.6L356 -7.6L359.2 0L386 0L357.6 -66.8L330.6 -66.8L300.9 0ZM342.4 -39.4L342.8 -39.4L349.9 -22.4L335 -22.4ZM482.5 -15.2L427.4 -15.2L427.4 -66.8L400.4 -66.8L400.4 0L482.5 0ZM609.7 -66.8L594.4 -36.2L579.3 -66.8L536.5 -66.8L536.5 0L559 0L559 -47.4L583.5 0L600.5 0L623.7 -46.7L623.7 0L650.7 0L650.7 -66.8ZM713.1 -67.9C689.8 -67.9 669.1 -58.5 669.1 -33.4C669.1 -8.3 689.8 1.1 713.1 1.1C736.4 1.1 756 -8.3 756 -33.4C756 -58.5 736.4 -67.9 713.1 -67.9ZM713.1 -14.3C703.1 -14.3 697.9 -19.7 697.9 -30.4L697.9 -36.4C697.9 -47.1 703.1 -52.5 713.1 -52.5C723.2 -52.5 728.4 -47 728.4 -36.4L728.4 -30.4C728.4 -19.8 723.2 -14.3 713.1 -14.3ZM821.3 0C841.6 0 858.6 -13.6 858.6 -33.4C858.6 -53.2 841.9 -66.8 821.6 -66.8L774.5 -66.8L774.5 0ZM815.2 -51.6C823.8 -51.6 829.9 -44 829.9 -33.4C829.9 -22.8 823.8 -15.2 815.6 -15.2L801.5 -15.2L801.5 -51.6ZM959.1 -15.2L904 -15.2L904 -26.3L943.5 -26.3L943.5 -41.3L904 -41.3L904 -51.6L958.4 -51.6L958.4 -66.8L877 -66.8L877 0L959.1 0ZM1058.6 -15.2L1003.5 -15.2L1003.5 -66.8L976.5 -66.8L976.5 0L1058.6 0ZM1075.6 -45.4C1075.6 -31.3 1087.1 -24 1109.5 -24L1120.7 -24C1125.6 -24 1127.7 -21.9 1127.7 -19.4C1127.7 -16.3 1125.5 -14.6 1119.2 -14.6L1109.6 -14.6C1097.5 -14.6 1089.1 -17 1082.2 -21.4L1072.7 -5.3C1083.9 -1.1 1095.8 1 1107.2 1L1122.8 1C1143.6 1 1153.4 -9.4 1153.4 -22.1C1153.4 -34.8 1144.7 -44 1127.6 -44L1107 -44C1102.8 -44 1100.5 -45.3 1100.5 -48.1C1100.5 -51 1102.8 -52.3 1107.6 -52.3L1116.7 -52.3C1126 -52.3 1134.4 -50.8 1141.4 -47.8L1148.9 -62.3C1142.9 -65.5 1130.9 -67.8 1119.4 -67.8L1104.7 -67.8C1086.8 -67.8 1075.6 -58.5 1075.6 -45.4Z"/><path class="h" fill="#0f52ba" style="fill: var(--brand)" d="M1208.5 -66.8L1208.5 0L1235.5 0L1235.5 -26.3L1265.1 -26.3L1265.1 0L1292.1 0L1292.1 -66.8L1265.1 -66.8L1265.1 -41.3L1235.5 -41.3L1235.5 -66.8ZM1310.6 -33.4C1310.6 -7.2 1330.6 1.1 1352.7 1.1C1374.8 1.1 1393.7 -7.2 1393.7 -33.4L1393.7 -66.8L1367.9 -66.8L1367.9 -30.4C1367.9 -19.8 1362.8 -14.3 1352.7 -14.3C1342.7 -14.3 1337.6 -19.7 1337.6 -30.4L1337.6 -66.8L1310.6 -66.8ZM1496.3 -16.9C1496.3 -24.8 1490.2 -31.2 1478.7 -33.4L1478.7 -33.8C1489 -36 1493.8 -42.8 1493.8 -49.9C1493.8 -61.8 1482.5 -66.8 1464.5 -66.8L1412.2 -66.8L1412.2 0L1467 0C1485.5 0 1496.3 -5.2 1496.3 -16.9ZM1465.1 -46.5C1465.1 -43.6 1462.9 -41.3 1458.2 -41.3L1439.2 -41.3L1439.2 -51.6L1457.8 -51.6C1463 -51.6 1465.1 -49.4 1465.1 -46.5ZM1467.6 -20.8C1467.6 -17.9 1465.5 -15.2 1460.3 -15.2L1439.2 -15.2L1439.2 -26.3L1460.4 -26.3C1465.5 -26.3 1467.6 -23.5 1467.6 -20.8Z"/></svg></h1><span class="sub">LM Studio gateway: clients, instances, slots and peers on this Mac</span></div>
     <div class="h-status"><span class="chip" id="chip-door"><i></i><span>gateway</span></span><span class="chip" id="chip-lm"><i></i><span>LM Studio</span></span><span class="chip" id="chip-peers" style="display:none"><i></i><span></span></span><span class="chip" id="chip-maint" style="display:none"><i></i><span></span></span></div></div>
     <div class="hrow two"><div class="h-view"><span>Window:</span>
-      <div class="seg" id="range"><button data-m="15">15 min</button><button data-m="60" aria-pressed="true">hour</button><button data-m="360">6 h</button><button data-m="1440">24 h</button></div></div>
+      <div class="seg" id="range"><button data-m="15">15 min</button><button data-m="60" aria-pressed="true">hour</button><button data-m="360">6 h</button><button data-m="1440">24 h</button></div>
+      <button class="btn" id="eff-open" aria-haspopup="dialog" aria-controls="efficiency">Efficiency</button></div>
     <div class="h-alerts"><div id="banner"><b>Gateway unreachable.</b> <span class="ink2">Start it with <code>localmodels start</code>; this page reconnects automatically.</span></div><div id="alerts"></div><button class="btn" id="alerts-more" style="display:none" title="Show every alert (the header grows until you fold them again)"></button></div>
     <div class="h-ext" id="ext-chips"></div>
     <div class="h-actions"><span class="act-say" id="act-say" role="status" aria-live="polite"></span><button class="btn" id="poll-now" style="display:none" title="Poll every peer now (POST /hub/link): a peer back on its link shows at once">poll now</button><button class="btn act" id="power" style="display:none"></button><button class="btn act" id="peers-only" style="display:none" title="Switch this Mac's local models off and send every request to the peers (POST /hub/off {&quot;peers&quot;: true}): its instances are unloaded once the requests on them finish, nothing is cut, and a request no peer can take gets 503 until turned on">peers only</button><span id="peer-power" style="display:contents"></span></div></div>
@@ -407,6 +484,24 @@ footer b { color: var(--ink-2); font-weight: 500; }
   <footer><span id="foot-left"><span id="clock" class="muted"></span><button class="btn" id="theme" title="Light, dark or the Mac's setting">theme: auto</button><select id="accent" title="The dashboard's color: Haedo Labs™ Sapphire, the Mac's system accent (System Settings > Appearance), or a color of your own" aria-label="Color"><option value="sapphire">color: Haedo Labs™ Sapphire</option><option value="system">color: system accent</option><option value="own">color: your own</option></select><input type="color" id="accent-own" value="#0f52ba" title="Your own color" aria-label="Your own color" hidden></span><span id="about"></span></footer>
 </div>
 <div id="tip"></div>
+<dialog id="efficiency" aria-labelledby="eff-title">
+  <div class="line top"><h2 id="eff-title">Efficiency</h2>
+    <div id="eff-mode" hidden><div class="seg" role="group" aria-label="Efficiency breakdown">
+      <button data-mode="all" aria-pressed="true">All requests</button><button data-mode="embeddings" aria-pressed="false">Embeddings</button>
+    </div></div>
+    <div class="seg" id="eff-window" role="group" aria-label="Hours ending now"><button data-hours="1" aria-pressed="false">1 h</button><button data-hours="6" aria-pressed="false">6 h</button><button data-hours="24" aria-pressed="true">24 h</button></div>
+    <button class="btn" id="eff-close">Close</button></div>
+  <div role="status" id="eff-status"></div>
+  <div id="eff-view" hidden>
+    <div class="line"><label for="eff-profile">Operating profile</label><select id="eff-profile" aria-describedby="eff-policy"></select>
+      <button class="btn act" id="eff-apply" disabled>Apply</button><span id="eff-policy"></span></div>
+    <div id="eff-state" class="line"></div>
+    <div id="eff-summary"></div>
+    <div id="eff-tables" role="region" aria-label="Efficiency metrics" tabindex="0"></div>
+    <div class="note" id="eff-note"></div>
+    <div id="eff-plan"></div>
+  </div>
+</dialog>
 <dialog id="use" aria-labelledby="use-title"><form method="dialog">
   <h2 id="use-title">Switch model on this Mac</h2>
   <div class="use-list" id="use-list" role="radiogroup" aria-labelledby="use-title"></div>
@@ -512,7 +607,8 @@ function frame(box, t0, t1, ymax, yfmt) {
     svg.append(sv('line', {x1: P.l, x2: W - P.r, y1: y(v), y2: y(v), stroke: v === 0 ? 'var(--axis)' : 'var(--grid)', 'stroke-width': 1}));
     const tx = sv('text', {x: P.l - 6, y: y(v) + 4, 'text-anchor': 'end'}); tx.textContent = yfmt ? yfmt(v) : compact(v); svg.append(tx);
   }
-  const span = t1 - t0, every = span <= 1200 ? 300 : span <= 4000 ? 600 : span <= 25000 ? 3600 : 14400;
+  const span = t1 - t0, step = span <= 1200 ? 300 : span <= 4000 ? 600 : span <= 25000 ? 3600 : 14400;
+  const every = step * Math.ceil(42 * span / (step * (W - P.l - P.r)));   // leave room for a 24-hour clock label
   for (let t = Math.ceil(t0 / every) * every; t <= t1; t += every) {
     const tx = sv('text', {x: x(t), y: P.t + height + 14, 'text-anchor': 'middle'}); tx.textContent = clock(t); svg.append(tx);
   }
@@ -640,7 +736,7 @@ function renderTokens() {
     .concat(eventKeys(H.start, H.start + n * H.step)));
   const ymax = niceMax(Math.max(...tot, 10));
   const f = frame(box, H.start, H.start + n * H.step, ymax);
-  if (!tot.some(v => v > 0)) emptyNote(f, `No completed requests in the ${rangeWords()}`);
+  if (!tot.some(v => v > 0)) emptyNote(f, 'No output tokens reported');
   const xs = Array.from({length: n}, (_, i) => f.x(t(i)));
   let d = '', a = '';
   xs.forEach((x, i) => { d += (i ? 'L' : 'M') + x.toFixed(1) + ',' + f.y(H.tokens[i]).toFixed(1); });
@@ -1420,6 +1516,160 @@ document.addEventListener('click', ev => {
 });
 const THEMES = ['auto', 'light', 'dark'];
 function applyTheme(t) { if (t === 'auto') document.documentElement.removeAttribute('data-theme'); else document.documentElement.setAttribute('data-theme', t); $('theme').textContent = 'theme: ' + t; }
+// Efficiency reads completed requests only while its dialog is open. The profile selector previews a
+// choice until Apply, even when the current setting on this Mac changes during the preview.
+let effHours = 24, effActive = null, effPending = false, effRead = 0;
+let effData = null, effMode = null, effSelected = null;
+function effDuration(s) {
+  if (s == null) return '—';
+  return s > 0 && s < 1 ? Math.round(s * 1000) + ' ms' : s < 90 ? +s.toFixed(2) + ' s' : span(s);
+}
+function effTable(label, groups) {
+  const rows = Object.entries(groups), work = rows.reduce((s, [, r]) => s + r.generation_seconds, 0);
+  const head = [label, 'Successful', 'Input tokens', 'Output tokens', 'Queue', 'Generation', 'Input tok/s', 'Output tok/s', 'First text p95', 'Retries'];
+  const table = el('table', {'aria-label': 'Requests by ' + label.toLowerCase()},
+    el('thead', {}, el('tr', {}, ...head.map((h, i) => el('th', {scope: 'col', class: i ? 'num' : ''}, h)))));
+  const body = el('tbody'), cell = v => el('td', {class: 'num'}, v);
+  for (const [name, r] of rows) {
+    const stage = label === 'Stage', embedding = stage && name === 'embedding';
+    const title = el('th', {scope: 'row'}, stage ? name[0].toUpperCase() + name.slice(1) : name);
+    if (work && !embedding) title.append(el('span', {class: 'share'}, el('i', {style: 'width:' + 100 * r.generation_seconds / work + '%'})));
+    body.append(el('tr', {}, title, cell(full(r.successful)), cell(full(r.prompt_tokens)), cell(embedding ? '—' : full(r.completion_tokens)),
+      cell(effDuration(r.queue_seconds)), cell(embedding ? '—' : effDuration(r.generation_seconds)),
+      cell(r.prompt_tokens_per_second == null ? '—' : r.prompt_tokens_per_second.toFixed(1)),
+      cell(r.tokens_per_second == null ? '—' : r.tokens_per_second.toFixed(1)), cell(effDuration(r.first_content_p95)), cell(full(r.retries))));
+  }
+  table.append(body); return table;
+}
+function effEmbeddings(groups, figure) {
+  const total = groups.total, unknown = groups.workloads.unknown?.successful || 0;
+  const count = n => n == null ? '—' : full(n);
+  const rate = n => n == null ? '—' : n.toLocaleString([], {maximumFractionDigits: 2});
+  $('eff-summary').replaceChildren(
+    figure('Successful calls', full(total.successful), 'Embedding requests'),
+    figure('Service p95', effDuration(total.service_p95), 'Excludes queue time'),
+    figure('Known inputs', count(total.known_inputs), `From ${full(total.successful - unknown)} calls`),
+    figure('Inputs/s', rate(total.inputs_per_second), 'Per service second'));
+  const head = ['Host', 'Workload', 'Calls', 'Service p95', 'Known inputs', 'Inputs/s'];
+  const table = el('table', {class: 'embeddings', 'aria-label': 'Embedding performance by host and workload', 'aria-describedby': 'eff-note'},
+    el('thead', {}, el('tr', {}, ...head.map((h, i) => el('th', {scope: 'col', class: i > 1 ? 'num' : ''}, h)))));
+  const cell = v => el('td', {class: 'num'}, v);
+  for (const [host, group] of Object.entries(groups.hosts)) {
+    const body = el('tbody');
+    for (const [key, m] of Object.entries(group.workloads)) {
+      const label = {single: 'Single', bulk: 'Bulk', unknown: 'Unknown'}[key];
+      body.append(el('tr', {}, el('th', {scope: 'row'}, host), el('td', {}, label), cell(full(m.successful)),
+        cell(effDuration(m.service_p95)), cell(count(m.known_inputs)), cell(rate(m.inputs_per_second))));
+    }
+    table.append(body);
+  }
+  $('eff-tables').replaceChildren(table);
+  $('eff-note').textContent = 'Single calls have one input. Bulk calls have two or more. Unknown means the input count was unavailable. Service time excludes waits and pauses. Rates use calls with a known count and positive service time.';
+}
+function effChoice() {
+  const select = $('eff-profile'), active = effActive;
+  for (const b of $('eff-window').querySelectorAll('button')) b.disabled = effPending;
+  select.disabled = effPending || !active;
+  $('eff-apply').disabled = select.disabled || select.value === active.profile;
+  $('eff-policy').textContent = active ? active.descriptions[select.value] : '';
+}
+function renderEfficiency(data) {
+  const active = data.operating, r = data.total, select = $('eff-profile');
+  effData = data;
+  const n = data.embeddings?.total.successful || 0;
+  if (!effMode) effMode = n && n >= .9 * r.successful ? 'embeddings' : 'all';
+  const mode = n ? effMode : 'all';
+  $('eff-mode').hidden = !n;
+  for (const b of $('eff-mode').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+  if (!effActive) select.replaceChildren(...active.profiles.map(p => el('option', {value: p}, p)));
+  if (!effActive || select.value === effActive.profile) select.value = active.profile;
+  effActive = active;
+  effChoice();
+  $('eff-state').replaceChildren(el('b', {}, active.effective === active.profile ? `Active profile · ${active.profile}` :
+    `Selected · ${active.profile}  /  Effective · ${active.effective}`), el('span', {}, active.reason));
+  if (active.free_gib != null) $('eff-state').append(el('span', {}, `${active.free_gib.toFixed(1)} GiB free`));
+  const figure = (label, value, detail) => {
+    const node = stat(label, value); node.append(el('small', {}, detail)); return node;
+  };
+  const plan = $('eff-plan'); plan.replaceChildren();
+  if (mode === 'embeddings') {
+    effEmbeddings(data.embeddings, figure);
+    $('eff-view').hidden = false;
+    return;
+  }
+  $('eff-summary').replaceChildren(
+    figure('Successful requests', full(r.successful), `${full(r.failed)} unsuccessful`),
+    figure('Admission p95', effDuration(r.queue_p95), 'Queue time per request'),
+    figure('First text p95', effDuration(r.first_content_p95), `${full(r.first_content_samples)} measured streams`),
+    figure('Gateway retries', full(r.retries), `${full(r.requests)} requests in total`));
+  const tables = $('eff-tables'); tables.replaceChildren();
+  if (r.requests) tables.append(effTable('Stage', data.stages));
+  if (r.successful) tables.append(effTable('Host', data.hosts));
+  $('eff-note').textContent = r.requests
+    ? 'Bars show shares of total generation time, including prompt processing. Input and output rates use matching reported token counts and generation time. First text includes queue time. Stage queues and retries include unsuccessful requests. Hosts show successful requests only.'
+    : 'No completed requests in the selected window.';
+  if (data.recommendations.length) plan.append(el('h3', {}, 'Local capacity recommendations'));
+  for (const f of data.recommendations) plan.append(el('div', {}, el('b', {}, f.model),
+    el('span', {}, el('b', {}, f.recommendation), ' · ', f.reason)));
+  $('eff-view').hidden = false;
+}
+async function readEfficiency() {
+  if (!$('efficiency').open || effPending || document.hidden) return;
+  const version = ++effRead;
+  try {
+    const data = await get('/hub/efficiency?hours=' + effHours);
+    if (version !== effRead) return;
+    renderEfficiency(data);
+    $('eff-status').textContent = '';
+  } catch (e) {
+    if (version !== effRead) return;
+    $('eff-status').textContent = 'Efficiency data unavailable. Retrying in 30 seconds.';
+    if (e.status || !(e instanceof TypeError)) report('Efficiency', e);
+  }
+}
+$('eff-open').addEventListener('click', () => {
+  $('eff-view').hidden = true;
+  $('eff-mode').hidden = true;
+  effMode = effSelected; effData = null;
+  $('eff-status').textContent = 'Reading request statistics…';
+  effActive = null;
+  $('efficiency').showModal(); readEfficiency();
+});
+$('eff-close').addEventListener('click', () => $('efficiency').close());
+$('eff-mode').addEventListener('click', ev => {
+  const button = ev.target.closest('button'); if (!button || !effData) return;
+  effMode = effSelected = button.dataset.mode;
+  $('eff-tables').scrollLeft = 0;
+  renderEfficiency(effData);
+});
+$('eff-window').addEventListener('click', ev => {
+  const button = ev.target.closest('button'); if (!button || effPending) return;
+  effHours = +button.dataset.hours;
+  for (const b of $('eff-window').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b === button));
+  $('eff-view').hidden = true; $('eff-mode').hidden = true;
+  $('eff-status').textContent = 'Reading request statistics…';
+  readEfficiency();
+});
+$('eff-profile').addEventListener('change', effChoice);
+$('eff-apply').addEventListener('click', async () => {
+  if ($('eff-apply').disabled) return;
+  const profile = $('eff-profile').value;
+  effPending = true; ++effRead; effChoice();
+  $('eff-status').textContent = 'Applying profile…';
+  let error;
+  try {
+    const response = await fetch('/hub/profile', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile}), signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined});
+    if (!response.ok) error = (await response.json()).error || 'HTTP ' + response.status;
+  } catch (e) { error = 'The gateway did not confirm the change.'; }
+  effPending = false;
+  if (!error) effActive = null;
+  effChoice();
+  if (error) $('eff-status').textContent = error;
+  else readEfficiency();
+});
+setInterval(readEfficiency, 30000);
+
 // ---- actions that change the hub: a press shows at once; the button then follows the gateway's own state (the snapshot,
 // every 2 s) until the change is done, so it is never offered again mid-way; the words beside the buttons say what is
 // happening, then what came of it, and any refusal or failure, in place (no alert boxes).

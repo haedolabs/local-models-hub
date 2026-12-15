@@ -28,10 +28,11 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from . import HOME, agent, llmshare, peers, runs
+from . import HOME, agent, llmshare, peers, runs, workflows
 
 DB = 'batch.sqlite3'
-JOB_ID = re.compile(r'project-[0-9a-f]{32}/[0-9]{8}-[0-9]{6}-batch(?:-[0-9]+)?')
+JOB_ID = re.compile(r'project-[0-9a-f]{32}/[0-9]{8}-[0-9]{6}-batch5?(?:-[0-9]+)?')
+V5_OPTIONS = {'profile', 'single_pass', 'review', 'reuse'}
 ROUTES = {'/v1/embeddings': '/hub/infer/embedding', '/v1/chat/completions': '/hub/infer/chat'}
 DURABLE_ROUTES = {path: route.replace('/infer/', '/infer/v2/') for path, route in ROUTES.items()}
 GENERATION_ROUTES = {path: route.replace('/infer/', '/infer/v3/') for path, route in ROUTES.items()}
@@ -102,6 +103,8 @@ def normalize(jobs, model=None):
                 raise ValueError(f'item {i}: messages are required')
         elif 'url' in j or 'body' in j or not isinstance(j.get('prompt'), str) or not j['prompt']:
             raise ValueError(f'item {i}: an agent job needs a prompt; submit API requests in a separate batch')
+        else:
+            agent.validate_options(j)
         items.append((key, j))
     return items, model, endpoint
 
@@ -161,11 +164,19 @@ def _private_json(path):
     except FileNotFoundError: return None
 
 
-def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed, submission_key=None, run_id=None):
+def submit(base, scope, root, project, jobs, parallel, read_files, run, phase, model, allowed, submission_key=None, run_id=None,
+           workflow=False, opportunistic=False, roles=None):
     namespace = os.path.join(base, scope.namespace)
     if os.path.islink(namespace): raise ValueError('invalid project job directory')
     options = dict(root=root, parallel=parallel, read_files=read_files, run=run, phase=phase, model=model,
                    allowed=[] if allowed is None else allowed)
+    if not isinstance(workflow, bool) or not isinstance(opportunistic, bool):
+        raise ValueError('workflow and opportunistic must be booleans')
+    if roles is not None and not workflow: raise ValueError('roles require workflow stages')
+    # Keep old receipt digests intact. Resolve model roles and pins only after checking for a replay.
+    if workflow: options['workflow'] = True
+    if roles is not None: options['roles'] = roles
+    if opportunistic: options['opportunistic'] = True
     if run_id is not None: options['run_id'] = run_id
     if submission_key is None: return _create(namespace, scope, project, jobs, **options)
     if not isinstance(submission_key, str) or not submission_key.strip() or len(submission_key) > 256:
@@ -247,26 +258,46 @@ def _bind(spec, run_id=None, legacy=False):
     llmshare._write(os.path.join(folder, hashlib.sha256(spec['job'].encode()).hexdigest()), spec['job'])
 
 
-def _create(namespace, scope, project, jobs, root, parallel, read_files, run, phase, model, allowed, submission=None, run_id=None):
+def _create(namespace, scope, project, jobs, root, parallel, read_files, run, phase, model, allowed, submission=None, run_id=None,
+            workflow=False, opportunistic=False, roles=None):
     configured = peers.configured() if allowed else {}
     if not isinstance(allowed, list) or not all(isinstance(n, str) and n in configured for n in allowed):
         raise ValueError('peers must be a list of configured peer names; [] keeps every request on this Mac')
     if not isinstance(read_files, bool): raise ValueError('read_files must be true or false')
     if any(v is not None and not isinstance(v, str) for v in (model, run, phase)):
         raise ValueError('model, run, and phase must be strings')
+    if workflow:
+        jobs, targets = workflows.prepare(jobs, model, roles, allowed, model_info)
+        model = jobs[0]['model']
     items, model, endpoint = normalize(jobs, model)
-    model, fingerprint, context = model_info(model, allowed)
+    if not endpoint and read_files and any(j.get('reuse') for _, j in items):
+        raise ValueError('reuse requires read_files=false')
+    if workflow:
+        fingerprint, context = targets[model]['pin'], targets[model]['context']
+    else:
+        model, fingerprint, context = model_info(model, allowed)
     if parallel is None:
         try: configured = int(llmshare.settings().get('batch_at_once') or MAX_PARALLEL)
         except (TypeError, ValueError): configured = MAX_PARALLEL
         parallel = min(MAX_PARALLEL, max(1, configured), llmshare.at_once(model) or 1)
     if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
         raise ValueError(f'parallel must be an integer between 1 and {MAX_PARALLEL}')
-    d = agent.new_dir(namespace, 'batch')
+    # A 4.x recovery worker rejects the new ID. Its prune command also skips the hidden directory.
+    # Both generations share the same project-scoped submission lock and key index.
+    v5 = workflow or opportunistic or (not endpoint and any(V5_OPTIONS.intersection(j) for _, j in items))
+    folder = namespace
+    if v5:
+        base = os.path.join(os.path.dirname(namespace), '.v5')
+        folder = os.path.join(base, scope.namespace)
+        if os.path.islink(base) or os.path.islink(folder): raise ValueError('invalid project job directory')
+        os.makedirs(namespace, mode=0o700, exist_ok=True)
+    d = agent.new_dir(folder, 'batch5' if v5 else 'batch')
     job = scope.namespace + '/' + os.path.basename(d)
     spec = dict(job=job, project=project, project_root=scope.main, checkout=scope.checkout, root=root, model=model, pin=fingerprint,
                 context=context, endpoint=endpoint, peers=list(dict.fromkeys(allowed)), parallel=parallel,
                 read_files=read_files, run=llmshare.clean(run, 80), phase=llmshare.clean(phase, 60) or 'all', started=time.time(), total=len(items))
+    if workflow: spec.update(workflow=True, targets=targets)
+    if opportunistic: spec['opportunistic'] = True
     _bind(spec, run_id)
     # Recovery requires the queue entry AND the final database. Publish the latter in one rename.
     with lock(d) as acquired:
@@ -297,6 +328,7 @@ def _create(namespace, scope, project, jobs, root, parallel, read_files, run, ph
 def prune_lock(d):
     """Exclude submission and execution until both the job and its matching receipt have been removed."""
     namespace = Path(d).parent
+    if namespace.parent.name == '.v5': namespace = namespace.parent.parent / namespace.name
     with lock(namespace, '.submissions.lock') as index:
         if not index: yield None; return
         with lock(d) as acquired:
@@ -318,11 +350,16 @@ def prune_lock(d):
                 if _private_json(receipt) == namespace.name + '/' + os.path.basename(d): receipt.unlink()
 
 
+def job_id(base, d):
+    """Strip the private storage version from a public job ID when walking the agents folder."""
+    return os.path.relpath(d, base).removeprefix('.v5' + os.sep)
+
+
 def locate(base, job, scope=None):
     if not isinstance(job, str) or not JOB_ID.fullmatch(job): return None
     namespace = job.split('/')[0]
     if scope and namespace != scope.namespace: return None
-    d = os.path.join(os.path.realpath(base), job)
+    d = os.path.join(os.path.realpath(base), '.v5', job) if '-batch5' in job else os.path.join(os.path.realpath(base), job)
     if os.path.realpath(d) != d or not os.path.isfile(os.path.join(d, DB)): return None
     return d
 
@@ -341,11 +378,18 @@ def _status(d, db):
     if state == 'queued': since = spec['started']
     hold = generation_hold(spec) if state != 'completed' else None
     if hold: state, reason, since = hold.state, str(hold), hold.since
-    return dict(ok=True, job=spec['job'], project=spec['project'], run_id=spec.get('run_id'), phase=spec['phase'],
-                blocked_since=since,
-                of=spec['total'], done=counts.get(1, 0) + failed,
-                failed=failed, finished=state == 'completed', state=state, reason=reason, retry_at=wake or None,
-                model=spec['model'], pin=spec['pin'], peers=spec['peers'], dimensions=dimensions)
+    elif state in ('queued', 'waiting') and wake <= time.time():
+        delay = background_hold(spec)
+        if delay: state, reason, wake = 'waiting', str(delay), 0
+    out = dict(ok=True, job=spec['job'], project=spec['project'], run_id=spec.get('run_id'), phase=spec['phase'],
+               blocked_since=since,
+               of=spec['total'], done=counts.get(1, 0) + failed,
+               failed=failed, finished=state == 'completed', state=state, reason=reason, retry_at=wake or None,
+               model=spec['model'], pin=spec['pin'], peers=spec['peers'], dimensions=dimensions)
+    if spec.get('workflow'): out.update(workflow=True, targets=spec['targets'])
+    if spec.get('opportunistic'): out['opportunistic'] = True
+    if state == 'completed' and 'efficiency' in spec: out['efficiency'] = spec['efficiency']
+    return out
 
 
 def status(d):
@@ -413,7 +457,7 @@ def page(d, label=None, include=False, after=0, limit=100, cap=200000):
         rows, size = [], 0
         for r in _rows(db, min(after, out['of']), limit + 1, label):
             if not include and label is None:
-                r = {k: r[k] for k in ('seq', 'custom_id', 'label', 'ok', 'seconds', 'error') if k in r}
+                r = {k: r[k] for k in ('seq', 'custom_id', 'label', 'ok', 'skipped', 'seconds', 'error') if k in r}
             n = len(json.dumps(r))
             if len(rows) >= limit or (rows and size + n > cap):
                 out['next'] = rows[-1]['seq']; break
@@ -428,8 +472,9 @@ def decode(data, jsonl=False):
         return dict(jobs=[json.loads(line) for line in data.splitlines() if line.strip()])
     spec = json.loads(data)
     if isinstance(spec, list): return dict(jobs=spec)
-    if isinstance(spec, dict) and isinstance(spec.get('jobs'), list): return spec
-    raise ValueError('expected a list of jobs, or an object containing jobs')
+    if isinstance(spec, dict) and ('jobs' in spec) != ('stages' in spec):
+        if isinstance(spec.get('jobs', spec.get('stages')), list): return spec
+    raise ValueError('expected a list of jobs or an object containing either jobs or stages')
 
 
 def api(method, path, data, content_type, cwd, key=None):
@@ -442,10 +487,11 @@ def api(method, path, data, content_type, cwd, key=None):
             if method != 'POST': return 405, dict(error='use POST to submit a batch')
             options = decode(data, content_type in ('application/x-ndjson', 'application/jsonl'))
             folder = os.path.join(cwd, options.get('folder') or '.')
-            job, d = mcp_server.start('batch', options['jobs'], options.get('parallel'), folder, within=scope,
+            job, d = mcp_server.start('batch', options.get('stages', options.get('jobs')), options.get('parallel'), folder, within=scope,
                                       read_files=options.get('read_files', True), model=options.get('model'),
                                       peers=options.get('peers'), run=options.get('run'), phase=options.get('phase'),
-                                      submission_key=submission_key(options, key), run_id=options.get('run_id'))
+                                      submission_key=submission_key(options, key), run_id=options.get('run_id'),
+                                      workflow='stages' in options, roles=options.get('roles'), opportunistic=options.get('opportunistic', False))
             return 202, dict(ok=True, job=job, run_id=identity(d))
         job = route[len('/hub/batches/'):]
         parts = job.split('/')
@@ -475,7 +521,8 @@ def retry(d):
                 raise ValueError('batch is not finished')
             n = db.execute('SELECT count(*) FROM item WHERE ok=0').fetchone()[0]
             if n:
-                hold = generation_hold(json.loads(raw))
+                spec = json.loads(raw)
+                hold = generation_hold(spec)
                 if hold and hold.state == 'ended': raise ValueError(str(hold))
                 enqueue(d)                                   # the lock covers the marker and the commit
                 Path(d, 'summary.json').unlink(missing_ok=True)
@@ -483,7 +530,8 @@ def retry(d):
                     item = json.loads(task)
                     if 'prompt' in item and 'url' not in item: Path(d, item['label'] + '.json').unlink(missing_ok=True)
                 db.execute('UPDATE item SET ok=NULL,result=NULL WHERE ok=0')
-                db.execute("UPDATE run SET state='queued',reason=NULL,wake=0")
+                spec.pop('efficiency', None)
+                db.execute("UPDATE run SET spec=?,state='queued',reason=NULL,wake=0", (json.dumps(spec),))
             return n
 
 
@@ -587,21 +635,47 @@ def api_item(spec, body, headers):
     return out
 
 
+def background_hold(spec):
+    if spec.get('opportunistic'):
+        from . import hardware
+        if not hardware.background(): return agent.Deferred('waiting for capacity for opportunistic work', 10)
+
+
 def perform(spec, task, progress):
     hold = generation_hold(spec)
     if hold: raise hold
-    headers = agent.phase_headers(run_name(spec), spec['phase'], spec['total'], progress, spec['run_id'])
-    if spec['endpoint']: return api_item(spec, task['body'], headers)
+    phase_headers = agent.phase_headers(run_name(spec), spec['phase'], spec['total'], progress, spec['run_id'])
+    if spec['endpoint']:
+        hold = background_hold(spec)
+        if hold: raise hold
+        return api_item(spec, task['body'], phase_headers)
+    if '-batch5' not in spec['job']:
+        # Previously accepted jobs treated these keys as opaque metadata. Preserve that behavior on recovery.
+        task = {k: v for k, v in task.items() if k not in V5_OPTIONS}
     files = agent.Files([spec['root']], where=f"the {spec['project']} project's folder")
     if spec['read_files'] and files.base != spec['root']: raise agent.Deferred('waiting for the original project folder', 30)
     def send(path, body, project, kind, headers=None):
-        return request(spec, path, body, dict(headers or {}, **{'X-Step': 'batch item'}))
+        hold = background_hold(spec)
+        if hold: raise hold
+        safe = dict(phase_headers, **{'X-Step': 'batch item'})
+        for key, choices in (('X-Hub-Stage', agent.STAGES), ('X-Hub-Profile', agent.PROFILES[:-1])):
+            value = (headers or {}).get(key)
+            if value in choices: safe[key] = value
+        return request(spec, path, body, safe)
     def once():
+        if task.get('reuse'):
+            return agent.run_pinned_job(task, spec, transport=send, headers=phase_headers)
         return agent.run_job(task, spec['model'], lambda j: files.defs() if spec['read_files'] else [],
-                             lambda n, a, j: files.call(n, a), spec['project'], headers=headers, transport=send,
+                             lambda n, a, j: files.call(n, a), spec['project'], headers=phase_headers, transport=send,
                              context=spec['context'], persist=False)
     r = once()
-    if not r['ok'] and not r.get('error'): r = once(); r['retried'] = True
+    if not r['ok'] and not r.get('error'):
+        previous = r.get('usage') or {}
+        r = once()
+        r['retried'] = True
+        usage = r.setdefault('usage', {})
+        for k in ('requests', 'answer', 'format', 'repair', 'prompt', 'completion', 'reasoning', 'retries', 'empty'):
+            usage[k] = usage.get(k, 0) + previous.get(k, 0)
     if not r['ok'] and not r.get('error'): r['error'] = 'no valid answer'
     return r
 
@@ -610,18 +684,24 @@ def execute_items(db, d, spec):
     done = db.execute('SELECT count(*) FROM item WHERE ok IS NOT NULL').fetchone()[0]
     dimensions = db.execute('SELECT dimensions FROM run').fetchone()[0]
     pending, last, delay = {}, 0, None
+    plan = workflows.Plan(db) if spec.get('workflow') else None
     with cf.ThreadPoolExecutor(max_workers=spec['parallel']) as pool:
         while True:
             if not delay and done < spec['total']: delay = generation_hold(spec)
             if not delay:
-                for seq, data in db.execute('SELECT seq,task FROM item WHERE ok IS NULL AND seq>? ORDER BY seq LIMIT ?',
-                                            (last, spec['parallel'] - len(pending))).fetchall():
-                    task = json.loads(data)
-                    pending[pool.submit(perform, spec, task, done)] = (seq, task)
-                    last = seq
+                limit = spec['parallel'] - len(pending)
+                if plan:
+                    for seq, task in plan.take(limit):
+                        pending[plan.dispatch(pool, perform, spec, task, done)] = (seq, task)
+                else:
+                    for seq, data in db.execute('SELECT seq,task FROM item WHERE ok IS NULL AND seq>? ORDER BY seq LIMIT ?',
+                                                (last, limit)).fetchall():
+                        task = json.loads(data)
+                        pending[pool.submit(perform, spec, task, done)] = (seq, task)
+                        last = seq
             if not pending: return None if done == spec['total'] else delay
             ready, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
-            exports = []
+            exports, committed = [], []
             with db:
                 for fut in ready:
                     seq, task = pending.pop(fut)
@@ -644,22 +724,37 @@ def execute_items(db, d, spec):
                         r.update(label=task['label'], log=os.path.join(d, task['label'] + '.json'))
                         exports.append((r['log'], dict(r, job=task)))
                     db.execute('UPDATE item SET ok=?, result=? WHERE seq=? AND ok IS NULL', (int(r['ok']), json.dumps(r), seq))
+                    if plan: committed.append(task['id'])
                     done += 1
+            if plan: plan.committed(committed)
             for filename, row in exports: llmshare._write(filename, row)
 
 
 def agent_files(db, d, spec):
     """Existing agent clients consume label.json and summary.json. Rebuild these from committed outcomes after a crash."""
     rows, tokens = [], dict(prompt=0, completion=0, reasoning=0, retries=0, empty=0)
+    efficiency = dict(successful=0, schema_validated=0, reused=0, skipped=0, single_pass=0, requests=0, format=0, fallback=0)
     for data, value in db.execute('SELECT task,result FROM item ORDER BY seq'):
         j, r = json.loads(data), json.loads(value)
         r['label'] = j['label']
         filename = os.path.join(d, j['label'] + '.json')
         if not os.path.exists(filename): llmshare._write(filename, dict(r, job=j))
-        rows.append({k: r[k] for k in ('label', 'ok', 'seconds', 'turns', 'error') if k in r})
-        for k in tokens: tokens[k] += (r.get('usage') or {}).get(k, 0)
+        rows.append({k: r[k] for k in ('label', 'ok', 'skipped', 'seconds', 'turns', 'error') if k in r})
+        usage = r.get('usage') or {}
+        for k in tokens: tokens[k] += usage.get(k, 0)
+        for k in ('requests', 'format', 'fallback'): efficiency[k] += usage.get(k, 0)
+        if r.get('skipped'): efficiency['skipped'] += 1
+        elif r['ok']:
+            efficiency['successful'] += 1
+            efficiency['schema_validated'] += usage.get('verified', 0)
+            for k in ('reused', 'single_pass'): efficiency[k] += usage.get(k, 0)
+    successes = efficiency['successful']
+    efficiency.update(prompt=tokens['prompt'], completion=tokens['completion'],
+                      tokens_per_success=round((tokens['prompt'] + tokens['completion']) / successes, 1) if successes else None)
     llmshare._write(os.path.join(d, 'summary.json'), dict(model=spec['model'], jobs=len(rows), done=len(rows), tokens=tokens,
-                    ok=sum(r['ok'] for r in rows), results=rows, parallel=spec['parallel'], seconds=time.time()-spec['started']))
+                    ok=sum(r['ok'] for r in rows), results=rows, parallel=spec['parallel'], seconds=time.time()-spec['started'],
+                    efficiency=efficiency))
+    return efficiency
 
 
 def run(d):
@@ -679,18 +774,19 @@ def run(d):
                 spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
             if generation_hold(spec): return 0
             llmshare._write(os.path.join(d, 'runner.json'), dict(pid=os.getpid(), started=time.time()))
-            if state == 'queued' and not spec['endpoint'] and spec['total'] > 1:
+            delay = background_hold(spec)
+            if state == 'queued' and not spec['endpoint'] and spec['total'] > 1 and not (spec.get('workflow') or spec.get('opportunistic')):
                 llmshare.hub_post('/hub/recycle', dict(model=spec['model']))
             with db: db.execute("UPDATE run SET state='running',reason=NULL,wake=0")
-            delay = None
-            if not spec['endpoint'] and spec['read_files']:
+            if not delay and not spec['endpoint'] and spec['read_files']:
                 from . import mcp_server
                 scope = mcp_server._project(spec['checkout'])
                 root, _ = mcp_server._root(spec['root'], within=scope)
                 if root != spec['root'] or scope.main != spec['project_root']:
                     delay = agent.Deferred('waiting for the original project folder', 30)
             if not delay:
-                with llmshare.lease(spec['project'], [spec['model']], 'batch'):
+                models = list(spec['targets']) if spec.get('workflow') else [spec['model']]
+                with llmshare.lease(spec['project'], models, 'batch'):
                     delay = execute_items(db, d, spec)
             if delay:
                 if previous_reason != str(delay) or not spec.get('blocked_since'):
@@ -699,8 +795,8 @@ def run(d):
                 with db: db.execute("UPDATE run SET spec=?,state=?,reason=?,wake=?",
                                     (json.dumps(spec), state, str(delay), wake))
                 return 0
-            if not spec['endpoint']: agent_files(db, d, spec)
-            with db: db.execute("UPDATE run SET state='completed',reason=NULL,wake=0")
+            if not spec['endpoint']: spec['efficiency'] = agent_files(db, d, spec)
+            with db: db.execute("UPDATE run SET spec=?,state='completed',reason=NULL,wake=0", (json.dumps(spec),))
             dequeue(d)
     return 0
 
@@ -762,6 +858,7 @@ def recover(stop=None):
             if code: _runner_failed(d, code)
         jobs = list(queued())
         active = set(children)
+        background_ok = None
         used = sum(child['parallel'] for child in children.values())
         for d in jobs:
             if d in active: continue
@@ -786,6 +883,10 @@ def recover(stop=None):
                         identity(d)
                         with database(d) as db: spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
                     if generation_hold(spec): continue
+                    if spec.get('opportunistic'):
+                        # A held job must not take a runner reservation. Sample once per recovery scan.
+                        if background_ok is None: background_ok = background_hold(spec) is None
+                        if not background_ok: continue
                 parallel = max(1, min(MAX_PARALLEL, int(spec.get('parallel') or 1)))
                 if used + parallel > MAX_RUNNER_THREADS: continue
                 # The reservation is visible across handoff even before the child opens its database.

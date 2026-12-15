@@ -98,6 +98,7 @@ _hub = {'at': 0.0, 'up': False}
 _q, _q_lock, _seq = {}, threading.Lock(), itertools.count()   # this process's waiters for a slot: ticket -> the copies it may take
 _q_changed = threading.Condition(_q_lock)
 _q_epoch = 0
+_answers = {}    # under _q_lock: ticket -> (copy, interactive), including grants made before a profile change
 MARK_STALE = 300                                         # seconds: a registered gateway touches its marks every BEAT; untouched this long, one is dead
 _live = {}                                               # pid -> (checked at, True/False/None): gateway_live, cached 1 s
 _gw = {'at': 0.0, 'rows': []}                            # live_gateways(), cached 1 s
@@ -273,7 +274,8 @@ def _adopt():
     except OSError: return
     if m == _listing['mtime']: return
     _listing['mtime'] = m
-    try: d = json.load(open(LISTING))
+    try:
+        with open(LISTING) as f: d = json.load(f)
     except (OSError, ValueError): return
     rows, good = _rows_of(d), float((d or {}).get('good_at') or 0) if isinstance(d, dict) else 0.0
     if rows is not None and good > _ps['good_at']: _ps.update(rows=rows, at=good, good_at=good, ok=True)
@@ -282,7 +284,8 @@ def _adopt():
 def seed_listing(max_age=120):
     """A gateway's warm-up: listing.json, when it is younger than max_age seconds, stands as this process's listing until
     its own first `lms ps` (which can take seconds under load). -> whether it was taken."""
-    try: d = json.load(open(LISTING))
+    try:
+        with open(LISTING) as f: d = json.load(f)
     except (OSError, ValueError): return False
     rows, good = _rows_of(d), float(d.get('good_at') or 0) if isinstance(d, dict) else 0.0
     if rows is None or time.time() - good > max_age or good <= _ps['good_at']: return False
@@ -360,6 +363,11 @@ def validate(d):
     v = d.get('cpu_routing')
     if 'cpu_routing' in d and not (isinstance(v, bool) or isinstance(v, dict) and all(_number(x) for x in v.values())):
         raise ValueError(f'"cpu_routing" must be true, false or an object of numbers (above, below, seconds), not {v!r}')
+    if 'roles' in d:
+        from . import workflows
+        workflows.validate_roles(d['roles'])
+    if not isinstance(d.get('performance_routing', False), bool):
+        raise ValueError('"performance_routing" must be true or false')
 
 
 def settings():
@@ -373,7 +381,7 @@ def settings():
     if (p, m) != (_conf['path'], _conf['mtime']):
         first = _conf['path'] is None
         try:
-            d = json.load(open(p))
+            with open(p) as f: d = json.load(f)
             validate(d)
             _conf.update(path=p, mtime=m, data=d, error=None)
             if KEEP_GOOD and p == MODELS:
@@ -526,6 +534,18 @@ def flocked(path):
 
 
 # ---------------------------------------------------------------- gateways on this Mac: the registry, roles, nudges
+@contextlib.contextmanager
+def reader_lock(path):
+    """Share a stable sidecar with other readers. Only the first access needs to create it."""
+    try: handle = open(path, 'rb')
+    except FileNotFoundError:
+        with flocked(path): yield
+    else:
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            yield
+
+
 def _flock_test(path):
     """Whether some process holds an exclusive lock on path: True, False when it is free, None when there is no such file.
     (A shared lock, tried and dropped at once, so two testers never disturb each other.)"""
@@ -928,6 +948,11 @@ def waiting_here():
     with _q_lock: return dict(people=sum(1 for t in _q if t[0] == 0), others=sum(1 for t in _q if t[0] != 0))
 
 
+def answering_here():
+    """A snapshot of this worker's grants, for service estimates. Hard limits still use the shared slot locks."""
+    with _q_lock: return list(_answers.values())
+
+
 RESERVE = 20               # seconds a request waits for room (admission.fits) before it keeps its place on every copy it wants
 _load, _load_lock = {}, threading.Lock()   # this process's context in flight per copy, in tokens (admission.py)
 
@@ -956,7 +981,7 @@ def _wake_waiters():
 
 @contextlib.contextmanager
 def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, fits=None, waiting=None,
-             cancelled=None, ticket=None, validate_grant=None):
+             cancelled=None, ticket=None, validate_grant=None, plan=None):
     """Hold one prediction slot on the first of these models that has one free: a model's copies, in order, so the first
     copy's slots fill before the second's (two on each measured slower than four on one). models: a list, or a function
     that gives the list each time it is tried, so a copy that comes back or is being drained counts at once. Waiters in
@@ -973,10 +998,12 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
     place on every copy it wants, so a long request is never starved by short ones. waiting(copies) hears, whenever it
     changes, which copies it is waiting on for room rather than for a slot. validate_grant(), if supplied, checks the
     request's run generation under the grant lock with the slot reserved. Raise to release it without dispatch; the
-    callback must be quick and must not reenter the slot queue."""
+    callback must be quick and must not reenter the slot queue. An optional routing.Plan limits new background grants
+    under this same queue lock. It never changes the candidates a waiter may reserve or replaces a slot or context check."""
     pick = models if callable(models) else (lambda: list(models))
     t0 = time.time()
-    if ticket is None: ticket = (0 if kind in PEOPLE else 1, float(since) if since else t0, os.getpid(), next(_seq))
+    if ticket is None:
+        ticket = _mark_key(dict(kind=kind, t0=since or t0, hub_pid=os.getpid(), n=next(_seq), short=plan and plan.short))
     until, held, got, shown, said = t0 + wait, None, None, None, None
     try:
         while held is None:
@@ -1000,9 +1027,11 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
                 _q[ticket] = want
                 ahead = {m for t, ms in _q.items() if t < ticket for m in ms}
                 mine = [m for m in room if m not in ahead]
+                active = list(_answers.values()) if mine and plan else None
                 if mine and publish is not None:
-                    earlier = _ahead_elsewhere(ticket)
+                    earlier = _ahead_elsewhere(ticket, active) if plan else _ahead_elsewhere(ticket)
                     mine = [m for m in mine if m not in earlier]
+                if mine and plan: mine = plan.available(mine, active)
                 if mine:
                     held, got = _take(mine) if fits is None else _take_fitting(mine, need, fits)
                     if held is not None and validate_grant is not None:
@@ -1012,6 +1041,9 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
                             raise
                     if held is not None and need:
                         with _load_lock: _load[got] = _load.get(got, 0) + need
+                    if held is not None:
+                        _answers[ticket] = (got, ticket[0] == 0)
+                        if plan: plan.load = min(2, sum(c == got for c, _ in active))
             if held is None:
                 unfit = tuple(m for m in cands if m not in room)
                 if waiting and unfit != said:
@@ -1032,34 +1064,49 @@ def slot_any(models, wait=3600, kind='other', since=None, publish=None, need=0, 
     if waited > 2: _note('slot wait', family(got), waited)
     try: yield got, waited
     finally:
-        _release(held)
-        if need:
-            with _load_lock: _load[got] = max(0, _load.get(got, 0) - need)
-        with _q_lock: _wake_waiters()
+        try: _release(held)
+        finally:
+            if need:
+                with _load_lock: _load[got] = max(0, _load.get(got, 0) - need)
+            with _q_lock:
+                _answers.pop(ticket, None)
+                if plan: plan.released(got)
+                _wake_waiters()
 
 
 def _mark_key(d, path=''):
-    """A queued mark's place in the admission order: (people first, since, its gateway's pid, its number)."""
+    """A queued mark's place in the admission order: (people first, effective queue time, gateway pid, number)."""
     prio, n = d.get('prio'), d.get('n')
     if prio is None: prio = 0 if d.get('kind') in PEOPLE else 1
     if n is None:
         m = re.search(r'-(\d+)\.json$', path); n = m.group(1) if m else 0
     try: t = float(d.get('t0') or d.get('since') or 0)
     except (TypeError, ValueError): t = 0.0
+    # Apply the same bounded credit in every gateway. A later short follow-up cannot overtake a request
+    # that arrived more than two seconds before it, even if the queue keeps growing.
+    if prio == 1 and d.get('short') is True: t -= 2.0
     return (_int(prio), t, _int(d.get('hub_pid')), _int(n))
 
 
-def _ahead_elsewhere(ticket):
-    """Read competing tickets at grant time, skipping the marks entirely when this worker serves alone."""
+def _ahead_elsewhere(ticket, active=None):
+    """Read competing tickets at grant time, skipping the marks entirely when this worker serves alone.
+    During handoff, include live answering marks in an enabled profile's background counts."""
     me = os.getpid()
     others = {int(p.stem) for p in Path(GATEWAYS).glob('*.lock') if p.stem.isdigit() and int(p.stem) != me}
     if not others: return set()
-    ahead, now = set(), time.time()
+    ahead, now, started = set(), time.time(), {}
     for f in glob.glob(os.path.join(INFLIGHT, '*.json')):
         try:
             with open(f) as mark: d = json.load(mark)
         except (OSError, ValueError): continue
-        if not isinstance(d, dict) or d.get('state') != 'queued' or _mark_key(d, f) >= ticket: continue
+        if not isinstance(d, dict): continue
+        if active is not None and d.get('state') == 'answering':
+            copy, hp = d.get('copy'), d.get('hub_pid')
+            if (type(hp) is int and hp in others and isinstance(copy, str) and copy
+                    and _mark_live(d, f, now, started)):
+                active.append((copy, d.get('kind') in PEOPLE))
+            continue
+        if d.get('state') != 'queued' or _mark_key(d, f) >= ticket: continue
         hp = _int(d.get('hub_pid'))
         if hp not in others or _flock_test(os.path.join(GATEWAYS, f'{hp}.lock')) is not True: continue
         try: until = float(d.get('until') or 0)
@@ -1295,7 +1342,7 @@ def inflight():
 def _mark_live(d, path, now, started):
     hp = _int(d.get('hub_pid'))
     try: since = float(d.get('since') or d.get('t0') or 0)
-    except (TypeError, ValueError): since = 0.0
+    except (TypeError, ValueError, OverflowError): since = 0.0
     reg = gateway_live(hp)
     if reg is None: return _alive(hp) and now - since <= 7200
     if not reg: return False
@@ -1303,8 +1350,9 @@ def _mark_live(d, path, now, started):
         if now - os.path.getmtime(path) > MARK_STALE: return False
     except OSError: return False
     if hp not in started:
-        try: started[hp] = float(json.load(open(os.path.join(GATEWAYS, f'{hp}.json'))).get('started') or 0)
-        except (OSError, ValueError, AttributeError, TypeError): started[hp] = 0.0
+        try:
+            with open(os.path.join(GATEWAYS, f'{hp}.json')) as f: started[hp] = float(json.load(f).get('started') or 0)
+        except (OSError, ValueError, AttributeError, TypeError, OverflowError): started[hp] = 0.0
     return since >= started[hp] - 2
 
 
@@ -1339,12 +1387,12 @@ def answer_seconds(row):
 def requests_log(hours=1.0, tail=4_000_000):
     """Read both rotation generations under the writers' stable sidecar lock."""
     since = time.time() - hours * 3600
-    with flocked(REQUESTS + '.lock'):
+    with reader_lock(REQUESTS + '.lock'):
         return _tail(REQUESTS + '.1', since, tail) + _tail(REQUESTS, since, tail)
 
 
 def recent_requests(n, hours, qualifies=None):
-    with flocked(REQUESTS + '.lock'):
+    with reader_lock(REQUESTS + '.lock'):
         return _recent_requests(n, hours, qualifies)
 
 

@@ -26,7 +26,7 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 ## What it does
 
 - **Admission.** One slot per concurrent prediction of each instance, shared by every process on the Mac. Extra requests wait in the gateway, interactive ones first.
-- **Replicas.** A model can be kept loaded as several instances. Requests go to the first with a free slot.
+- **Replicas.** A model can be kept loaded as several instances. The gateway tries free slots in routing order. Optional [measured routing](docs/reference.md#scheduling-and-measurement) uses recent service times for similar requests.
 - **Crashes.** The hub reloads a crashed or stalled instance with its settings. It retries replayable requests and reports an unknown outcome if the backend may already have executed a tool.
 - **Recycling.** Each instance is drained and reloaded before the token counts at which the engine has been measured to crash.
 - **Attribution.** Each request is logged with its project and, when available, its Claude Code or OpenCode session ID. The dashboard lists recent sessions from both clients. Prompts and completions are never logged.
@@ -37,6 +37,9 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 - **Step timings.** `localmodels step NAME -- COMMAND` says how long a step took the last times on this Mac before it runs, then keeps its time. Heavy runs are timed the same way.
 - **Local agents.** `ask` and `batch` run the loaded model with read-only file tools, confined to the calling project's folder.
 - **Durable batches.** Submit embeddings or structured extraction, close the client, and collect the results by ID later. The hub pins the model and resumes unfinished items after a restart.
+- **Project search.** Find a passage offline or use a loaded embedding model to rank results. Check a citation against the current file before relying on it.
+- **Workflows.** [Extract structured data](GUIDE.md#workflows) with a small model, then send only flagged results to a second model for review. Repeated, verified extractions can reuse a saved result.
+- **Hardware use.** The dashboard's **Efficiency** view shows admission delays, first visible text, retries, input and output tokens per second and embedding inputs per second. [Operating profiles](GUIDE.md#hardware-and-scheduling) let you reserve slots for interactive work or defer a batch until the Mac has capacity.
 - **Dashboard and status.** At `http://localhost:1235`, in the terminal (`localmodels`), and in an optional menu-bar app.
 
 ## Install
@@ -67,9 +70,11 @@ Point clients at `http://localhost:1235/v1` (any API key), or at `http://localho
 
 Optional headers name the work: `X-Project`, `X-Kind` (`batch`, `chat`, `ask`, `eval`, or `test`), `X-Step`, and `X-Run`, `X-Run-Total`, and `X-Run-Done` for a progress bar and finish time.
 
-In Claude Code, the plugin adds the MCP tools `status`, `guide`, `ask`, `batch`, `job_status`, `run_control`, `name`, and `swap_check`, and a hook that announces maintenance.
+In Claude Code, the plugin adds the MCP tools `status`, `guide`, `ask`, `batch`, `workflow`, `search_project`, `verify_citation`, `job_status`, `run_control`, `name`, and `swap_check`, and a hook that announces maintenance.
 
 From a project folder, `localmodels batch requests.jsonl` returns a job ID. Use `localmodels jobs ID` for status and `localmodels jobs ID --results` for finished results. Status also identifies the `run_id`: use it to control the run or send it as `X-Run-ID` on related inference. See the [batch format and keyed receipt replay](GUIDE.md#durable-batches).
+
+Try `localmodels search "retry limit"` to find relevant code without spending model tokens. Use `localmodels ask "Check the retry tests" --review tests` to investigate gaps. Run `localmodels optimize` to see whether the recent workload warrants a replica benchmark. It leaves the current models and settings in place.
 
 ## Rules for clients
 
@@ -77,7 +82,7 @@ Send every request through the gateway. Hold a lease for a run that pauses more 
 
 ## Privacy
 
-Requests stay on the Mac, or go over the peer cable when one is set up. Durable batches stay local unless the submitting project names approved peers. Shared records hold metadata and token counts; batch inputs, answers, tool paths, and search text stay in the project's private job folder. The peer link listens on one directly connected address and needs a shared token.
+Requests stay on the Mac, or go over the peer cable when one is set up. Durable batches stay local unless the submitting project names approved peers. Shared records hold metadata and token counts; batch inputs, answers, tool paths, and search text stay in the project's private job folder. Optional semantic search keeps vectors and digests in a private per-folder index. Use `localmodels index --clear` to remove it. The peer link listens on one directly connected address and needs a shared token.
 
 ## Reference
 

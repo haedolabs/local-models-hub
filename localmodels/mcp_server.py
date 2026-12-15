@@ -5,7 +5,7 @@ per line; tool calls run in threads, so a long `ask` never blocks a session's ot
 
   localmodels mcp              # started by Claude Code, which talks to it over stdin/stdout
 
-Tools: status, guide, ask, batch, job_status, run_control, name, swap_check. ask runs a detached local agent.
+Tools: status, guide, ask, batch, workflow, search_project, verify_citation, job_status, run_control, name, swap_check. ask runs a detached local agent.
 batch submits agent jobs or inference requests to the serving gateway's recoverable queue. File tools
 can only read the session's own project folder.
 """
@@ -28,7 +28,38 @@ INSTRUCTIONS = (
     "swap_check, and if it names anyone, do not swap. Report briefly.")
 _o = lambda props, req=(): {'type': 'object', 'properties': props, 'required': list(req)}
 FOLDER = {'type': 'string', 'description': "a folder inside this session's project (default: the session's working folder)"}
+TASK_OPTIONS = {
+    'profile': {'enum': list(agent.PROFILES), 'description': 'Reasoning preset for this task. An explicit think setting takes precedence.'},
+    'single_pass': {'type': 'boolean', 'description': 'Try to validate the initial answer against schema before requesting a formatting turn.'},
+    'review': {'enum': list(agent.REVIEWS), 'description': 'Read-only review. Include a diff in the prompt when reviewing a diff.'},
+}
+DURABLE_OPTIONS = {**TASK_OPTIONS, 'reuse': {'type': 'boolean', 'description': 'Reuse validated single-pass extraction with read_files=false and profile=extract.'}}
+STAGE = _o({'id': {'type': 'string'}, 'prompt': {'type': 'string'}, 'model': {'type': 'string'}, 'role': {'type': 'string'},
+            'needs': {'type': 'array', 'items': {'type': 'string'}},
+            'when': _o({'stage': {'type': 'string'}, 'field': {'type': 'string'}, 'equals': {}}, ['stage', 'field', 'equals']),
+            'schema': {'type': 'object'}, 'think': {'type': 'boolean'}, 'system': {'type': 'string'},
+            'max_tokens': {'type': 'integer', 'minimum': 1}, 'max_turns': {'type': 'integer', 'minimum': 1},
+            **DURABLE_OPTIONS}, ['id', 'prompt'])
 TOOLS = [
+    {'name': 'search_project', 'description': 'Search supported project files and return citations with exact lines and file revisions. '
+     'Defaults to offline literal search. Set model to an embedding model ID for a private incremental semantic index. '
+     'Embedding requests stay on this Mac unless peers are explicitly approved.',
+     'inputSchema': _o({'folder': FOLDER, 'query': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20},
+                        'model': {'type': 'string'}, 'peers': {'type': 'array', 'items': {'type': 'string'}}}, ['query'])},
+    {'name': 'verify_citation', 'description': 'Check a search_project citation against the same folder, file revision and exact lines. '
+     'This verifies the quotation only. Assess any claims separately.',
+     'inputSchema': _o({'folder': FOLDER, 'citation': _o({'path': {'type': 'string'}, 'start': {'type': 'integer'},
+                        'end': {'type': 'integer'}, 'revision': {'type': 'string'}, 'quote': {'type': 'string'}},
+                        ['path', 'start', 'end', 'revision', 'quote'])}, ['citation'])},
+    {'name': 'workflow', 'description': 'Submit dependent local agent stages as one durable batch. Give each stage an id. '
+     'Use needs for dependencies and when for branching on a result. Read progress and results with job_status. '
+     'Authorize peers explicitly. Opt into opportunistic execution to yield under pressure.',
+     'inputSchema': _o({'stages': {'type': 'array', 'items': STAGE}, 'model': {'type': 'string'},
+                        'roles': {'type': 'object', 'additionalProperties': {'type': 'string'}},
+                        'opportunistic': {'type': 'boolean'}, 'peers': {'type': 'array', 'items': {'type': 'string'}},
+                        'submission_key': {'type': 'string'}, 'read_files': {'type': 'boolean'}, 'folder': FOLDER,
+                        'parallel': {'type': 'integer', 'minimum': 1, 'maximum': batches.MAX_PARALLEL},
+                        'run': {'type': 'string'}, 'run_id': {'type': 'string'}, 'phase': {'type': 'string'}}, ['stages'])},
     {'name': 'run_control', 'description': "Inspect progress and blockers, pause, or resume one generation in this project.",
      'inputSchema': _o({'run_id': {'type': 'string'}, 'action': {'enum': ['inspect', 'pause', 'resume']},
                         'why': {'type': 'string'}}, ['run_id'])},
@@ -44,7 +75,7 @@ TOOLS = [
      "constrains the answer to JSON matching a JSON Schema. think=false disables the model's thinking: several times faster "
      "and as accurate for lookups and extraction; leave it on (the default) for checks and judgment. Blocks up to "
      "wait_seconds (default 120), else returns a job id for job_status. Treat the answer as a lead to verify.",
-     'inputSchema': _o({'prompt': {'type': 'string'}, 'read_files': {'type': 'boolean'}, 'schema': {'type': 'object'}, 'think': {'type': 'boolean'},
+     'inputSchema': _o({**TASK_OPTIONS, 'prompt': {'type': 'string'}, 'read_files': {'type': 'boolean'}, 'schema': {'type': 'object'}, 'think': {'type': 'boolean'},
                         'max_turns': {'type': 'integer', 'minimum': 1, 'maximum': 40}, 'max_tokens': {'type': 'integer', 'minimum': 256, 'maximum': 32000},
                         'folder': FOLDER, 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 600}}, ['prompt'])},
     {'name': 'batch', 'description': "Submit a durable project batch. Use agent jobs {label,prompt,schema?,think?}, or "
@@ -52,12 +83,12 @@ TOOLS = [
       "The hub pins the model, resumes unfinished items after a restart, and returns a job ID. Reuse submission_key to recover that ID on an identical retry. "
      "Local only by default; peers lists the other gateways this project approves. Read results with job_status.",
      'inputSchema': _o({'jobs': {'type': 'array', 'items': {'oneOf': [
-                         _o({'label': {'type': 'string'}, 'custom_id': {'type': 'string'}, 'prompt': {'type': 'string'},
+                         _o({**DURABLE_OPTIONS, 'label': {'type': 'string'}, 'custom_id': {'type': 'string'}, 'prompt': {'type': 'string'},
                              'schema': {'type': 'object'}, 'max_turns': {'type': 'integer'}, 'max_tokens': {'type': 'integer'}, 'think': {'type': 'boolean'}}, ['prompt']),
                          _o({'custom_id': {'type': 'string'}, 'url': {'enum': list(batches.ROUTES)}, 'method': {'enum': ['POST']},
                              'body': {'type': 'object'}}, ['custom_id', 'url', 'body'])]}},
                           'model': {'type': 'string'}, 'peers': {'type': 'array', 'items': {'type': 'string'}},
-                          'submission_key': {'type': 'string', 'minLength': 1, 'maxLength': 256},
+                          'opportunistic': {'type': 'boolean'}, 'submission_key': {'type': 'string', 'minLength': 1, 'maxLength': 256},
                          'read_files': {'type': 'boolean'}, 'parallel': {'type': 'integer', 'minimum': 1, 'maximum': batches.MAX_PARALLEL}, 'folder': FOLDER,
                         'run': {'type': 'string', 'maxLength': 80}, 'run_id': {'type': 'string'}, 'phase': {'type': 'string', 'maxLength': 60}}, ['jobs'])},
     {'name': 'job_status', 'description': 'Progress of an ask or batch job this project started: done, running, failed, and when finished a line per job. '
@@ -215,7 +246,8 @@ def _root(folder=None, within=None):
     return root, None
 
 
-def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, run=None, phase=None, model=None, peers=None, submission_key=None, run_id=None):
+def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, run=None, phase=None, model=None, peers=None, submission_key=None, run_id=None,
+          *, workflow=False, opportunistic=False, roles=None):
     """Submit a durable batch or start a detached ask. within scopes the root to the calling project.
     Return (job id, private folder) or raise ValueError before acknowledging submission."""
     root, err = _root(folder, within)
@@ -223,7 +255,9 @@ def start(kind, jobs, parallel=None, folder=None, read_files=True, within=None, 
     scope = within or _project(root)
     project = whois.project_of(scope.main) or os.path.basename(scope.main)
     if kind == 'batch':
-        return batches.submit(AGENTS, scope, root, project, jobs, parallel, read_files, run, phase, model, peers, submission_key, run_id)
+        return batches.submit(AGENTS, scope, root, project, jobs, parallel, read_files, run, phase, model, peers, submission_key, run_id,
+                              workflow=workflow, opportunistic=opportunistic, roles=roles)
+    for task in jobs: agent.validate_options(task)
     m, err = agent.loaded_model()
     if err: raise ValueError(err)
     d = agent.new_dir(os.path.join(AGENTS, scope.namespace), kind)
@@ -309,6 +343,7 @@ def job_status(job, label=None, results=False, cap=200_000, within=None, after=0
                     answer_chars=len(r.get('answer') or ''), result_chars=len(json.dumps(r.get('result'))) if r.get('result') is not None else 0,
                     **({'empty_answers': u['empty']} if u.get('empty') else {}), **({'retries': u['retries']} if u.get('retries') else {}))
         if results or label:
+            if label: line.update(usage=u, profile=r.get('profile'))
             ans, res = r.get('answer') or '', r.get('result')
             if not label and len(ans) > 6000:
                 ans, line['note'] = ans[:6000], 'truncated; ask for this label alone'
@@ -356,16 +391,34 @@ def call(name, a):
         return job_status(str(a.get('job') or ''), a.get('label'), bool(a.get('results')), within=_session_folder(),
                           after=a.get('after', 0), limit=a.get('limit', 100), retry_failed=a.get('retry_failed', False))
     if name == 'name': return name_project(a.get('name'), a.get('formerly') or [], a.get('private'))
-    if name in ('ask', 'batch'):
+    if name in ('search_project', 'verify_citation'):
+        from . import retrieval
+        scope = _session_folder()
+        root, err = _root(a.get('folder'), within=scope)
+        if err: return dict(ok=False, error=err)
+        try:
+            if name == 'verify_citation': return retrieval.verify(root, a.get('citation'))
+            return retrieval.search(root, a.get('query'), limit=a.get('limit', 5), model=a.get('model'), peers=a.get('peers'),
+                                    project=whois.project_of(scope.main) or os.path.basename(scope.main))
+        except (OSError, ValueError, TypeError) as e: return dict(ok=False, error=str(e))
+    if name in ('ask', 'batch', 'workflow'):
+        workflow = name == 'workflow'
+        if name == 'ask' and 'reuse' in a:
+            return dict(ok=False, error='reuse requires a pinned durable batch')
+        if workflow and 'jobs' in a or name == 'batch' and 'stages' in a:
+            return dict(ok=False, error='use workflow with stages or batch with jobs')
+        if workflow: name = 'batch'
         if name == 'ask':
             jobs = [dict(label='ask', prompt=a.get('prompt', ''), schema=a.get('schema'), max_turns=a.get('max_turns') or 16,
-                         **({'max_tokens': int(a['max_tokens'])} if a.get('max_tokens') else {}), **({'think': False} if a.get('think') is False else {}))]
+                         **({'max_tokens': int(a['max_tokens'])} if a.get('max_tokens') else {}), **{k: a[k] for k in (*TASK_OPTIONS, 'think') if k in a})]
         else:
-            jobs = a.get('jobs')
+            jobs = a.get('stages' if workflow else 'jobs')
+            if not isinstance(jobs, list) or not jobs: return dict(ok=False, error='expected a nonempty list of stages or jobs')
         scope = _session_folder()
         try: job, d = start(name, jobs, a.get('parallel'), a.get('folder'), a.get('read_files', True), within=scope,
                                 run=a.get('run') if name == 'batch' else None, phase=a.get('phase'), model=a.get('model'), peers=a.get('peers'),
-                                submission_key=batches.submission_key(a) if name == 'batch' else None, run_id=a.get('run_id'))
+                                submission_key=batches.submission_key(a) if name == 'batch' else None, run_id=a.get('run_id'),
+                                workflow=workflow, roles=a.get('roles') if workflow else None, opportunistic=a.get('opportunistic', False))
         except batches.SubmissionConflict as e: return dict(ok=False, status=409, error=str(e))
         except (ValueError, TypeError) as e: return dict(ok=False, error=str(e))
         if name == 'batch': return dict(ok=True, job=job, run_id=batches.identity(d), jobs=len(jobs), note='follow it with job_status')
@@ -376,7 +429,7 @@ def call(name, a):
         st = job_status(job, label='ask', within=scope)
         if st.get('finished'):
             r = (st.get('results') or [{}])[0]
-            return dict(ok=bool(r.get('ok')), job=job, answer=r.get('answer'), result=r.get('result'), error=r.get('error'), seconds=r.get('seconds'))
+            return dict(ok=bool(r.get('ok')), job=job, answer=r.get('answer'), result=r.get('result'), error=r.get('error'), seconds=r.get('seconds'), usage=r.get('usage'), profile=r.get('profile'))
         return dict(ok=True, job=job, running=True, note=f'still working after {wait} s: follow it with job_status', problem=st.get('problem'))
     raise KeyError(f'unknown tool {name}')
 
