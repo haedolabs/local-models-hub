@@ -75,10 +75,10 @@ func fetch(_ url: String, token: (header: String, value: String)? = nil, body: [
     guard originOf(url) != nil, let u = URL(string: url) else { done(0, nil); return }
     var r = URLRequest(url: u, timeoutInterval: timeout)
     r.cachePolicy = .reloadIgnoringLocalCacheData
+    if let t = token { r.setValue(t.value, forHTTPHeaderField: t.header) }
     if let body = body {
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let t = token { r.setValue(t.value, forHTTPHeaderField: t.header) }
         r.httpBody = try? JSONSerialization.data(withJSONObject: body)
     }
     extensionSession.dataTask(with: r) { data, resp, _ in
@@ -140,7 +140,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         request("hub/snapshot") { code, json in if code == 200 { snap = json }; group.leave() }
         for (i, e) in exts.enumerated() {
             group.enter()
-            fetch(e.menu, timeout: 3) { code, json in
+            fetch(e.menu, token: readExtensionToken(e), timeout: 3) { code, json in
                 let now = Date().timeIntervalSince1970
                 if code == 200, let json = json { pages[i].menu = json; self.extDown[e.id] = nil; self.extLast[e.id] = (json, now) }
                 else {
@@ -213,8 +213,10 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
                            "It unloads every instance once its requests in flight finish; until turned on, this gateway routes nothing there.",
                            ok: "Switch off") { return }
             switchModels(on ? "hub/link/on" : "hub/link/off", ["peer": name], who: "peer \(name)'s local models", on: on)
-        case .extOpen(_, let url):
-            if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+        case .extOpen(let id, let url):
+            if let e = exts.first(where: { $0.id == id }), let u = extensionOpenURL(url, for: e) {
+                NSWorkspace.shared.open(u)
+            }
         case .extPost(let id, let path, let body, let confirm, let input, let reveal):
             guard let e = exts.first(where: { $0.id == id }) else { return }
             if !confirm.isEmpty && !ask(confirm, e.label, ok: "OK") { return }
@@ -244,8 +246,7 @@ final class Hub: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     }
 
     func extPost(_ e: Extension, _ path: String, _ body: [String: String], title: String, reveal: Bool) {
-        let token = e.token.isEmpty ? nil : (try? String(contentsOfFile: e.token, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        fetch(e.origin + path, token: token.map { (e.tokenHeader, $0) }, body: body, timeout: 120) { code, j in
+        fetch(e.origin + path, token: readExtensionToken(e), body: body, timeout: 120) { code, j in
             let ok = (200..<300).contains(code) && ((j?["ok"] as? Bool) ?? true)
             if ok {
                 if reveal, let p = j?["path"] as? String, FileManager.default.fileExists(atPath: p) {

@@ -24,7 +24,7 @@ person presses its button (run(), POST /hub/extensions/run); without the gateway
             {"run": "<verb>", "confirm": "..."}      the manifest's command with that verb, if the manifest lists it
 Standard library only.
 """
-import collections, json, os, re, subprocess, tempfile, threading, urllib.error, urllib.parse, urllib.request
+import collections, json, os, re, stat, subprocess, tempfile, threading, urllib.error, urllib.parse, urllib.request
 
 from . import llmshare
 
@@ -190,11 +190,33 @@ def load():
     return out
 
 
+def _token_headers(m):
+    """Auth header for an extension that declares a mode-0600 regular token file, or {} when absent."""
+    token_path = m.get('token')
+    if not token_path:
+        return {}
+    if not (isinstance(token_path, str) and os.path.isabs(token_path)):
+        raise ValueError('"token" must be an absolute file path')
+    header = m.get('token_header') or 'X-Extension-Token'
+    if not (isinstance(header, str) and HEADER.fullmatch(header)):
+        raise ValueError('"token_header" must be an X- header name')
+    try:
+        st = os.lstat(token_path)
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o777) != 0o600:
+        raise ValueError('"token" file must be a regular file with mode 0600')
+    with open(token_path, 'r', encoding='utf-8') as f:
+        value = f.read().strip()
+    return {header: value} if value else {}
+
+
 def fetch_menu(m, timeout=3.0):
-    """GET the extension's menu. -> (menu, None) or (None, why not)."""
+    """GET the extension's menu, sending its manifest token header when declared. -> (menu, None) or (None, why not)."""
     if not local(m.get('menu')): return None, 'invalid extension menu URL'
     try:
-        with _menu_opener.open(m['menu'], timeout=timeout) as r:
+        req = urllib.request.Request(m['menu'], headers=_token_headers(m))
+        with _menu_opener.open(req, timeout=timeout) as r:
             data = r.read(4_000_001)
             if len(data) > 4_000_000: return None, 'extension menu response exceeds 4 MB'
             return json.loads(data), None

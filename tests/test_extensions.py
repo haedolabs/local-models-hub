@@ -46,6 +46,9 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header('Location', '/api/menu' if self.path == '/same' else f'http://127.0.0.1:{PORT}/api/menu')
             self.end_headers(); return
+        if self.path == '/api/menu-auth':
+            if self.headers.get('X-Example-Token') != 'not-a-real-token':
+                self.send_response(403); self.end_headers(); return
         b = json.dumps(SERVED['menu']).encode()
         self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(b)))
         self.end_headers(); self.wfile.write(b)
@@ -127,6 +130,14 @@ for name, menu, word in [('another menu version', dict(MENU, menu=2), '"menu"'),
 
 menu, why = ex.fetch_menu(m)
 t('the served menu is read', menu == MENU and why is None, why)
+menu_auth, why_auth = ex.fetch_menu(manifest(menu=BASE + '/api/menu-auth', token=token_path))
+t('an authenticated menu receives the extension token header from its 0600 file', menu_auth == MENU and why_auth is None, why_auth)
+os.chmod(token_path, 0o644)
+menu_bad_mode, why_bad_mode = ex.fetch_menu(manifest(menu=BASE + '/api/menu-auth', token=token_path))
+t('fetch_menu refuses a token file that is not mode 0600', menu_bad_mode is None and '0600' in (why_bad_mode or ''), why_bad_mode)
+os.chmod(token_path, 0o600)
+menu_no_tok, why_no_tok = ex.fetch_menu(manifest(menu=BASE + '/api/menu-auth', token=None))
+t('an authenticated menu rejects a request without the token', menu_no_tok is None and '403' in (why_no_tok or ''), why_no_tok)
 t('the menu follows a redirect on its own origin', ex.fetch_menu(manifest(menu=BASE + '/same')) == (MENU, None))
 menu, why = ex.fetch_menu(manifest(menu=BASE + '/different'))
 t('the menu reader refuses an origin change before the next request', menu is None and 'redirect to another origin refused' in (why or ''))

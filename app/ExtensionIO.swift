@@ -10,6 +10,31 @@ final class ExtensionRedirect: NSObject, URLSessionTaskDelegate {
     }
 }
 
+/// Read an extension's mode-0600 regular token file, returning its header and value (or nil if absent or unsound).
+func readExtensionToken(_ e: Extension) -> (header: String, value: String)? {
+    guard !e.token.isEmpty, e.token.hasPrefix("/"),
+          let attrs = try? FileManager.default.attributesOfItem(atPath: e.token),
+          (attrs[.type] as? FileAttributeType) == .typeRegular,
+          let mode = attrs[.posixPermissions] as? NSNumber, mode.intValue == 0o600,
+          let raw = try? String(contentsOfFile: e.token, encoding: .utf8) else { return nil }
+    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return value.isEmpty ? nil : (e.tokenHeader, value)
+}
+
+/// Resolve an extension's "open" URL for launching in the browser. When the manifest's `open` URL carries a query
+/// (such as an entry token `/?t=...`) and a menu action targets the same path without its own query (such as `/#ask`),
+/// attach the manifest's query locally so menu responses and `--dump` never need to carry the token.
+func extensionOpenURL(_ url: String, for e: Extension) -> URL? {
+    guard originOf(url) == e.origin, var target = URLComponents(string: url) else { return nil }
+    if !e.open.isEmpty, originOf(e.open) == e.origin, let home = URLComponents(string: e.open),
+       let q = home.percentEncodedQuery, !q.isEmpty, target.percentEncodedQuery == nil {
+        let targetPath = target.path.isEmpty ? "/" : target.path
+        let homePath = home.path.isEmpty ? "/" : home.path
+        if targetPath == homePath { target.percentEncodedQuery = q }
+    }
+    return target.url
+}
+
 /// Read stdout and stderr while the command runs. Keep the final 4 KiB; a daemon inheriting the pipe need not exit.
 final class ExtensionOutput {
     private let pipe = Pipe()

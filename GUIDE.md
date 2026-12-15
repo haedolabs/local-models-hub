@@ -346,7 +346,7 @@ Any program on this Mac with an HTTP endpoint on localhost can have its own sect
 | `name`, `title` | the section is headed "name — title"; the dashboard's chip shows the name |
 | `menu` | `http://localhost` or `http://127.0.0.1`, any port: the menu, as JSON |
 | `open` | its page on the same origin: the section's first line (**Open** name), the dashboard chip's link, and where a click on its notification goes |
-| `token`, `token_header` | a file whose contents go in that header (an `X-` name) on every POST the app makes for it; mode 0600 |
+| `token`, `token_header` | a file whose contents go in that header (an `X-` name) on the menu request and every POST the app makes for it; mode 0600 |
 | `run` | a command (absolute path first), its environment, and the only verbs the app and the dashboard may append to it (`start` turns "not answering" into **Start**); `start` should return once the program is on its way (a LaunchAgent's `launchctl kickstart`, say), not run it in the foreground |
 
 **Serve the menu**, `GET <menu>`:

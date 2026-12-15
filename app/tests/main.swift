@@ -111,7 +111,26 @@ tokenManifest["token"] = tokenPath
 t("a token file readable by others is refused", readManifest(tokenManifest) == nil)
 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenPath)
 t("a token file with mode 0600 is accepted", readManifest(tokenManifest) != nil)
+let tokenExt = readManifest(tokenManifest)!
+let tokRead = readExtensionToken(tokenExt)
+t("readExtensionToken reads a 0600 regular file with its header", tokRead?.header == "X-Example-Token" && tokRead?.value == "test")
+try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tokenPath)
+t("readExtensionToken refuses a token file readable by others", readExtensionToken(tokenExt) == nil)
+let symlinkPath = tokenPath + ".link"
+try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenPath)
+try? FileManager.default.createSymbolicLink(atPath: symlinkPath, withDestinationPath: tokenPath)
+var linkExt = tokenExt; linkExt.token = symlinkPath
+t("readExtensionToken refuses a symlink", readExtensionToken(linkExt) == nil)
+try? FileManager.default.removeItem(atPath: symlinkPath)
 try? FileManager.default.removeItem(atPath: tokenPath)
+var queryOpenExt = ex!
+queryOpenExt.open = "http://localhost:9411/?t=test-key"
+t("extensionOpenURL merges manifest query onto tokenless same-path fragment links",
+  extensionOpenURL("http://localhost:9411/#ask", for: queryOpenExt)?.absoluteString == "http://localhost:9411/?t=test-key#ask")
+t("extensionOpenURL leaves links with their own query or another path unchanged",
+  extensionOpenURL("http://localhost:9411/?t=other#ask", for: queryOpenExt)?.absoluteString == "http://localhost:9411/?t=other#ask"
+  && extensionOpenURL("http://localhost:9411/report", for: queryOpenExt)?.absoluteString == "http://localhost:9411/report")
+t("extensionOpenURL refuses another origin", extensionOpenURL("http://example.com/#ask", for: queryOpenExt) == nil)
 t("refused: another protocol version", readExtension(Data(#"{"extension": 2, "id": "a.b", "name": "A", "menu": "http://localhost:1/m"}"#.utf8)) == nil)
 t("refused: a menu on another machine", readExtension(Data(#"{"extension": 1, "id": "a.b", "name": "A", "menu": "http://example.com/m"}"#.utf8)) == nil)
 t("refused: an id with capitals", readExtension(Data(#"{"extension": 1, "id": "A.b", "name": "A", "menu": "http://localhost:1/m"}"#.utf8)) == nil)
