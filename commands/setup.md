@@ -1,5 +1,5 @@
 ---
-description: Set up the local-models hub on this Mac - the gateway on localhost:1235 in front of LM Studio, its instance manager and its dashboard - and check it
+description: Set up the local-models hub on this Mac - the gateway on localhost:1235 in front of LM Studio, its instance manager, and its dashboard - and check it
 allowed-tools: Bash(python3 *), Bash(localmodels *), Bash(ls *), Bash(open *), Bash(uname *), Bash(~/.lmstudio/bin/lms ls*), Read, Edit
 ---
 
