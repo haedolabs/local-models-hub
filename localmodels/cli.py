@@ -110,8 +110,11 @@
                                  stretch, and a step the CPU kept from finishing is tried again while --wait allows
                                  (nothing marked bad). --force: a release marked bad.
                                  --plugin: installed as a Claude Code plugin, which brings the tools. --dry: the path it
-                                 would take, nothing written. --no-claude: no MCP registration, no signpost line
-  localmodels uninstall          undo install
+                                 would take, nothing written. --no-claude: no MCP registration, no signpost line.
+                                 The first install records its checkout; from then on install, uninstall, commit, and
+                                 push run only there. A linked worktree or a clone inside a checkout is always refused
+                                 (a plugin install records nothing)
+  localmodels uninstall          undo install, from the recorded checkout, which it forgets
   localmodels start               the gateway (a no-op when it runs)
   localmodels restart [--cold]   a handoff to a new worker of the same release (--cold: waits for no request in flight,
                                  then stops and starts the supervisor: a new run, so load_at_start applies)
@@ -119,8 +122,10 @@
   localmodels stop [--now]       the supervisor and every worker, once no request is in flight (--now: at once)
   localmodels gateway            the supervisor, in the foreground (what launchd runs); --check validates a release's
   localmodels mcp                the MCP server (Claude Code starts it)
-  localmodels commit [--version X.Y.Z] [--dry]   after committing the changes, stamp and tag the next patch locally
-                                 (--version selects a version; --dry shows it). No remote is contacted
+  localmodels commit [--version X.Y.Z] [--dry] [--offline]   after committing the changes, stamp and tag the next patch
+                                 locally (--version selects a version; --dry shows it), on origin's default branch. It
+                                 reads origin's tags and refuses a version tagged there, or below one tagged there
+                                 (--offline: not read; push still refuses a version origin has)
   localmodels push [--dry] [--remote URL]   check and push the tagged release at HEAD to origin, without a version bump
   localmodels publish            same as push; --version X.Y.Z verifies the version already committed
   localmodels prepush            git's pre-push hook (install writes it): the privacy and secrets checks on every push,
@@ -137,12 +142,14 @@ LABEL = os.environ.get('LOCALMODELS_LABEL') or 'com.local-models.hub'
 OLD_LABELS = ()                                          # earlier LaunchAgent labels an install retires
 PLIST = os.path.expanduser(f'~/Library/LaunchAgents/{LABEL}.plist')
 INSTALLED = None                                         # SHARED/hub (_state_paths)
+CHECKOUT = None                                          # SHARED/checkout.json: the checkout installs come from
 
 
 @llmshare.on_state
 def _state_paths(root):
-    global INSTALLED, PRIVATE_WORDS
+    global INSTALLED, PRIVATE_WORDS, CHECKOUT
     INSTALLED = os.path.join(root, 'hub')
+    CHECKOUT = os.path.join(root, 'checkout.json')
     PRIVATE_WORDS = os.environ.get('LOCALMODELS_PRIVATE_WORDS') or os.path.join(root, 'private-words.txt')
 
 
@@ -952,9 +959,68 @@ def sandboxed():
     return None
 
 
+def _tilde(path):
+    home = os.path.expanduser('~')
+    return '~' + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def registered_checkout():
+    """The checkout this Mac's hub was installed from (install records it in the state folder), or None."""
+    try:
+        with open(CHECKOUT) as f: path = json.load(f).get('path')
+    except (OSError, ValueError, AttributeError): return None
+    return path if isinstance(path, str) and os.path.isabs(path) else None
+
+
+def register_checkout():
+    """Record this hub's folder as the one this Mac installs and releases from. -> True when that changed it."""
+    here, mine = os.path.realpath(HOME), registered_checkout()
+    if mine and _same(mine, here): return False
+    os.makedirs(os.path.dirname(CHECKOUT), exist_ok=True)
+    tmp = f'{CHECKOUT}.{os.getpid()}.tmp'
+    with open(tmp, 'w') as f: json.dump({'path': here, 'since': int(time.time())}, f); f.write('\n')
+    os.replace(tmp, CHECKOUT)
+    return True
+
+
+def _same(a, b):
+    try: return os.path.samefile(a, b)
+    except OSError: return False
+
+
+def checkout_refusal(path=None):
+    """Why `path` (this hub's folder by default) may not install, uninstall, or release on this Mac, or None. Once an
+    install has recorded its checkout, only that one may, while it still holds the hub. Before then any folder may but a
+    linked worktree or a clone inside another checkout of this repository: the Mac's MCP registration and signpost would
+    point into a folder that is deleted when its work is done."""
+    here = os.path.realpath(path or HOME)
+    mine = registered_checkout()
+    if mine and _same(mine, here): return None
+    if mine and os.path.isfile(os.path.join(mine, 'bin', 'localmodels')):
+        return (f'this Mac runs the hub from {_tilde(mine)}, not {_tilde(here)}: run it there '
+                '(to move the hub, run localmodels uninstall there first)')
+    git = lambda cwd, *a: subprocess.run(['git', '-C', cwd, *a], capture_output=True, text=True)
+    own, common, top = (git(here, 'rev-parse', flag) for flag in ('--git-dir', '--git-common-dir', '--show-toplevel'))
+    if own.returncode or common.returncode or top.returncode: return None
+    if os.path.realpath(os.path.join(here, own.stdout.strip())) != os.path.realpath(os.path.join(here, common.stdout.strip())):
+        return f"{_tilde(here)} is a linked worktree: install and release from the repository's own checkout"
+    roots = lambda p: set(git(p, 'rev-list', '--max-parents=0', 'HEAD').stdout.split())
+    inner = os.path.realpath(top.stdout.strip())
+    ours = roots(inner)
+    while ours and os.path.dirname(inner) != inner:
+        outer = git(os.path.dirname(inner), 'rev-parse', '--show-toplevel')
+        if outer.returncode: return None
+        inner = os.path.realpath(outer.stdout.strip())
+        if ours & roots(inner):
+            return f'{_tilde(here)} is a clone inside another checkout of this repository ({_tilde(inner)}): use that checkout'
+    return None
+
+
 def install(wait=90, plugin=False, dry=False, no_claude=False, force=False):
     uid = f'gui/{os.getuid()}'
     if not dry and sandboxed(): print(f'nothing installed: {sandboxed()}'); return 2
+    refusal = None if plugin else checkout_refusal()
+    if refusal: print(f'nothing installed: {refusal}'); return 2
     if dry:
         if os.path.exists(llmshare.MODELS): print(f'would keep the settings: {llmshare.MODELS}')
         else: print(f'would write the settings file {llmshare.MODELS}, fitted to this Mac: {_fitted_words(_fitted())}')
@@ -994,6 +1060,8 @@ def install(wait=90, plugin=False, dry=False, no_claude=False, force=False):
     up = code == 0
     print(f"1. {words}")
     if code == 3: return 3
+    if not plugin and register_checkout():
+        print(f'   installs, uninstall, and releases on this Mac come from {_tilde(os.path.realpath(HOME))} from now on')
     print(f"2. gateway starts at login ({PLIST}): {'listening on ' + llmshare.HUB if up else 'NOT serving the new release: see ' + os.path.join(LOGS, 'gateway.log')}")
     if up and retire_loader(dry=True): print('   ' + retire_loader())
     if plugin:
@@ -1044,6 +1112,8 @@ def install(wait=90, plugin=False, dry=False, no_claude=False, force=False):
 
 def uninstall():
     if sandboxed(): print(f'nothing uninstalled: {sandboxed()}'); return 2
+    refusal = checkout_refusal()
+    if refusal: print(f'nothing uninstalled: {refusal}'); return 2
     if not quiet():
         print(f'gateway busy ({len(llmshare.inflight())} requests in flight for 90 s): nothing uninstalled; retry when idle')
         return 3
@@ -1059,8 +1129,9 @@ def uninstall():
     if os.path.islink(INSTALLED): os.remove(INSTALLED)
     else: shutil.rmtree(INSTALLED, ignore_errors=True)
     for d in ('releases', 'run', 'peer-slots'): shutil.rmtree(os.path.join(llmshare.SHARED, d), ignore_errors=True)
-    try: os.remove(llmshare.LISTING)
-    except OSError: pass
+    for path in (llmshare.LISTING, CHECKOUT):
+        try: os.remove(path)
+        except OSError: pass
     print('1. gateway stopped; it no longer starts at login' + (f' ({n} workers ended)' if n else '') + '; its releases and run state removed')
     _claude('mcp', 'remove', '--scope', 'user', 'local-models')
     print('2. the hub\'s MCP tools are no longer registered')
@@ -2141,6 +2212,38 @@ def release_checkout():
     return branch, head, match[1]
 
 
+def origin_facts():
+    """(branch, versions) as origin reports them in one ls-remote, which changes no local ref: the branch its HEAD
+    names (None if it names none) and X.Y.Z of every vX.Y.Z tag. (None, set()) with no origin; ValueError when origin
+    cannot be read."""
+    if 'origin' not in _git('remote').splitlines(): return None, set()
+    try: r = subprocess.run(['git', '-C', HOME, 'ls-remote', '--symref', 'origin', 'HEAD', 'refs/tags/v*'],
+                            capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired: raise ValueError("origin's tags could not be read within 60 s")
+    if r.returncode: raise ValueError(f"origin's tags could not be read (git ls-remote, exit {r.returncode})")
+    branch, versions = None, set()
+    for line in r.stdout.splitlines():
+        left, _, name = line.partition('\t')
+        if name == 'HEAD' and left.startswith('ref: refs/heads/'): branch = left[len('ref: refs/heads/'):]
+        elif name.startswith('refs/tags/v') and RELEASE_VERSION.fullmatch(name[len('refs/tags/v'):]):
+            versions.add(name[len('refs/tags/v'):])
+    return branch, versions
+
+
+def release_origin(branch, offline=False):
+    """The versions tagged on origin; ValueError unless `branch` is origin's default branch as origin reports it.
+    Offline, origin is not read: the default branch is the local origin/HEAD, else main."""
+    default, versions = (None, set()) if offline else origin_facts()
+    if not default:
+        ref = _git('symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD', check=False)
+        default = ref.split('/', 1)[1] if ref.startswith('origin/') else 'main'
+    if branch != default: raise ValueError(f'releases are made on {default}, not {branch}: check out {default} first')
+    return versions
+
+
+def _vkey(version): return tuple(map(int, version.split('.')))
+
+
 def release_tag(version, head):
     """The exact annotated tag object for this version at head, or None."""
     tag = _git('rev-parse', '-q', '--verify', f'refs/tags/v{version}^{{tag}}', check=False)
@@ -2184,10 +2287,13 @@ def commit_release(a):
     """Stamp and tag committed changes locally. Retrying after a tag failure finishes the same version."""
     try:
         branch, head, current = release_checkout()
+        refusal = checkout_refusal()
+        if refusal: raise ValueError(refusal)
         want = opt(a, '--version')
         tagged = release_tag(current, head)
         if tagged and (want is None or want == current):
             print(f'v{current} is already committed locally at {head[:7]}'); return 0
+        taken = release_origin(branch, offline='--offline' in a)
         pending = (not tagged and _git('log', '-1', '--format=%s', head) == f'Release {current}'
                    and set(_git('diff-tree', '--no-commit-id', '--name-only', '-r', head).splitlines()) == set(STAMPED))
         if pending:
@@ -2199,6 +2305,10 @@ def commit_release(a):
             if not RELEASE_VERSION.fullmatch(want): raise ValueError(f'{want!r} is not a version like 1.2.3')
             if tuple(map(int, want.split('.'))) <= (major, minor, patch): raise ValueError(f'{want} is not above {current}')
         if _git('tag', '--list', f'v{want}'): raise ValueError(f'tag v{want} already exists')
+        if want in taken: raise ValueError(f'v{want} is already tagged on origin: fetch its tag and compare before releasing')
+        top = max(taken, key=_vkey, default=None)
+        if top and _vkey(top) > _vkey(want):
+            raise ValueError(f'origin has v{top}, above v{want}: this checkout is behind origin; fetch and compare first')
         if '--dry' in a:
             print(f'would tag v{want} locally on {branch}' + (' (already stamped)' if pending else ' after stamping the version')); return 0
         lock = os.path.join(HOME, _git('rev-parse', '--git-common-dir'), 'localmodels-release.lock')
@@ -2258,6 +2368,9 @@ def publish(a):
     """Publish the existing local tag and its commit atomically. A retry never creates a release."""
     try:
         branch, head, version = release_checkout()
+        refusal = checkout_refusal()
+        if refusal: raise ValueError(refusal)
+        release_origin(branch)
         want = opt(a, '--version')
         if want is not None and want != version: raise ValueError(f'the requested version differs from the checkout (v{version})')
         tag = release_tag(version, head)
@@ -2298,7 +2411,7 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')),
     'pause': (('--why', '--run-id'), ()), 'resume': (('--run-id',), ()), 'inspect': (('--run-id',), ()),
     'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
-    'commit': (('--version',), ('--dry',)), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
+    'commit': (('--version',), ('--dry', '--offline')), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
 }
 LEAST = {'--hours': 0, '--days': 0, '--wait': 0, '--minutes': 0, '--max-turns': 1, '--parallel': 0, '--context': 1}
 

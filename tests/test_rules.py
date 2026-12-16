@@ -783,6 +783,7 @@ def test_install_dry(box):
     from localmodels import cli, llmshare as L
     real = cli.PLIST, L.MODELS, L.LMS
     cli.PLIST, L.MODELS = os.path.join(box, 'agent.plist'), os.path.join(box, 'settings.json')
+    real_refusal, cli.checkout_refusal = cli.checkout_refusal, (lambda path=None: None)     # the suite may run from any folder
     out = io.StringIO()
     from unittest.mock import patch
     from localmodels import deploy, models
@@ -842,6 +843,139 @@ def test_install_dry(box):
     L.LMS = os.path.join(box, 'no-such-lms')
     t('a missing lms is noticed', cli.lms_found() is False)
     cli.PLIST, L.MODELS, L.LMS = real
+    cli.checkout_refusal = real_refusal
+    if os.path.exists(cli.CHECKOUT): os.remove(cli.CHECKOUT)
+
+
+def test_checkout_guard(box):
+    print("install, uninstall, commit and push run only from the recorded checkout; a release reads origin's tags")
+    import contextlib, io
+    from localmodels import cli, deploy, models, llmshare as L
+    env = dict(GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
+               GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.invalid')
+    saved_env, saved_home = {k: os.environ.get(k) for k in env}, cli.HOME
+    os.environ.update(env)
+    g = lambda cwd, *a: subprocess.run(['git', '-C', cwd, *a], capture_output=True, text=True, check=True).stdout.strip()
+
+    def hub(path):
+        for d in ('localmodels', '.claude-plugin', 'bin'): os.makedirs(os.path.join(path, d))
+        for rel, text in (('localmodels/__init__.py', "VERSION = '1.0.0'\n"), ('.claude-plugin/plugin.json', '{\n  "name": "x",\n  "version": "1.0.0"\n}\n'),
+                          ('bin/localmodels', ''), ('NAME', path + '\n')):
+            with open(os.path.join(path, rel), 'w') as f: f.write(text)
+        g(path, 'init', '-q', '--template=', '-b', 'main'); g(path, 'add', '-A'); g(path, 'commit', '-q', '-m', 'one')
+        return os.path.realpath(path)
+
+    def files(*tops):
+        return sorted((path, os.lstat(path).st_size, os.lstat(path).st_mtime_ns) for top in tops
+                      for folder, dirs, names in os.walk(top) for path in [folder, *(os.path.join(folder, n) for n in names)])
+
+    def said(f, *a, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out): code = f(*a, **kw)
+        return code, out.getvalue()
+
+    try:
+        if os.path.exists(cli.CHECKOUT): os.remove(cli.CHECKOUT)
+        origin = os.path.join(box, 'guard-origin.git'); g(box, 'init', '-q', '--bare', '--template=', '-b', 'main', origin)
+        main = hub(os.path.join(box, 'guard-main'))
+        g(main, 'remote', 'add', 'origin', origin); g(main, 'tag', '-a', 'v1.0.0', '-m', 'Release 1.0.0'); g(main, 'push', '-q', 'origin', 'main', 'v1.0.0')
+        g(main, 'commit', '-q', '--allow-empty', '-m', 'two')
+        t('before any install, a checkout of its own may install and release', cli.checkout_refusal(main) is None, cli.checkout_refusal(main))
+        tree = os.path.join(box, 'guard-tree'); g(main, 'worktree', 'add', '-q', '-b', 'side', tree)
+        t('a linked worktree never may', 'linked worktree' in (cli.checkout_refusal(tree) or ''), cli.checkout_refusal(tree))
+        outer = os.path.join(box, 'guard-outer'); g(box, 'clone', '-q', main, outer); g(box, 'clone', '-q', main, os.path.join(outer, 'inner'))
+        inner = cli.checkout_refusal(os.path.join(outer, 'inner'))
+        t('nor a clone inside another checkout of this repository', 'clone inside another checkout' in (inner or ''), inner)
+        between = hub(os.path.join(outer, 'between')); g(box, 'clone', '-q', main, os.path.join(between, 'deep'))
+        deep = cli.checkout_refusal(os.path.join(between, 'deep'))
+        t('nor one with an unrelated repository between it and that checkout', 'clone inside another checkout' in (deep or ''), deep)
+        other = hub(os.path.join(box, 'guard-other')); g(box, 'clone', '-q', main, os.path.join(other, 'hub'))
+        t("a checkout inside another repository's checkout may (the hub's own place)", cli.checkout_refusal(os.path.join(other, 'hub')) is None)
+        vendored = os.path.join(other, 'vendored'); os.makedirs(os.path.join(vendored, 'bin'))
+        open(os.path.join(vendored, 'bin', 'localmodels'), 'w').close(); g(other, 'add', '-A'); g(other, 'commit', '-q', '-m', 'vendored')
+        t("a hub folder that is part of another repository's own tree may (no clone of the hub there)", cli.checkout_refusal(vendored) is None,
+          cli.checkout_refusal(vendored))
+
+        cli.HOME = main
+        t('an install records its checkout once', cli.register_checkout() and not cli.register_checkout() and cli.registered_checkout() == main)
+        sibling = os.path.join(box, 'guard-sibling'); g(box, 'clone', '-q', main, sibling)
+        refused = cli.checkout_refusal(sibling) or ''
+        t('then any other checkout is refused, with the way to move the hub', main.replace(os.path.expanduser('~'), '~') in refused and 'uninstall there first' in refused, refused)
+        with open(cli.CHECKOUT, 'w') as f: json.dump({'path': os.path.join(box, 'gone')}, f)
+        t('a recorded checkout that no longer holds the hub refuses nothing', cli.checkout_refusal(sibling) is None)
+        cli.register_checkout()
+        variant = os.path.join(os.path.dirname(main), os.path.basename(main).upper())
+        if os.path.exists(variant):
+            t('on a disk that ignores case, the recorded checkout named in other case is still it', cli.checkout_refusal(variant) is None,
+              cli.checkout_refusal(variant))
+
+        cli.HOME = sibling
+        before = files(box, L.SHARED)
+        code, words = said(cli.install, dry=True)
+        t('install --dry from another checkout: refused, exit 2', code == 2 and 'nothing installed' in words, words)
+        with patch.object(cli, 'sandboxed', return_value=None), patch.object(cli, 'LOGS', os.path.join(box, 'guard-logs')):
+            code, words = said(cli.install)
+        t('install from another checkout: refused, exit 2, nothing written in the state folder or anywhere here',
+          code == 2 and 'nothing installed' in words and files(box, L.SHARED) == before, words)
+        with patch.object(cli, 'sandboxed', return_value=None):
+            code, words = said(cli.uninstall)
+        t('uninstall from another checkout: refused, nothing removed', code == 2 and 'nothing uninstalled' in words
+          and files(box, L.SHARED) == before, words)
+        real = cli.PLIST, L.MODELS
+        cli.PLIST, L.MODELS = os.path.join(box, 'guard-agent.plist'), os.path.join(box, 'guard-settings.json')
+        try:
+            with patch.object(cli, 'sandboxed', return_value=None), patch.object(cli, 'LOGS', box), patch.object(cli, '_loaded', return_value=False), \
+                 patch.object(cli, '_fitted', return_value=models.first_settings([dict(type='embedding', modelKey='embedding/one')], 32)), \
+                 patch.object(deploy, 'install_gateway', return_value=(3, 'sandbox stop')) as start:
+                code, words = said(cli.install, plugin=True)
+        finally: cli.PLIST, L.MODELS = real
+        t('a plugin install is not refused and records nothing (Claude Code keeps the plugin where it will)',
+          start.called and code == 3 and cli.registered_checkout() == main, (code, words[-200:]))
+        os.remove(cli.CHECKOUT)
+        cli.PLIST, L.MODELS = os.path.join(box, 'guard-agent.plist'), os.path.join(box, 'guard-settings.json')
+        try:
+            with patch.object(cli, 'sandboxed', return_value=None), patch.object(cli, 'LOGS', box), patch.object(cli, '_loaded', return_value=False), \
+                 patch.object(cli, '_fitted', return_value=models.first_settings([dict(type='embedding', modelKey='embedding/one')], 32)), \
+                 patch.object(deploy, 'install_gateway', return_value=(3, 'another install is in progress')) as start:
+                code, words = said(cli.install)
+        finally: cli.PLIST, L.MODELS = real
+        t('a first install whose deploy is refused (busy) records no checkout', start.called and code == 3 and cli.registered_checkout() is None,
+          (code, words[-200:]))
+        with open(cli.CHECKOUT, 'w') as f: json.dump({'path': main}, f)
+        code, words = said(cli.publish, [])
+        t('push from another checkout: refused', code == 1 and 'nothing published' in words and 'runs the hub from' in words, words)
+
+        cli.HOME = main
+        g(main, 'checkout', '-q', '-b', 'feature')
+        code, words = said(cli.commit_release, [])
+        t('a release off the default branch: refused', code == 2 and 'releases are made on main, not feature' in words, words)
+        g(main, 'checkout', '-q', 'main')
+        g(origin, 'branch', 'trunk', 'main'); g(origin, 'symbolic-ref', 'HEAD', 'refs/heads/trunk')
+        code, words = said(cli.commit_release, ['--dry'])
+        t("the default branch is origin's own, not a local guess", code == 2 and 'releases are made on trunk, not main' in words, words)
+        g(origin, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        elsewhere = os.path.join(box, 'guard-elsewhere'); g(box, 'clone', '-q', origin, elsewhere)
+        g(elsewhere, 'tag', '-a', 'v1.0.5', '-m', 'Release 1.0.5'); g(elsewhere, 'push', '-q', 'origin', 'v1.0.5')
+        code, words = said(cli.commit_release, ['--dry'])
+        t('a version below one tagged on origin: refused', code == 2 and 'origin has v1.0.5, above v1.0.1' in words, words)
+        code, words = said(cli.commit_release, ['--version', '1.0.5'])
+        t('a version already tagged on origin: refused, nothing stamped', code == 2 and 'already tagged on origin' in words
+          and g(main, 'tag', '--list', 'v1.0.5') == '' and g(main, 'log', '-1', '--format=%s') == 'two', words)
+        g(main, 'remote', 'set-url', 'origin', os.path.join(box, 'no-such-origin.git'))
+        code, words = said(cli.commit_release, ['--version', '1.0.6'])
+        t("origin's tags unreadable: refused", code == 2 and 'could not be read' in words, words)
+        code, words = said(cli.commit_release, ['--version', '1.0.6', '--offline', '--dry'])
+        t('--offline: not read, so not refused', code == 0 and 'would tag v1.0.6' in words, words)
+        g(main, 'remote', 'set-url', 'origin', origin)
+        code, words = said(cli.commit_release, ['--version', '1.0.6'])
+        t('a free version above every tag on origin: stamped and tagged locally, origin untouched',
+          code == 0 and g(main, 'tag', '--list', 'v1.0.6') == 'v1.0.6' and 'v1.0.6' not in g(main, 'ls-remote', '--tags', 'origin'), words)
+    finally:
+        cli.HOME = saved_home
+        for k, v in saved_env.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+        if os.path.exists(cli.CHECKOUT): os.remove(cli.CHECKOUT)
 
 
 def test_first_settings():
@@ -1519,15 +1653,16 @@ def test_release_commands(repo, origin, words):
     base, stamped = git(origin, 'rev-parse', 'main'), git(repo, 'rev-parse', 'HEAD')
     git(repo, 'remote', 'set-url', 'origin', origin + '-offline')
     with patch.object(cli, 'HOME', repo), patch.object(cli, 'PRIVATE_WORDS', words):
-        t('commit finishes an interrupted local tag without a second bump', run('commit') == 0
+        t("with origin's tags unreadable, commit refuses and tags nothing", run('commit') != 0 and not git(repo, 'tag', '-l', 'v1.0.1'))
+        t('commit --offline finishes an interrupted local tag without a second bump', run('commit', '--offline') == 0
           and git(repo, 'rev-parse', 'v1.0.1^{commit}') == stamped and git(repo, 'rev-parse', 'HEAD') == stamped)
         git(repo, 'commit', '--allow-empty', '-qm', 'Next change')
         change = git(repo, 'rev-parse', 'HEAD')
-        t('commit --dry previews without stamping', run('commit', '--dry') == 0 and git(repo, 'rev-parse', 'HEAD') == change)
-        t('commit refuses lower, unchanged, or nonnumeric versions', all(run('commit', '--version', v) for v in ('0.9.9', '1.0.1', '1.0', '1.0.1-2')))
+        t('commit --dry previews without stamping', run('commit', '--dry', '--offline') == 0 and git(repo, 'rev-parse', 'HEAD') == change)
+        t('commit refuses lower, unchanged, or nonnumeric versions', all(run('commit', '--offline', '--version', v) for v in ('0.9.9', '1.0.1', '1.0', '1.0.1-2')))
         git(repo, 'tag', '-a', 'v1.0.4', '-m', 'Reserved version')
-        t('an existing local tag cannot be reused', run('commit', '--version', '1.0.4') != 0)
-        t('commit stamps and tags locally with origin unreachable', run('commit') == 0)
+        t('an existing local tag cannot be reused', run('commit', '--offline', '--version', '1.0.4') != 0)
+        t('commit --offline stamps and tags locally with origin unreachable', run('commit', '--offline') == 0)
         release = git(repo, 'rev-parse', 'HEAD')
         tag = git(repo, 'rev-parse', 'refs/tags/v1.0.2')
         t('one patch increment in both files; annotated tag at HEAD and remote unchanged',
@@ -1554,7 +1689,8 @@ def test_release_commands(repo, origin, words):
             git(repo, 'commit', '--allow-empty', '-qm', 'Another change')
             t('push refuses untagged changes at HEAD', run('push') != 0 and git(origin, 'rev-parse', 'main') == release)
             git(origin, 'update-ref', 'refs/tags/v1.0.3', base)
-            t('a conflicting remote tag leaves the remote branch intact', run('commit') == 0 and run('push') != 0
+            t('commit refuses a version origin has already tagged', run('commit') != 0 and not git(repo, 'tag', '-l', 'v1.0.3'))
+            t('a conflicting remote tag leaves the remote branch intact', run('commit', '--offline') == 0 and run('push') != 0
               and git(origin, 'rev-parse', 'main') == release and git(origin, 'rev-parse', 'v1.0.3') == base)
             # Advance origin/main separately; a rejected branch must not publish its accompanying tag either.
             foreign = git(repo, 'commit-tree', release + '^{tree}', '-p', release, '-m', 'Other checkout')
@@ -2522,6 +2658,7 @@ def main():
         test_write_problem(box)
         test_cli_args()
         test_install_dry(box)
+        test_checkout_guard(box)
         test_first_settings()
         test_runs()
         test_maintenance(box)
