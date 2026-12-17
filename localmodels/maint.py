@@ -35,6 +35,8 @@ from . import llmshare
 FILE = OFF = SWITCHING = USING = None                    # maintenance.json, off.json, switching.json, using.json in the shared state (_state_paths)
 SHOWN_FOR = 120                                          # seconds a switch-on's or a model switch's outcome shows after it ends
 FAILED_FOR = 1800                                        # ... and a failed model switch, unless a later one replaces it
+BEAT = 60                                                # seconds between a model switch's reports while it runs (models.switch_to)
+BEAT_STALE = 600                                         # seconds without a report after which a model switch counts as ended
 
 
 @llmshare.on_state
@@ -128,10 +130,14 @@ def on_done(ok, words=''):
         if rec: _write(dict(rec, done=time.time(), ok=bool(ok), words=str(words)[:300]), SWITCHING, locked=True)
 
 
+def _num(x): return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def _switching_raw(path=None):
     try: rec = json.load(open(path or SWITCHING))
     except (OSError, ValueError): return None
-    return rec if isinstance(rec, dict) and rec.get('at') else None
+    good = isinstance(rec, dict) and _num(rec.get('at')) and rec['at'] > 0 and (rec.get('done') is None or _num(rec['done']))
+    return rec if good else None
 
 
 def switching(now=None):
@@ -145,28 +151,103 @@ def _progress(rec, now, failed_for):
     if not rec: return None
     if rec.get('done'): return dict(rec, phase='done') if now - rec['done'] < (SHOWN_FOR if rec.get('ok') else failed_for) else None
     try: os.kill(int(rec.get('pid') or 0), 0); alive = bool(rec.get('pid'))
-    except (OSError, ValueError): alive = False
-    return dict(rec, phase='loading') if alive and now - rec['at'] < 1800 else None
+    except (OSError, ValueError, TypeError, OverflowError): alive = False
+    fresh = now - rec['beat'] < BEAT_STALE if _num(rec.get('beat')) else now - rec['at'] < 1800   # a record that reports in lasts while it does
+    return dict(rec, phase='loading') if alive and fresh else None
 
 
-def use_started(model, serve=True):
-    """Reserve the one model switch that may run at a time (models.switch_to). -> False while another is under way."""
+ANY = object()                                           # use_started's `seen` when the caller read no record first
+
+
+def _use_raw():
+    rec = _switching_raw(USING)
+    return rec if rec and isinstance(rec.get('model'), str) and rec['model'] else None
+
+
+def stamp(rec):
+    """What tells a switch's record from any other, and from the same switch once it has ended: [at, done], or None."""
+    return [rec['at'], rec.get('done')] if rec else None
+
+
+def running(rec, now=None):
+    """Whether the switch this record (last_use) describes is still under way."""
+    cur = _progress(rec, now or time.time(), FAILED_FOR)
+    return bool(cur and cur['phase'] == 'loading')
+
+
+def use_started(model, serve=True, by=None, seen=ANY):
+    """Reserve the one model switch that may run at a time (models.switch_to). by: what made it, when not a person (the
+    switch requests' own switches say 'switch requests'). seen: the stamp of the record last_use() gave the caller (None
+    for none); the reservation is refused if the record changed since: another switch began or one under way ended.
+    -> the reservation's time (its `at`, for use_beat and use_done), or False while another is under way."""
     with llmshare.flocked(USING + '.lock'):
-        cur = using()
+        prev = _use_raw()
+        if seen is not ANY and stamp(prev) != seen: return False
+        cur = _progress(prev, time.time(), FAILED_FOR)
         if cur and cur['phase'] == 'loading': return False
-        _write(dict(v=1, at=time.time(), pid=os.getpid(), model=model, serve=bool(serve), done=None, ok=None, words=''), USING, locked=True)
-        return True
+        at = time.time()
+        _write(dict(v=1, at=at, beat=at, pid=os.getpid(), model=model, serve=bool(serve), by=by, done=None, ok=None, words='',
+                    hand=hand(prev)), USING, locked=True)
+        return at
 
 
-def use_done(ok, words=''):
+def holds(at):
+    """Whether the switch reserved at `at` still holds the reservation: no later switch was reserved and it has not ended.
+    A switch checks it under the swap lock before it changes anything, so one held up past BEAT_STALE, whose reservation a
+    later switch took, changes nothing."""
+    rec = _use_raw()
+    return bool(rec) and rec.get('at') == at and not rec.get('done')
+
+
+def use_beat(at):
+    """The switch reserved at `at` is still running: its record says so (beat), so it counts as under way however long
+    its loads take, and as ended BEAT_STALE seconds after its process stops reporting."""
     with llmshare.flocked(USING + '.lock'):
-        rec = _switching_raw(USING)
-        if rec: _write(dict(rec, done=time.time(), ok=bool(ok), words=str(words)[:400]), USING, locked=True)
+        rec = _use_raw()
+        if rec and rec.get('at') == at and not rec.get('done'): _write(dict(rec, beat=time.time()), USING, locked=True)
+
+
+def hand(rec):
+    """The person's switch that holds the switch requests (demand.py), as a switch's record carries it: {model, at}, or
+    None. A person's switch for serving that succeeds sets it, any other switch that succeeds clears it, and one that
+    fails or is refused keeps the one before it (a record from before `hand` was kept counts as its own)."""
+    if not isinstance(rec, dict): return None
+    if 'hand' in rec: h = rec['hand']
+    else: h = dict(model=rec.get('model'), at=rec.get('at')) if not rec.get('by') and rec.get('done') and rec.get('ok') and rec.get('serve') else None
+    return dict(model=h['model'], at=h['at']) if isinstance(h, dict) and isinstance(h.get('model'), str) and _num(h.get('at')) else None
+
+
+def last_use():
+    """The latest model switch's record, however old: {at, pid, model, serve, by, done, ok, words, hand}, or None."""
+    return _use_raw()
+
+
+def use_withdrawn(at, before):
+    """The switch reserved at `at` was refused before it changed anything: the record goes back to `before` (the one
+    last_use() gave before it), so the screens show no failure for a switch that never happened."""
+    with llmshare.flocked(USING + '.lock'):
+        rec = _use_raw()
+        if not rec or rec.get('at') != at: return
+        if before: _write(before, USING, locked=True)
+        else:
+            try: os.remove(USING)
+            except OSError: pass
+
+
+def use_done(ok, words='', at=None):
+    """The switch under way ended. words: what it did, a project in them marked (llmshare.mark). at: its reservation (from
+    use_started), whose record alone it ends: never one reserved after it."""
+    with llmshare.flocked(USING + '.lock'):
+        rec = _use_raw()
+        if not rec or (at is not None and rec.get('at') != at): return
+        h = (dict(model=rec.get('model'), at=rec['at']) if rec.get('serve') and not rec.get('by') else None) if ok else hand(rec)
+        _write(dict(rec, done=time.time(), ok=bool(ok), words=llmshare.tidy(words, 400), hand=h), USING, locked=True)
 
 
 def using(now=None):
-    """The model switch the screens show: {at, model, serve, done, ok, words, phase}, with switching()'s phases, or None."""
-    return _progress(_switching_raw(USING), now or time.time(), FAILED_FOR)
+    """The model switch the screens show: {at, model, serve, done, ok, words, phase}, with switching()'s phases, or None.
+    A project in the words is marked: each screen names it (llmshare.shown)."""
+    return _progress(_use_raw(), now or time.time(), FAILED_FOR)
 
 
 def _raw():

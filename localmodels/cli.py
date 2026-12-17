@@ -1,8 +1,9 @@
 """cli - `localmodels`: every hub job as one command that prints a short summary.
 
-  localmodels                    status: gateway, LM Studio instances, peers, clients, admission queue; with peers, whether
-                                 routing has shifted to them (this Mac's CPU at or above 90% busy for 5 s: peers' free
-                                 slots first for every kind until below 75% for 5 s; models.json "cpu_routing")
+  localmodels                    status: gateway, LM Studio instances, peers, clients, admission queue, switch requests;
+                                 with peers, whether routing has shifted to them (this Mac's CPU at or above 90% busy
+                                 for 5 s: peers' free slots first for every kind until below 75% for 5 s; models.json
+                                 "cpu_routing")
   localmodels open               the dashboard in the browser (http://localhost:1235)
   localmodels dash               the live console in a terminal (--once, --json)
   localmodels log [--hours 24]   request log by project: count, tokens, active and queued time
@@ -282,6 +283,10 @@ def status():
         hw = heavy.words()
         if hw: print(hw)
     except Exception as e: print(f'  (could not read the heavy-run queue: {e})')   # not recorded: shown to the person running the command
+    try:
+        from . import demand
+        for line in demand.lines(): print('  ' + line)
+    except Exception as e: print(f'  (could not read the switch requests: {e})')   # not recorded: shown to the person running the command
     print('clients:' if users else 'clients: none')
     for r in users:
         b = r.get('batch') or {}

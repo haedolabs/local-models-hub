@@ -21,7 +21,7 @@ shows the projects it keeps by their names (the demo's and local-models by defau
 private; no session title shows anywhere; error details are left out. For pictures of the dashboard that
 show the hub at work and nothing personal.
 """
-import json, os, time
+import json, os, threading, time
 
 from . import llmshare, runs
 
@@ -36,25 +36,40 @@ def _state_paths(root):
 
 _cache = {'mtime': None, 'data': {}}
 _present = {'checked': 0.0, 'mtime': None, 'data': None}
+_present_lock = threading.Lock()                         # one look at a time: a slower one never puts back what it read over a newer one
 OTHER = 'other'                                          # what a project not kept is called in screenshot mode
 
 
 def _present_file(): return os.path.join(os.path.dirname(FILE), 'present.json')
 
 
-def presenting():
-    """Screenshot mode while it is on: {until, keep: [project names shown as they are]}, else None (looked at once a second)."""
-    now = time.time()
-    if now - _present['checked'] >= 1:
-        _present['checked'] = now
+def _look():
+    """Look at the screenshot-mode file now. -> {mtime, data}, as this one look saw them."""
+    with _present_lock:
+        _present['checked'] = time.time()
         try: m = os.path.getmtime(_present_file())
         except OSError: m = None
         if m != _present['mtime']:
             try: d = json.load(open(_present_file())) if m else None
             except (OSError, ValueError): d = None
             _present.update(mtime=m, data=d if isinstance(d, dict) else None)
-    d = _present['data']
+        return dict(mtime=_present['mtime'], data=_present['data'])
+
+
+def presenting(fresh=False):
+    """Screenshot mode while it is on: {until, keep: [project names shown as they are]}, else None (looked at once a second;
+    fresh=True: now)."""
+    now = time.time()
+    d = (_look() if fresh or now - _present['checked'] >= 1 else _present)['data']
     return d if d and float(d.get('until') or 0) > now else None
+
+
+def screen_key():
+    """Screenshot mode as the screens show it, looked at now, as a key for the views cached for them: it changes with every
+    write of the file, since another process can turn the mode on, or change the projects it names, at any moment."""
+    seen = _look()
+    d = seen['data']
+    return json.dumps([seen['mtime'], d], sort_keys=True) if d and float(d.get('until') or 0) > time.time() else 'off'
 
 
 def set_present(minutes, keep):

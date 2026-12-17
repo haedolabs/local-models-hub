@@ -45,7 +45,7 @@ only requests with the shared token, and only a model's work, the model listing 
 """
 import fcntl, http.client, http.server, itertools, json, os, re, resource, select, socket, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 
-from . import HOME, VERSION, admission, affinity, batches, claims, crashes, dash, errors, icon, llmshare, maint, names, ownership, peers, recycle, routing, runs, web, whois
+from . import HOME, VERSION, admission, affinity, batches, claims, crashes, dash, demand, errors, icon, llmshare, maint, names, ownership, peers, recycle, routing, runs, web, whois
 
 llmshare.REMOTE = peers.LINK                            # slots on peers' copies are counted by this process's link
 PORT = llmshare.HUB_PORT
@@ -851,6 +851,15 @@ class Door(http.server.BaseHTTPRequestHandler):
             if flag in options and not isinstance(options[flag], bool): raise InputError(400, f'{flag} must be a JSON boolean')
         return options
 
+    def _switch_request(self):
+        try: j = json.loads(self._body() or b'{}')
+        except (ValueError, RecursionError): j = None
+        if not isinstance(j, dict): return self._send(400, dict(ok=False, error='a switch request is a JSON object'))
+        host = self.client_address[0]
+        pid = whois.peer_pid(self.client_address[1], PORT, '[::1]' if ':' in host else '127.0.0.1') or 0
+        project = self.headers.get('X-Project') or (whois.identity(pid) if pid else {}).get('project')
+        return self._send(*demand.put(project, j.get('model'), j.get('queued'), j.get('why', ''), j.get('context'), j.get('parallel'), j.get('id'), pid))
+
     def _switch_on_now(self):
         if not maint.switched_off(): return self._send(200, dict(ok=True, note='not switched off', maintenance=maint.view()))
         _in_background('switch-on', _switch_on)
@@ -1623,10 +1632,13 @@ class Door(http.server.BaseHTTPRequestHandler):
                 model, serve = j.get('model'), j.get('serve', True)
                 if not isinstance(model, str) or not model.strip(): return self._send(400, dict(error='model must be a nonempty id'))
                 code, out = models.switch_check(model, j.get('context'), j.get('parallel'), serve)
-                if code != 200: return self._send(code, out)
-                if not maint.use_started(model, serve): return self._send(409, dict(ok=False, error='another model switch is under way'))
-                _in_background('model-switch', models.switch_to, out['key'], model, out['context'], out['parallel'], serve)
+                if code != 200: return self._send(code, dict(out, error=llmshare.shown(out.get('error'), names.project)))
+                at = maint.use_started(model, serve)
+                if not at: return self._send(409, dict(ok=False, error='another model switch is under way'))
+                _in_background('model-switch', lambda: models.switch_to(out['key'], model, out['context'], out['parallel'], serve, at=at))
                 return self._send(202, dict(out, serve=serve))
+            if route == '/hub/switch-requests' and method == 'GET': return self._send(200, demand.api(self.headers.get('X-Project')))
+            if route == '/hub/switch-requests' and method == 'POST': return self._switch_request()   # a program's queued work asks for a model
             if route in ('/hub/link/off', '/hub/link/on') and method == 'POST':      # a peer's local models off or on (localmodels peer off|on)
                 j = self._switch_options()
                 if not isinstance(j.get('peer'), str) or not j['peer'].strip(): return self._send(400, dict(error='peer must be a nonempty name'))
@@ -1747,7 +1759,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 history = grouped
             return self._send(200, dict(inflight=flying, leases=leases, loaded=llmshare.loaded(), batches=batches.overview(),
                                         last_hour=history, waiting=llmshare.waiting()))
-        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/efficiency, POST /hub/profile, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/claims, /hub/extensions, /hub/models, POST /hub/runs, POST /hub/use, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
+        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/efficiency, POST /hub/profile, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/claims, /hub/extensions, /hub/models, /hub/switch-requests, POST /hub/runs, POST /hub/use, POST /hub/switch-requests, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -1930,8 +1942,8 @@ def awake(caf, idle_since):
 
 def keeper(stop=None):
     """The instance-manager role's loop, in one gateway on this Mac: keep a family's copies loaded whenever its first copy
-    is, load a crashed model again and recycle copies due (models.keep), at once, every 20 s, and when a request through
-    any gateway fails (crashes.nudge). Keep-awake is make-before-break: this holder starts its own caffeinate first, and
+    is, load a crashed model again and recycle copies due (models.keep), then serve the switch requests (demand.step), at
+    once, every 20 s, and when a request through any gateway fails or a switch request comes (crashes.nudge). Keep-awake is make-before-break: this holder starts its own caffeinate first, and
     never ends one when it gives the role up (that one ends with its process). stop: it returns between two passes, never
     inside one (a pass may hold the swap lock through a load)."""
     from . import models
@@ -1944,6 +1956,10 @@ def keeper(stop=None):
             if did and did != last: print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {'; '.join(did)}", flush=True)
             last = did or last
         except Exception as e: errors.record('instance manager', e)
+        try:
+            did = demand.step()
+            if did: print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {'; '.join(did)}", flush=True)
+        except Exception as e: errors.record('switch requests', e)
         try: caf, idle_since = awake(caf, idle_since)
         except Exception as e: errors.record('keep-awake (caffeinate)', e)
         if crashes.wait_nudge(20, stop) and not (stop is not None and stop.is_set()):

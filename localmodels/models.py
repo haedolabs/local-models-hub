@@ -40,7 +40,7 @@ at start, after a crash, or a missing replica, it waits only for the GPU's wired
 left down before a reboot (or before its load settings changed) does not wait for the hourly retry: it is reset and
 loaded at once (crashes.reset_changed), with its settings as they are now.
 """
-import json, os, re, subprocess, sys, time, urllib.error, urllib.request
+import http.client, json, os, re, subprocess, sys, threading, time, urllib.error, urllib.request
 
 from . import crashes, errors, llmshare, maint, peers, recycle, watchdog
 
@@ -360,7 +360,7 @@ def unload(ident):
         if isinstance(getattr(e, 'reason', None), ConnectionRefusedError):
             return _lms('unload', ident, timeout=120)                  # the connection was refused: no request reached the server
         return False, f'{ident}: unload outcome is unknown ({e}); not retrying an ambiguous mutation'
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         return False, f'{ident}: unload outcome is unknown ({type(e).__name__}: {e}); not retrying an ambiguous mutation'
 
 
@@ -671,12 +671,15 @@ def _peer_words():
     return ''
 
 
-def switch_off(force=False, why='', peers_only=False):
+def switch_off(force=False, why='', peers_only=False, hold=None):
     """Switch the local models off (POST /hub/off, localmodels off): refused (409) while a run holds a lease on a loaded
     model, unless forced. peers_only (localmodels off --peers): the gateway keeps admitting requests and sends them to its
     peers, so no run loses its model and nothing is refused for a lease; this Mac's instances are unloaded once the requests
-    in flight on them finish. Already off: the mode changes when it differs. -> (HTTP code, body)."""
+    in flight on them finish. Already off: the mode changes when it differs. hold: what refuses it, asked once the
+    switch-on lock is held (-> words, or None). -> (HTTP code, body)."""
     with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')):
+        held = hold() if hold else None
+        if held: return 409, dict(ok=False, error=held)
         return _switch_off(force, why, peers_only)
 
 
@@ -752,10 +755,13 @@ def _unload_off(off):
     return did
 
 
-def switch_on():
+def switch_on(hold=None):
     """One cross-process restore at a time. Keep the off record until every first copy loads, so failure stays fail-closed
-    and a later `localmodels on` can retry; clear it only after a successful restore."""
+    and a later `localmodels on` can retry; clear it only after a successful restore. hold: what refuses it, asked once
+    its lock is held (-> words, or None)."""
     with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')):
+        held = hold() if hold else None
+        if held: return [f'not switched on: {held}']
         rec = maint.switched_off()
         if not rec: return ['the local models were not switched off']
         with llmshare.swapping(wait=120) as got:             # an unload under way finishes first; then no pass reads the record
@@ -864,8 +870,11 @@ def plan(ident, context=None, parallel=None, rows=None):
     return want, drop
 
 
-def use(key, ident=None, context=None, parallel=None, dry=False, wait=120):
-    """Swap to one model, with all its copies when it is a family; `wait` seconds for another swap to end.
+def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, project=None, hold=None):
+    """Swap to one model, with all its copies when it is a family; `wait` seconds for another swap to end. project: how a
+    run that refuses the swap names its project (llmshare.swap_blockers). hold: what refuses it, asked under the swap lock
+    just before the first change (an unload, a load, or starting LM Studio's server), or at a failure before it (-> words,
+    or None), for a condition that may change while it waits.
     -> (0 done / 3 refused / 1 failed, words)."""
     ident = ident or key
     if not (_ok_id(key) and _ok_id(ident)): return 1, f'{key!r} is not a model key'
@@ -877,7 +886,7 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120):
         rows = llmshare.loaded(fresh=True, force=True)
         if not llmshare.read_ok(): return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
         want, drop = plan(ident, context, parallel, rows)
-        with llmshare.swap_guard(drop, loading=want) as why:
+        with llmshare.swap_guard(drop, loading=want, project=project) as why:
             if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done.'
             stalled = set(crashes._read(fresh=True).get('stalled') or {})
             blocked = stalled.intersection(want + drop, (r['id'] for r in rows))
@@ -887,25 +896,50 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120):
                 add = [c for c in want if c not in have or c in drop]
                 return 0, f"would unload {', '.join(drop) or 'nothing'}; would load {', '.join(add) or 'nothing'}"
             remaining = sorted(drop, key=lambda i: llmshare.family(i) == i)   # :N before a bare key
+            left = list(rows)                                         # the unloads in order, before any is made
+            for i in remaining:
+                older = recycle.oldest_first(left, i)
+                if older: return 3, f'cannot unload {i}: LM Studio would unload {older}'
+                left = [r for r in left if r['id'] != i]
+            asked = False
+
+            def refused():
+                """What holds the swap back, asked once: just before its first change, while nothing has changed."""
+                nonlocal asked
+                if asked or not hold: return None
+                asked = True
+                return hold()
+
+            def failed(words):
+                """A failure before the first change changed nothing: refused instead when the hold refuses it now (maintenance
+                can be what took LM Studio down)."""
+                why = refused()
+                return (3, why) if why else (1, words)
             for _ in range(2):
                 for i in remaining:
                     rows = llmshare.loaded(fresh=True, force=True)
-                    if not llmshare.read_ok(): return 1, 'could not verify the loaded instances before unload'
+                    if not llmshare.read_ok(): return failed('could not verify the loaded instances before unload')
                     if not any(r['id'] == i for r in rows): continue
                     older = recycle.oldest_first(rows, i)
-                    if older: return 3, f'cannot unload {i}: LM Studio would unload {older}'
+                    if older: return failed(f'cannot unload {i}: LM Studio would unload {older}')
+                    why = refused()
+                    if why: return 3, why
                     unload(i)
                 now = _listed()
-                if now is None: return 1, 'could not verify the loaded instances after unload'
+                if now is None: return failed('could not verify the loaded instances after unload')
                 gone = [i for i in remaining if i not in now]
                 if gone: crashes.unloaded_now(gone)
                 remaining = [i for i in remaining if i in now]
                 if not remaining: break
-            if remaining: return 1, f"could not unload {', '.join(remaining)}: still listed"
+            if remaining: return failed(f"could not unload {', '.join(remaining)}: still listed")   # none unloaded when the listings disagree
             for c in want:
                 if c in now: continue
+                why = refused()
+                if why: return 3, why
                 ok, out = load(key, c, context, parallel)
                 if not ok: return 1, f'could not load {c}: {out[-300:]}'
+            why = refused()                                       # with nothing to unload or load, before the server is started
+            if why: return 3, why
             if not ensure_server(): return 1, 'LM Studio server unavailable after swap'
             final = _listed()
             if final is None: return 1, 'could not verify the loaded instances after swap'
@@ -913,9 +947,10 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120):
             if missing: return 1, f"not loaded after swap: {', '.join(sorted(missing))}"
             if kept: return 1, f"still loaded after swap: {', '.join(sorted(kept))}"
             llmshare.loaded(fresh=True, force=True)               # publish the new listing before admissions resume
-            if not crashes.swapped(ident, want): return 3, 'a requested instance stalled during the swap; awaiting recovery'
+            stalled = [] if crashes.swapped(ident, want) else sorted(set(want) & set(crashes._read(fresh=True).get('stalled') or {}))
     n = len(want)
-    return 0, f"{ident} loaded" + (f" as {n} replicas" + (f", {n * parallel} slots" if parallel else '') if n > 1 else '')
+    words = f"{ident} loaded" + (f" as {n} replicas" + (f", {n * parallel} slots" if parallel else '') if n > 1 else '')
+    return 0, words + (f"; {', '.join(stalled)} stalled as it loaded and is reloaded by the instance manager" if stalled else '')
 
 
 # ---------------------------------------------------------------- the dashboard's model switch (GET /hub/models, POST /hub/use)
@@ -987,13 +1022,11 @@ def catalog():
     return out
 
 
-def switch_check(ident, context=None, parallel=None, serve=True):
-    """Whether a switch to this model may start, before anything is unloaded. A run using the models here refuses it, except
-    for manual use with peers: its requests move there (switch_to). -> (HTTP code, body)."""
+def switch_options(ident, context=None, parallel=None):
+    """A switch to this model as the catalog offers it, with the options asked for checked against it: -> (200, {ok, id,
+    key, context, parallel, current, peers}), current when it is loaded with those options and nothing else would be
+    unloaded, or (HTTP code, {ok: False, error}). Nothing is unloaded, and nothing is asked of a run (switch_check asks that)."""
     no = lambda code, words: (code, dict(ok=False, error=words))
-    m, off = maint.on(), maint.switched_off()
-    if m and not off: return no(409, 'in maintenance: end it first (localmodels maintenance off)')
-    if off and not off.get('unloaded'): return no(409, 'switching off: the instances here are still being unloaded')
     have = catalog()
     if have.get('error'): return no(503, have['error'])
     row = next((r for r in have['models'] if r['id'] == ident), None)
@@ -1003,16 +1036,31 @@ def switch_check(ident, context=None, parallel=None, serve=True):
         if value is None: continue
         if type(value) is not int or not 1 <= value <= most: return no(400, f'{name} must be an integer from 1 to {most}')
         if row['configured'] and value != row[name]: return no(400, f"{name} is {row[name]} in models.json for this family")
-    if serve or off or not have['peers']:
-        code, words = use(row['key'], ident, context or row['context'], parallel or row['parallel'], dry=True, wait=0)
+    context, parallel = context or row['context'], parallel or row['parallel']
+    return 200, dict(ok=True, id=ident, key=row['key'], context=context, parallel=parallel, peers=have['peers'],
+                     current=row['current'] and (context, parallel) == (row['context'], row['parallel']))
+
+
+def switch_check(ident, context=None, parallel=None, serve=True):
+    """Whether a switch to this model may start, before anything is unloaded. A run using the models here refuses it, except
+    for manual use with peers: its requests move there (switch_to). -> (HTTP code, body); a project named in the body's
+    error is marked (llmshare.mark)."""
+    no = lambda code, words: (code, dict(ok=False, error=words))
+    m, off = maint.on(), maint.switched_off()
+    if m and not off: return no(409, 'in maintenance: end it first (localmodels maintenance off)')
+    if off and not off.get('unloaded'): return no(409, 'switching off: the instances here are still being unloaded')
+    code, out = switch_options(ident, context, parallel)
+    if code != 200: return code, out
+    if serve or off or not out['peers']:
+        code, words = use(out['key'], ident, out['context'], out['parallel'], dry=True, wait=0, project=llmshare.mark)
         if code: return no(409, words)
-    return 200, dict(ok=True, id=ident, key=row['key'], context=context or row['context'], parallel=parallel or row['parallel'])
+    return 200, dict(ok=True, id=ident, key=out['key'], context=out['context'], parallel=out['parallel'])
 
 
-def _drain_to_peers():
+def _drain_to_peers(hold=None):
     """This Mac's local models switched off to peers only, and its instances unloaded once the requests on them finish.
-    -> why it did not happen, or None."""
-    code, body = switch_off(peers_only=True, why='model switch')
+    hold: as switch_off's. -> why it did not happen, or None."""
+    code, body = switch_off(peers_only=True, why='model switch', hold=hold)
     if code != 200: return body.get('error') or 'the local models could not be switched off'
     end = time.time() + DRAIN_WAIT
     while time.time() < end:
@@ -1024,38 +1072,72 @@ def _drain_to_peers():
     return f'requests were still in flight on this Mac after {DRAIN_WAIT // 60} min'
 
 
-def switch_to(key, ident, context=None, parallel=None, serve=True):
+def switch_to(key, ident, context=None, parallel=None, serve=True, auto=False, restore=None, at=None):
     """Switch to one model and record the outcome (maint.use_done). serve: projects reach it through the gateway, and local
     models that were off are turned on once it is loaded. Otherwise it is for manual use: the local models are off with it
     loaded, and requests go to the peers, if there are any; the requests in flight here finish first. A switch that fails
-    while on loads the earlier families again; one that fails while off leaves them off."""
-    ok, words, drained = False, '', False
+    while on loads the earlier families again, or runs `restore` (-> words) in their place, before the outcome is recorded;
+    one that fails while off leaves them off. auto: a switch the hub makes on its own (demand.py), refused if the local
+    models were switched off or maintenance began since it was decided, up to its first unload or load. at: its
+    reservation (maint.use_started); given, the switch changes nothing (refused) once a later switch has taken it, which
+    it can only do after this one stopped reporting for maint.BEAT_STALE seconds. Without it, the switch recorded now.
+    While the switch runs it reports in every maint.BEAT seconds, so its record counts as under way however long its
+    loads take. -> (0 switched / 3 refused, nothing changed / 1 failed, words), as use() says."""
+    lost = (lambda: not maint.holds(at)) if at is not None else (lambda: False)
+    at = at if at is not None else (maint.last_use() or {}).get('at')
+    ended = threading.Event()
+
+    def report():
+        while not ended.wait(maint.BEAT): maint.use_beat(at)
+    threading.Thread(target=report, name='model-switch-report', daemon=True).start()
+    try: return _switch_to(key, ident, context, parallel, serve, auto, restore, at, lost)
+    finally: ended.set()
+
+
+LOST = 'a later model switch took its place'
+
+
+def _switch_to(key, ident, context, parallel, serve, auto, restore, at, lost):
+    code, words, drained = 1, '', False
+    fence = lambda: LOST if lost() else None           # asked under the switch-on lock, which every switch's changes hold
     try:
-        if not serve and not maint.switched_off() and llmshare.settings().get('peers'):
+        if not serve and not lost() and not maint.switched_off() and llmshare.settings().get('peers'):
             row = next((m for m in catalog()['models'] if m['id'] == ident), None)
             drained = not (row and row['current'] and (context or row['context'], parallel or row['parallel']) == (row['context'], row['parallel']))
-            why = _drain_to_peers() if drained else None
-            if why: raise RuntimeError(why)
+            why = _drain_to_peers(fence) if drained else None
+            if why == LOST: drained = False             # refused before anything changed; the lock below says so
+            elif why: raise RuntimeError(why)
         with llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')):
             off, conf = maint.switched_off(), llmshare.settings()
-            fams = conf.get('families') or {}
-            before = sorted({llmshare.family(r['id']) for r in llmshare.loaded(fresh=True, force=True)} & set(fams))
-            _remember(llmshare.loaded())
-            code, words = use(key, ident, context, parallel)
-            ok = code == 0
-            if ok: _remember(llmshare.loaded(fresh=True, force=True))
-            if ok and serve and off:
-                crashes.after_maintenance(llmshare.loaded(fresh=True, force=True), switch_on=True)
-                maint.switch_on()
-            elif ok and not serve:
-                maint.manual(ident, before, peers=bool(conf.get('peers')))
-            elif not ok and not off:
-                have = _listed()
-                if have is not None and any(b not in have for b in before):
-                    words += '; ' + '; '.join(_load_back(before, have, 'the failed switch'))
+            if lost(): code, words = 3, LOST
+            elif auto and (off or maint.on()):
+                code, words = 3, ('the local models were switched off' if off else 'maintenance began') + ' before the switch started'
+            else:
+                fams = conf.get('families') or {}
+                before = sorted({llmshare.family(r['id']) for r in llmshare.loaded(fresh=True, force=True)} & set(fams))
+                _remember(llmshare.loaded())
+                hold = lambda: LOST if lost() else 'maintenance began before the switch started' if auto and maint.on() else None
+                try: code, words = use(key, ident, context, parallel, project=llmshare.mark, hold=hold)
+                except Exception as e:                    # cut short: what it changed is restored below, as for a failure
+                    errors.record('model switch', e); code, words = 1, f'the swap stopped: {type(e).__name__}: {e}'
+                ok = code == 0
+                if ok: _remember(llmshare.loaded(fresh=True, force=True))
+                if ok and serve and off:
+                    crashes.after_maintenance(llmshare.loaded(fresh=True, force=True), switch_on=True)
+                    maint.switch_on()
+                elif ok and not serve:
+                    maint.manual(ident, before, peers=bool(conf.get('peers')))
+                elif code == 1 and not off and restore:
+                    back = restore()
+                    if back: words += '; ' + '; '.join(back)
+                elif code == 1 and not off:
+                    have = _listed()
+                    if have is not None and any(b not in have for b in before):
+                        words += '; ' + '; '.join(_load_back(before, have, 'the failed switch'))
     except Exception as e:
-        errors.record('model switch', e); ok, words = False, str(e) or type(e).__name__
-    if drained and not ok and maint.switched_off(): words += '; ' + '; '.join(switch_on())
-    maint.use_done(ok, words)
+        errors.record('model switch', e); code, words = 1, str(e) or type(e).__name__
+    ok = code == 0
+    if drained and not ok and maint.switched_off() and not lost(): words += '; ' + '; '.join(switch_on(fence))   # once lost, the off state is the later switch's
+    maint.use_done(ok, words, at=at)
     crashes.nudge()
-    return ok, words
+    return code, words

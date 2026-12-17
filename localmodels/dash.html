@@ -1084,6 +1084,7 @@ function renderModels() {
       + (mt.peers ? '; requests go to peers only' : '; requests get 503')
     : mt && mt.phase === 'on' ? `This Mac: in maintenance; the instance manager loads nothing until it ends` : '';
   if (why) down.unshift(el('div', {class: 'fam-note'}, why + (there.length || fams.length ? '' : '.')));
+  down.push(...demandRows(fams));
   if (!fams.length) { box.replaceChildren(...down, why || down.length || there.length ? '' : el('div', {class: 'empty'}, 'No model is loaded in LM Studio.'), ...there);
     legend($('models-legend'), [...seen].map(p => ({name: p, color: color(p)}))); return; }
   box.replaceChildren(...down, ...fams.map(f => {
@@ -1096,7 +1097,7 @@ function renderModels() {
     const away = peersOf(f.id), more = away.reduce((n, p) => n + (p.families[f.id].slots || 0), 0);
     const meta = `${f.copies.length > 1 ? f.copies.length + ' replicas · ' : ''}${f.at_once} slots · ${f.busy} active` + (f.waiting_room ? ` · ${f.waiting_room} waiting for context budget` : '')
       + ` · ${f.size} GB · ${full(f.copies[0].context)} context`
-      + (away.length ? ` · +${more} slots on peer ${away.map(p => p.name).join(', ')}` : '');
+      + (away.length ? ` · +${more} slots on peer ${away.map(p => p.name).join(', ')}` : '') + keptFor(f.id);
     const head = el('div', {class: 'fam-head', title: meta}, el('span', {class: 'fam-name'}, f.id), el('div', {class: 'fam-meta'}, meta));
     const rows = f.copies.map((c, k) => {
       const boxes = [];
@@ -1133,6 +1134,29 @@ function renderModels() {
     return el('div', {class: 'fam'}, head, ...rows, ...away.map(p => peerRow(p, f.id, p.families[f.id], seen)));
   }), ...there);
   legend($('models-legend'), [...seen].map(p => ({name: p, color: color(p)})));
+}
+
+// switch requests (GET /hub/switch-requests): a program's queued work asks for a model; the instance manager switches to it
+// once nothing uses what the switch would unload, and loads back what was there once no request is left
+function demandRows(fams) {
+  const d = S.switch_requests, out = [];
+  if (!d) return out;
+  const sw = d.switched;
+  if (sw && sw.phase === 'back') out.push(el('div', {class: 'fam-note', title: sw.words || ''}, `loading back after switch requests: ${sw.left.join(', ')}`
+    + (sw.words ? ` (${sw.words})` : '')));
+  else if (sw && sw.before.length) out.push(el('div', {class: 'fam-note', title: sw.words || ''}, `${sw.model} loaded for switch requests: ${sw.before.join(', ')} loads back `
+    + (sw.back_at ? `at ${clock(sw.back_at)}` : 'once no request is left') + (sw.words ? ` (${sw.words})` : '')));
+  for (const r of d.requests.filter(r => r.state !== 'ready')) {
+    const badge = r.state === 'switching' ? 'switching to it' : fams.some(f => f.id === r.model) ? 'asked for, with other options' : 'asked for';
+    out.push(el('div', {class: 'fam', title: r.words || ''}, el('span', {class: 'fam-name'}, r.model),
+      el('div', {}, el('span', {class: 'badge' + (r.state === 'switching' ? ' cycle' : '')}, badge)),
+      el('div', {class: 'fam-meta'}, `${r.project} · ${full(r.queued)} queued` + (r.why ? ` · ${r.why}` : '') + (r.words ? ` · ${r.words}` : ''))));
+  }
+  return out;
+}
+function keptFor(id) {                 // a loaded model a ready switch request holds: no other request unloads it
+  const ps = [...new Set(((S.switch_requests || {}).requests || []).filter(r => r.state === 'ready' && r.model === id).map(r => r.project))];
+  return ps.length ? ` · kept for the switch request${ps.length > 1 ? 's' : ''} of ${ps.join(', ')}` : '';
 }
 
 // this Mac's peers: each family a peer serves for it is one more copy, after this Mac's own (its slots colored by project)

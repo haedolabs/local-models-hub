@@ -590,7 +590,8 @@ def snapshot():
     cs = recent_sessions(users=clients)
     return dict(time=time.strftime('%H:%M:%S'), door=door(), lmstudio=lmstudio(), users=clients, sessions=cs, claude=sessions.by_source(cs)['Claude Code'],
                 last_hour=last_hour(), top=every('top', 5, top), mac=local, extra=extra, crashes=every('crashes', 5, crash_view),
-                maintenance=maint.view(), switching=maint.switching(), peers=remote, pool=pool(local, remote), heavy=heavy_queue())
+                maintenance=maint.view(), switching=maint.switching(), peers=remote, pool=pool(local, remote), heavy=heavy_queue(),
+                switch_requests=switch_request_lines())
 
 
 def heavy_queue():
@@ -601,6 +602,16 @@ def heavy_queue():
     except Exception as e:
         from . import errors; errors.record('dash: heavy runs', e)
         return None
+
+
+def switch_request_lines():
+    """The switch requests (demand.lines), or none; a failure to read them is recorded and shows as none."""
+    try:
+        from . import demand
+        return demand.lines()
+    except Exception as e:
+        from . import errors; errors.record('dash: switch requests', e)
+        return []
 
 
 def heavy_lines(q):
@@ -746,6 +757,7 @@ def show(s, w=80, h=24):
             L.append(f"    {k('agent', 'y')} {(j['job'] + (' · ' + j['step'] if j.get('step') else ''))[:44]:<44} {prog(j['pct'], j['left'], j['since'])}")
     if not L: L.append('  ' + k('no active clients', 'd'))
     L += ['  ' + k(x, 'y' if x.startswith('heavy') else 'd') for x in heavy_lines(s.get('heavy'))]   # CPU-heavy jobs: why builds and the models may be slow
+    L += ['  ' + k(x, 'd') for x in s.get('switch_requests') or []]
     sections.append(['clients', L, 1])
     # Coding sessions, every project
     cs = s.get('sessions', s.get('claude', []))

@@ -509,7 +509,7 @@ def test_embedding(box):
     L.loaded = lambda fresh=False, force=False: [erow() if i == E else dict(row(i, context=ctx), key=L.family(i))
                                                  for i, ctx in api['ids'].items()]
     L.api_models = lambda timeout=3: dict(api['ids'])
-    L.busy_slots, L.swap_blockers = (lambda: {}), (lambda ids: [])
+    L.busy_slots, L.swap_blockers = (lambda: {}), (lambda ids, **k: [])
     def fake_load(key, ident, context, parallel):
         if fail['n']: fail['n'] -= 1; return False, 'model not found'
         loads.append(ident); crashes.loaded_now([ident]); api['ids'] = dict(api['ids'], **{ident: context or 2048}); return True, 'ok'
@@ -1287,7 +1287,7 @@ def test_switch_off(box):
     L.busy_slots = lambda: {}
     flight, held = [dict(kind='batch', since=time.time())], {'by': []}
     L.inflight = lambda: list(flight)
-    L.swap_blockers = lambda ids: list(held['by'])
+    L.swap_blockers = lambda ids, **k: list(held['by'])
     loads, unloads, starts = [], [], []
     def fake_load(key, ident, context, parallel):
         loads.append(ident); crashes.loaded_now([ident]); api['ids'] = dict(api['ids'], **{ident: 65536}); return True, 'ok'
@@ -1503,7 +1503,7 @@ def test_peers_only(box):
     held, flight = {'slots': {}}, []
     L.busy_slots = lambda: dict(held['slots'])
     L.inflight = lambda: list(flight)
-    L.swap_blockers = lambda ids: ['analysis holds a lease on qwen/qwen3.6-35b-a3b']
+    L.swap_blockers = lambda ids, **k: ['analysis holds a lease on qwen/qwen3.6-35b-a3b']
     peer_up = [dict(name='m4pro', state='up', families={B: dict(match=True, cap=4, slots=4)})]
     peers.view, peers.capacity = (lambda max_age=30: [dict(p) for p in peer_up]), (lambda model: 4 if peer_up and peer_up[0]['state'] == 'up' else 0)
     loads, unloads = [], []

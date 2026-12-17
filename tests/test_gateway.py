@@ -998,7 +998,7 @@ def run(box, transport_only=False):
             got = json.loads(urllib.request.urlopen(url + '/hub/models', timeout=10).read())
         t('the models to switch to', got.get('models') == [dict(id='test/other')], got)
         entered, release, calls = threading.Event(), threading.Event(), []
-        def switch_(*a):
+        def switch_(*a, **k):
             calls.append(a); entered.set(); release.wait(10); maint.use_done(True, 'test/other loaded')
         with patch.object(models_, 'switch_check', return_value=(200, dict(ok=True, id='test/other', key='test/other', context=8192, parallel=2))), \
              patch.object(models_, 'switch_to', side_effect=switch_):
@@ -1019,6 +1019,163 @@ def run(box, transport_only=False):
         with patch.object(models_, 'switch_check', return_value=(409, dict(ok=False, error='in use'))), patch.object(models_, 'switch_to') as never:
             code, body = hub_post('/hub/use', {'model': 'test/other'})
             t('a refused switch: its code and why, nothing started', code == 409 and body.get('error') == 'in use' and not never.called, (code, body))
+        kept = open(_names.FILE).read() if os.path.exists(_names.FILE) else None
+        with open(_names.FILE, 'w') as f: json.dump({'projects': {'hidden-folder': {'name': 'Hidden', 'private': True}}}, f)
+        _names._cache['mtime'] = None
+        named = 'a batch in the \x1fhidden-folder\x1f project (since 09:12) is using test/other'
+        with patch.object(models_, 'switch_check', return_value=(409, dict(ok=False, error='not now: ' + named))), patch.object(models_, 'switch_to'):
+            code, body = hub_post('/hub/use', {'model': 'test/other'})
+        said = body.get('error') or ''
+        t("a switch refused for another project's run names that project as the screens do", code == 409 and 'Hidden' in said and 'hidden-folder' not in said, body)
+        with open(maint.USING, 'w') as f:
+            json.dump(dict(v=1, at=time.time(), pid=0, model='test/other', serve=True, by=None, done=time.time(), ok=False,
+                           words='could not load test/other again: not now: ' + named), f)
+        web._cache.clear()
+        snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+        said = (snap.get('model_switch') or {}).get('words') or ''
+        t("a failed switch's words on the dashboard name another project as the screens do",
+          'Hidden' in said and 'hidden-folder' not in said and '\x1f' not in said, snap.get('model_switch'))
+        kept_on = open(maint.SWITCHING).read() if os.path.exists(maint.SWITCHING) else None
+        with open(maint.SWITCHING, 'w') as f:
+            json.dump(dict(v=1, at=time.time(), pid=0, families=['test/family'], done=time.time(), ok=False,
+                           words='could not load test/family: /Users/someone/models/family failed'), f)
+        peer = dict(name='peer-x', state='up', families={}, switching=dict(v=1, at=time.time(), pid=0, families=['test/family'], done=time.time(),
+                                                                         ok=False, words='could not load test/family: /Users/someone/models/family failed'))
+        with patch.object(web.peers, 'view', return_value=[peer]):
+            web._cache.clear()
+            urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read()   # the snapshot just before screenshot mode is cached
+            _names.set_present(5, [])
+            try: snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+            finally: _names.present_off(); web._cache.clear()
+        ms, so = snap.get('model_switch') or {}, snap.get('switching') or {}
+        po = next(((p.get('switching') or {}) for p in snap.get('peers') or [] if p.get('name') == 'peer-x'), {})
+        t("screenshot mode shows failed model switches and switch-ons, this Mac's and a peer's, with no error details, also at once",
+          all(x.get('ok') is False and x.get('words') == '' for x in (ms, so, po)), (ms, so, po))
+        def as_another_process(keep, at):
+            """Screenshot mode as `localmodels present` writes it from another process: this one's last look at it stands."""
+            with open(_names._present_file(), 'w') as f: json.dump(dict(until=round(time.time() + 300), keep=keep, set_at=round(time.time())), f)
+            os.utime(_names._present_file(), (at, at))
+        seen, views = lambda *a: dict(keep=(_names.presenting() or {}).get('keep')), {}
+        with patch.object(web, '_snapshot', side_effect=seen), patch.object(web, '_history', side_effect=seen), \
+             patch('localmodels.llmshare.requests_log', side_effect=lambda hours: seen()['keep']), \
+             patch('localmodels.hardware.view', return_value=dict(profile='balanced', effective='balanced')), \
+             patch('localmodels.hardware.plan', return_value=dict(families=[])), patch('localmodels.efficiency.summary', side_effect=lambda rows: dict(keep=rows)):
+            for name, view in (('snapshot', web.snapshot), ('history', web.history), ('efficiency', web.efficiency)):
+                _names.present_off(); web._cache.clear()
+                try:
+                    got = [view()['keep']]
+                    for n, keep in enumerate((['music'], [])):
+                        as_another_process(keep, time.time() + n + 1)
+                        got.append(view()['keep'])
+                finally: _names.present_off(); web._cache.clear()
+                views[name] = got
+        t('cached views follow screenshot mode at once, each on its own, also when another process turns it on or changes the projects it names',
+          all(v == [None, ['music'], []] for v in views.values()) and len(views) == 3, views)
+
+        class Waited:
+            """A lock that tells when a caller waits for it."""
+            def __init__(self): self.lock, self.waiting = threading.Lock(), threading.Event()
+            def acquire(self, blocking=True, timeout=-1):
+                if blocking and self.lock.locked(): self.waiting.set()
+                return self.lock.acquire(blocking, timeout)
+            def release(self): self.lock.release()
+            def __enter__(self): self.acquire(); return self
+            def __exit__(self, *a): self.release()
+        inside, go, slow, lock, done, held = threading.Event(), threading.Event(), threading.Event(), Waited(), {}, {}
+        class SlowJson:
+            """names' json, whose first load returns what it read only once another look had its chance."""
+            def __getattr__(self, name): return getattr(json, name)
+            def load(self, f):
+                d = json.load(f)
+                if not slow.is_set(): slow.set(); inside.set(); held['released'] = go.wait(5)   # False: it ran on alone, the looks never overlapped
+                return d
+        try:
+            as_another_process(['music'], time.time() + 3)
+            _names._present.update(checked=0.0, mtime=None, data=None)
+            with patch.object(_names, 'json', SlowJson()), patch.object(_names, '_present_lock', lock, create=True):
+                older = threading.Thread(target=lambda: done.update(older=_names.presenting(fresh=True))); older.start()
+                went_in = inside.wait(5)
+                as_another_process([], time.time() + 4)
+                newer = threading.Thread(target=lambda: done.update(newer=_names.presenting(fresh=True))); newer.start()
+                end = time.time() + 5
+                while time.time() < end and 'newer' not in done and not lock.waiting.is_set(): time.sleep(0.01)
+                met = 'newer' in done or lock.waiting.is_set()
+                go.set(); older.join(5); newer.join(5)
+                ended = not older.is_alive() and not newer.is_alive()
+                last = ((_names._present.get('data') or {}).get('keep'))   # as the looks left it: no later look can mend it first
+        finally: _names.present_off(); web._cache.clear()
+        t('a slow look at screenshot mode never puts back what it read over a newer look: the projects named are the newest',
+          went_in and met and ended and held.get('released') and last == [] and (done.get('newer') or {}).get('keep') == [], (went_in, met, ended, held, last, done))
+        if kept_on is None: os.remove(maint.SWITCHING)
+        else:
+            with open(maint.SWITCHING, 'w') as f: f.write(kept_on)
+        os.remove(maint.USING)
+        if kept is None: os.remove(_names.FILE)
+        else:
+            with open(_names.FILE, 'w') as f: f.write(kept)
+        _names._cache['mtime'] = None
+
+        print('the door: switch requests from queued work (GET and POST /hub/switch-requests)')
+        from localmodels import demand
+        demand.FILE = os.path.join(box, 'switch-requests.json')
+        def ask_switch(body, project=None):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            headers = dict({'Content-Type': 'application/json'}, **({'X-Project': project} if project else {}))
+            try: r = urllib.request.urlopen(urllib.request.Request(url + '/hub/switch-requests', data=data, headers=headers), timeout=10); return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b'{}')
+        listed = lambda project=None: json.loads(urllib.request.urlopen(urllib.request.Request(
+            url + '/hub/switch-requests', headers={'X-Project': project} if project else {}), timeout=10).read())
+        opts = dict(ok=True, id='test/other', key='test/other', context=8192, parallel=2, current=False, peers=[])
+        with patch.object(models_, 'switch_options', return_value=(200, opts)), patch.object(crashes, 'nudge') as nudge:
+            bad = (b'{', b'[]', {'model': 'test/other'}, {'model': 'test/other', 'queued': -1}, {'model': 'test/other', 'queued': 2, 'id': 'a b'})
+            codes = [ask_switch(b, 'music')[0] for b in bad]
+            t('a switch request that is not a JSON object, or names no work: 400, nothing recorded', codes == [400] * len(bad) and not listed()['requests'], codes)
+            code, body = ask_switch({'model': 'test/other', 'queued': 2})
+            t('no X-Project and no program to name it after: 400, naming the header', code == 400 and 'X-Project' in body.get('error', ''), (code, body))
+            with patch.object(gateway.whois, 'peer_pid', return_value=os.getpid()), patch.object(gateway.whois, 'identity', return_value=dict(project='lyrics')):
+                code, body = ask_switch({'model': 'test/other', 'queued': 1})
+            t('...else the project of the program that sent it, known by its pid', code == 200 and body['id'] == demand._key('lyrics', os.getpid()), (code, body))
+            code, body = ask_switch({'model': 'test/other', 'queued': 3, 'why': 'card checks', 'id': 'run-1'}, 'music')
+            got = listed()
+            t('a request: 200 and waiting under its X-Project, the instance manager woken; listed with the most queued first',
+              code == 200 and body['state'] == 'waiting' and body['id'] == demand._key('music', 'run-1') and nudge.called
+              and [(r['project'], r['queued'], r['why']) for r in got['requests']] == [('music', 3, 'card checks'), ('lyrics', 1, '')], (code, body, got))
+            mine = listed('music').get('mine')
+            t("with X-Project, the listing adds that project's own requests (mine); without it, none",
+              [(r['project'], r['why']) for r in mine or []] == [('music', 'card checks')] and 'mine' not in got, (mine, got))
+            web._cache.clear()
+            snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+            t("the dashboard's snapshot carries them", [r['project'] for r in (snap.get('switch_requests') or {}).get('requests', [])] == ['music', 'lyrics'], snap.get('switch_requests'))
+            code, body = ask_switch({'model': 'test/other', 'queued': 0, 'id': 'run-1'}, 'music')
+            t('queued 0 withdraws it', code == 200 and body['state'] == 'withdrawn' and [r['project'] for r in listed()['requests']] == ['lyrics'], (code, body))
+        with patch.object(models_, 'switch_options', return_value=(404, dict(ok=False, error='test/none is not a downloaded chat model'))):
+            code, body = ask_switch({'model': 'test/none', 'queued': 2}, 'music')
+        t("a model the hub does not have: the catalog's 404 and its words", code == 404 and 'not a downloaded' in body.get('error', ''), (code, body))
+        os.remove(demand.FILE)
+
+        print('the client: llmshare.switch_request renews its request while the work runs, then withdraws it')
+        sent = []
+        def put_(project, model, queued, why='', context=None, parallel=None, rid=None, pid=0, now=None):
+            sent.append((project, model, queued, why, context, parallel, rid))
+            return 200, dict(ok=True, id=f'{project}/{rid}', state='ready' if len(sent) > 2 else 'waiting', words='')
+        with patch.object(llmshare, 'HUB', url), patch.object(llmshare, 'RENEW', 0.2), patch.object(gateway.demand, 'put', side_effect=put_):
+            with llmshare.switch_request('music', 'test/other', 5, 'card checks', context=8192, parallel=2) as sr:
+                first, ready = sr.state, sr.wait(timeout=10, poll=0.1)
+                time.sleep(0.6); sr.send(2)
+        rid = sent[0][-1] if sent else None
+        t('sent with its options, waiting, then ready', first == 'waiting' and ready and sent[0] == ('music', 'test/other', 5, 'card checks', 8192, 2, rid), sent[:2])
+        t('renewed while the block runs, with the work left, under one id', len(sent) >= 5 and (2 in [s_[2] for s_ in sent]) and {s_[-1] for s_ in sent} == {rid}, sent)
+        t('withdrawn at the end', sent[-1][2] == 0, sent[-1:])
+        with patch.object(llmshare, 'HUB', url), patch.object(llmshare, 'RENEW', 0.1), \
+             patch.object(gateway.demand, 'put', return_value=(404, dict(ok=False, error='test/none is not a downloaded chat model'))) as refused:
+            with llmshare.switch_request('music', 'test/none', 5) as sr:
+                got = (sr.state, sr.words, sr.wait(timeout=5, poll=0.1)); time.sleep(0.4)
+        t("refused: at once, with the hub's words; not renewed, nothing to withdraw",
+          got == ('refused', 'test/none is not a downloaded chat model', False) and refused.call_count == 1, (got, refused.call_count))
+        with patch.object(llmshare, 'HUB', 'http://127.0.0.1:9'):
+            sr = llmshare.SwitchRequest('music', 'test/other', 5)
+            got = (sr.send(), sr.wait(timeout=0.3, poll=0.1))
+        t('no gateway: unanswered, and the wait ends at its timeout', got == ('unanswered', False), got)
 
         print('the door: an instance that stalls (watchdog.py): its request cut and sent again, nothing new routed to it')
         plan('hang', 'ok'); Fake.hang = 10.0

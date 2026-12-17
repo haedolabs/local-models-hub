@@ -124,7 +124,7 @@ def about(home=None):
 
 
 def snapshot():
-    return _cached('snapshot', 2, _snapshot)
+    return _cached(f'snapshot-{names.screen_key()}', 2, _snapshot)
 
 
 def pauses_view(marks=None):
@@ -216,14 +216,24 @@ def _snapshot():
     except Exception as e: out['heavy'] = None; errors.record('snapshot: heavy runs', e)
     try: out['maintenance'] = maint.view()
     except Exception as e: out['maintenance'] = None; errors.record('snapshot: maintenance', e)
-    try: out['switching'] = maint.switching()
+    quiet = names_mod.presenting()                       # screenshot mode: a failed switch shows with no error details
+    try:
+        s = maint.switching()
+        out['switching'] = dict(s, words='') if s and quiet else s
     except Exception as e: out['switching'] = None; errors.record('snapshot: switching', e)
-    try: out['model_switch'] = maint.using()
+    try:
+        u = maint.using()
+        out['model_switch'] = dict(u, words='' if quiet else llmshare.shown(u.get('words'), names_mod.project)) if u else None
     except Exception as e: out['model_switch'] = None; errors.record('snapshot: model switch', e)
+    try:
+        from . import demand
+        out['switch_requests'] = demand.screen()
+    except Exception as e: out['switch_requests'] = None; errors.record('snapshot: switch requests', e)
     try:                                          # this Mac's peers (each one's state, the link, the families it serves) and this Mac as a peer
         out['peers'] = claims.screen_peers(peers.view())
         for p in out['peers']:
             for f in (p.get('families') or {}).values(): f['holders'] = {names.project(k): v for k, v in (f.get('holders') or {}).items()}
+            if quiet and p.get('switching'): p['switching'] = dict(p['switching'], words='')
         out['link'] = dict(me=peers.me(), serving=peers.serving(), listening=peers.LISTEN.get('words'), problems=peers.problems())
     except Exception as e: out['peers'], out['link'] = [], dict(problems=[f'could not read the peers: {type(e).__name__}: {e}']); errors.record('snapshot: peers', e)
     try: out['routing'] = routing.view()                               # the CPU shift: peers first while this Mac's CPU is saturated
@@ -260,7 +270,7 @@ def history(minutes=60):
     try: minutes = int(float(minutes or 60))
     except (TypeError, ValueError): minutes = 60
     minutes = max(5, min(minutes, 24 * 60))
-    return _cached(f'history-{minutes}-{bool(names.presenting())}', 5, lambda: _history(minutes))     # names change with screenshot mode
+    return _cached(f'history-{minutes}-{names.screen_key()}', 5, lambda: _history(minutes))
 
 
 def _history(minutes):
@@ -342,7 +352,7 @@ def efficiency(hours=24):
         plan = hardware.plan(hours=hours, rows=rows)
         return dict(metrics.summary(rows), hours=hours, recommendations=plan['families'])
 
-    key = ('efficiency', hours, active['profile'], active['effective'], bool(names.presenting()))
+    key = ('efficiency', hours, active['profile'], active['effective'], names.screen_key())
     return dict(_cached(key, 10, measure), operating=active)
 
 

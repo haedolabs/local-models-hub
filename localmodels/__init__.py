@@ -5,6 +5,7 @@ The instructions for any project live in GUIDE.md at the root of this repo; the 
   gateway     the reverse proxy: LM Studio's API on its own port, with admission control on every request,
               holding and resending across a crash
   models      the instance manager: replicas kept as the settings say (models.json), recycles, swaps
+  demand      switch requests: a program's queued work asks for a model; switched to, kept, then loaded back
   crashes     engine crash detection from LM Studio's logs, the crash record, reloads
   recycle     pre-emptive recycling: an instance reloaded before the token count at which the engine has crashed
   peers       other Macs' gateways as more replicas of a family, over the Thunderbolt Bridge

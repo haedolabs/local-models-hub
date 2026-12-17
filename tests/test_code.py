@@ -528,6 +528,10 @@ def main():
         t('the dashboard switches models: a button on Loaded models, a dialog that says what is unloaded and loaded, and its outcome',
           'id="use-open"' in page and '<dialog id="use"' in page and "get('/hub/models')" in page and "fetch('/hub/use'" in page
           and 'S.model_switch' in page and 'Model switch failed' in page)
+        t('switch requests show on Loaded models: a row for each model asked for and not loaded yet (its project, the work queued, why it waits), '
+          'the request that keeps a loaded model, and what loads back when',
+          'function demandRows(' in page and 'S.switch_requests' in page and "demandRows(fams)" in page and 'queued' in page[page.find('function demandRows('):]
+          and 'loads back' in page[page.find('function demandRows('):] and 'kept for' in page[page.find('function demandRows('):])
         head = page[page.find('<header>'):page.find('</header>')]
         t("no row of its own for the alerts: they sit in the header's second row, between the window and the actions, the banner with them",
           'class="hrow two"' in head and 'id="alerts"' in head and 'id="banner"' in head and head.find('id="range"') < head.find('id="alerts"') < head.find('id="power"')

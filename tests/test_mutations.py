@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Model-mutation failure rules: ambiguous unloads, verified loads, parameter drift, and concurrent off/on."""
-import io, json, os, shutil, sys, tempfile, threading, time, urllib.error
+import contextlib, http.client, io, json, os, re, shutil, socket, sys, tempfile, threading, time, urllib.error
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -40,7 +41,8 @@ def run(box):
             return True
         with patch.object(llmshare, 'loaded', return_value=[row()]), patch.object(models, 'ensure_server', side_effect=newly_stalled):
             code, words = models.use(B)
-        t('a stall detected during verification survives the swap', code == 3 and crashes.stalled_copies() == {B, other}, words)
+        t('a stall detected during verification survives the swap, which counts as made and says so',
+          code == 0 and 'stalled' in words and crashes.stalled_copies() == {B, other}, words)
         with patch.object(llmshare, 'leases', return_value=[dict(models=[sibling], pid=1, project='lease-holder', kind='batch')]):
             code, words = models.use(B)
         t('a lease on the older sibling refuses the swap without unloading anything',
@@ -352,9 +354,1330 @@ def switching(box):
             maint.switch_on()
 
 
+def lister(rows, ok=None):
+    """llmshare.loaded as a read of LM Studio's listing answers: rows(**keywords) the rows it gives, ok(**keywords) whether
+    it read whole; with sure=True both, as the real one gives them."""
+    def loaded(*a, sure=False, **k):
+        got = rows(**k)
+        return (got, True if ok is None else bool(ok(**k))) if sure else got
+    return loaded
+
+
+@contextlib.contextmanager
+def demand_box(box):
+    """The instance manager's world for the switch-request checks (demand.py): LM Studio's listing (here), its downloads,
+    the leases of runs, and loads and unloads that change the listing."""
+    from localmodels import demand
+    demand.FILE = os.path.join(box, 'switch-requests.json')
+    maint.OFF, maint.SWITCHING, maint.USING = (os.path.join(box, f) for f in ('off-demand.json', 'switching-demand.json', 'using-demand.json'))
+    maint._off_cache.update(mtime=None, rec=None); maint._cache.update(mtime=None, rec=None)
+    G = 2**30
+    h = SimpleNamespace(demand=demand, G=G, other='test/other', big='test/big', small='test/small', me=os.getpid(), leases=[])
+    h.disk = [dict(type='llm', modelKey=B, displayName='Family', sizeBytes=10 * G, maxContextLength=8192),
+              dict(type='llm', modelKey=h.other, displayName='Other', sizeBytes=20 * G, maxContextLength=131072),
+              dict(type='llm', modelKey=h.small, displayName='Small', sizeBytes=2 * G, maxContextLength=4096),
+              dict(type='llm', modelKey=h.big, displayName='Big', sizeBytes=200 * G, maxContextLength=131072)]
+    h.conf = dict(families={B: dict(key=B, copies=2, context=4096, parallel=4, recycle=False)})
+    h.as_loaded = lambda ident, context=4096, parallel=4, key=None, state='IDLE': dict(row(ident, context, parallel), key=key or llmshare.family(ident), state=state)
+    h.here = [h.as_loaded(B), h.as_loaded(B + ':2')]
+    def loading(key, ident, context, parallel):
+        h.here.append(h.as_loaded(ident, context, parallel, key)); return True, 'ok'
+    def unloading(ident):
+        h.here[:] = [r for r in h.here if r['id'] != ident]; return True, 'ok'
+    h.loading = loading
+    h.ids = lambda: sorted(r['id'] for r in h.here)
+    h.later = lambda s: time.time() + s
+    h.busy = lambda *held, project='busy-project': h.leases.append(dict(project=project, pid=1, kind='batch', since=1, models=list(held)))
+    h.requests = lambda: {r['project']: r for r in demand.view()['requests']}
+    with models.crashes._state() as st: st['stalled'], st['down'] = {}, {}
+    with contextlib.ExitStack() as stack:
+        p = lambda *a, **k: stack.enter_context(patch.object(*a, **k))
+        p(llmshare, 'settings', return_value=h.conf); p(llmshare, 'loaded', side_effect=lister(lambda **k: list(h.here)))
+        p(llmshare, 'read_ok', return_value=True); h.listing = p(models, 'downloaded', return_value=h.disk)
+        p(models, 'gpu', return_value=dict(limit_gb=100)); p(models, 'free_gb', return_value=60)
+        p(models, '_listed', side_effect=lambda: {r['id'] for r in h.here}); p(models, 'ensure_server', return_value=True)
+        p(llmshare, 'leases', side_effect=lambda: list(h.leases)); p(llmshare, 'busy_slots', return_value={})
+        h.load = p(models, 'load', side_effect=loading); h.unload = p(models, 'unload', side_effect=unloading)
+        h.oldest = p(models.recycle, 'oldest_first', return_value=None); h.nudge = p(models.crashes, 'nudge')
+        yield h
+
+
+def switch_requests(box):
+    """Switch requests (demand.py): a program asks for a model for its queued work; the instance manager switches once
+    nothing uses what the switch would unload, keeps a ready request's model loaded, and loads back what was there."""
+    with demand_box(box) as h:
+        demand, conf, disk, here, leases, load, listing, nudge = h.demand, h.conf, h.disk, h.here, h.leases, h.load, h.listing, h.nudge
+        G, other, big, small, me, as_loaded, loading = h.G, h.other, h.big, h.small, h.me, h.as_loaded, h.loading
+        ids, later, busy, requests = h.ids, h.later, h.busy, h.requests
+        code, body = demand.put('proj-a', 'test/none', 3)
+        t('a request for a model that is not downloaded: 404, nothing recorded', code == 404 and not demand.view()['requests'], body)
+        code, body = demand.put('proj-a', big, 3)
+        t('one over the GPU limit: 409, nothing recorded', code == 409 and 'GPU' in body['error'] and not demand.view()['requests'], body)
+        bad = dict(negative=dict(queued=-1), fraction=dict(queued=1.5), flag=dict(queued=True), text=dict(queued='3'), missing=dict(queued=None),
+                   context=dict(context=0), slots=dict(parallel=True), family=dict(model=B, parallel=2), project=dict(project=''),
+                   rid=dict(rid='not an id'), model=dict(model=''), why=dict(why=3))
+        codes = {}
+        for name, k in bad.items():
+            a = dict(dict(project='proj-a', model=other, queued=2), **k)
+            codes[name] = demand.put(a.pop('project'), a.pop('model'), a.pop('queued'), **a)[0]
+        t('checked before it is recorded: a whole count of queued items, options in range and not fixed by the settings, an id, a project',
+          set(codes.values()) == {400} and not demand.view()['requests'], codes)
+
+        busy(B)
+        code, body = demand.put('proj-a', other, 5, why='card checks', context=8192, parallel=2, rid='run-1', pid=me)
+        t('a request for a model not loaded is taken, waits, and wakes the instance manager', code == 200 and body['state'] == 'waiting' and nudge.called, body)
+        demand.step()
+        r = requests()['proj-a']
+        t('...and waits while a run uses what the switch would unload: nothing is unloaded, the run is named',
+          ids() == [B, B + ':2'] and r['state'] == 'waiting' and 'busy-project' in r['words'] and not load.called, r)
+        leases.clear()
+        did = demand.step()
+        v, w = maint.using(), demand.view()
+        t('once that run is done, the switch starts, with the options asked for, recorded as the dashboard switch is',
+          ids() == [other] and load.call_args.args == (other, other, 8192, 2) and v['ok'] and v['model'] == other and did, (here, v, did))
+        t('...the request is ready, and the models it replaced are kept to load again later',
+          w['requests'][0]['state'] == 'ready' and w['switched']['model'] == other and w['switched']['before'] == [B], w)
+        listing.reset_mock(); nudge.reset_mock()
+        code, body = demand.put('proj-a', other, 2, why='card checks', context=8192, parallel=2, rid='run-1', pid=me)
+        t('a renewal keeps its place and state, with the work left; nothing is checked again',
+          code == 200 and body['state'] == 'ready' and requests()['proj-a']['queued'] == 2 and not listing.called and not nudge.called, body)
+        demand.step()
+        t('a live request keeps its model loaded', ids() == [other], here)
+        code, body = demand.put('proj-a', other, 0, rid='run-1', pid=me)
+        t('queued 0 withdraws it', code == 200 and body['state'] == 'withdrawn' and not demand.view()['requests'], body)
+        demand.step()
+        t('...and the model stays a while', ids() == [other], here)
+        busy(other)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('loading back what was there waits while a run uses the model, and says so',
+          ids() == [other] and 'busy-project' in (demand.view()['switched'] or {}).get('words', ''), demand.view())
+        leases.clear()
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('then it loads again, every replica, and the record ends', ids() == [B, B + ':2'] and demand.view()['switched'] is None, (here, demand.view()))
+
+        code, body = demand.put('proj-a', B, 4, rid='a', pid=me)
+        t('a request for a model already loaded is ready at once; nothing loads', code == 200 and body['state'] == 'ready' and ids() == [B, B + ':2'], body)
+        demand.put('proj-b', other, 9, rid='b', pid=me)
+        demand.step()
+        r = requests()
+        t("a ready request keeps its model loaded against another project's request, whatever its count",
+          ids() == [B, B + ':2'] and r['proj-b']['state'] == 'waiting' and 'proj-a' in r['proj-b']['words'], r)
+        demand.put('proj-a', B, 0, rid='a', pid=me)
+        demand.put('proj-c', small, 2, rid='c', pid=me)
+        demand.step()
+        r = requests()
+        t('of the requests waiting, the one with the most queued work goes first; the other names it',
+          ids() == [other] and r['proj-b']['state'] == 'ready' and r['proj-c']['state'] == 'waiting' and 'proj-b' in r['proj-c']['words'], (here, r))
+        demand.put('proj-b', other, 0, rid='b', pid=me)
+        demand.step()
+        t('the next is served at once, and what loads back later is still what was there first',
+          ids() == [small] and demand.view()['switched']['before'] == [B], (here, demand.view()))
+        demand.put('proj-d', small, 1, rid='d', pid=2**22 + 12345)
+        t('a request whose process is gone is dropped', list(requests()) == ['proj-c'], requests())
+        demand.step(now=later(demand.TTL + demand.REVERT_AFTER + 2))
+        t('one not renewed within its TTL is dropped too, and then what was there first loads again',
+          not demand.view(now=later(demand.TTL + 1))['requests'] and ids() == [B, B + ':2'] and demand.view()['switched'] is None, (here, demand.view()))
+        t('with no request and nothing to load back, the status screens show nothing', not demand.lines(), demand.lines())
+
+        demand.put('proj-a', other, 3, rid='a', pid=me)
+        demand.step()
+        t('the status lines name each request and its model', any('proj-a' in w and other in w for w in demand.lines()), demand.lines())
+        demand.put('proj-a', other, 0, rid='a', pid=me)
+        maint.use_started(small); models.switch_to(small, small)
+        demand.step(); demand.step(now=later(demand.REVERT_AFTER + 1))
+        v = demand.view()
+        t('a switch by hand ends the record: nothing loads back over it', ids() == [small] and v['switched'] is None and (v['hand'] or {}).get('model') == small, (here, v))
+        demand.put('proj-b', other, 5, rid='b', pid=me)
+        demand.step()
+        r = requests()['proj-b']
+        t('...and while a model a person switched to (not a family) stays loaded, requests wait for the next switch',
+          ids() == [small] and r['state'] == 'waiting' and 'by hand' in r['words'], r)
+        maint.use_started(B); models.switch_to(B, B)
+        demand.step()
+        t('a switch by hand to a family ends that wait', ids() == [other] and demand.view()['hand'] is None, (here, demand.view()))
+        demand.put('proj-b', other, 0, rid='b', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        here[:] = [as_loaded(small, 4096, 1)]
+        demand.put('proj-a', other, 1, rid='a', pid=me); demand.step()
+        demand.put('proj-a', other, 0, rid='a', pid=me); demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('a model loaded by hand before a request is what loads back, with its own context and slots',
+          ids() == [small] and here[0]['parallel'] == 1 and demand.view()['switched'] is None, here)
+
+        maint.switch_off([B]); maint.off_done(maint.switched_off()['at'])
+        demand.put('proj-a', other, 2, rid='a', pid=me); demand.step()
+        r = requests()['proj-a']
+        t('switched off: requests wait, and say so', ids() == [small] and r['state'] == 'waiting' and 'switched off' in r['words'], r)
+        maint.switch_on()
+        maint.announce(); demand.step()
+        t('...and in maintenance', ids() == [small] and 'maintenance' in requests()['proj-a']['words'], requests())
+        maint.end()
+
+        load.side_effect = lambda k, i, c, p: loading(k, i, c, p) if k != other else (False, 'engine refused')
+        demand.step()
+        r, v = requests()['proj-a'], maint.using()
+        t('a failed load: what was there loads again, and the request waits and says why',
+          ids() == [small] and v['ok'] is False and r['state'] == 'waiting' and 'engine refused' in r['words'], (here, v, r))
+        load.reset_mock(); demand.step()
+        t('...that model is not tried again at once', not load.called and 'next try' in requests()['proj-a']['words'], requests())
+        load.side_effect = loading
+        demand.put('proj-a', other, 2, rid='a', pid=me, now=later(demand.FAILED_WAIT + 1))
+        demand.step(now=later(demand.FAILED_WAIT + 1))
+        t('...but after a while it is', ids() == [other], here)
+        demand.put('proj-a', other, 0, rid='a', pid=me)
+        demand.put('proj-c', small, 1, rid='c', pid=me)
+        real_use, started = models.use, []
+        def run_starts(*a, **k):                         # a run starts on the model between the pass's look and the swap
+            if not started: started.append(1); busy(other, project='proj-z')
+            return real_use(*a, **k)
+        with patch.object(models, 'use', side_effect=run_starts) as use:
+            demand.step()
+            r, v = requests()['proj-c'], maint.last_use()
+            demand.step()
+            calls = use.call_count
+            leases.clear(); demand.step()
+        t('a refused switch (a run started meanwhile) changes nothing, says why, leaves no failure, and is tried again once the run ends',
+          calls == 1 and r['state'] == 'waiting' and 'proj-z' in r['words'] and v.get('model') != small and use.call_count == 2 and ids() == [small],
+          (calls, use.call_count, r, v, here))
+        demand.put('proj-c', small, 0, rid='c', pid=me)
+
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        load.side_effect = lambda k, i, c, p: (False, 'engine refused') if k == other else loading(k, i, c, p)
+        demand.put('proj-e', other, 9, rid='e', pid=me)
+        demand.put('proj-f', B, 1, rid='f', pid=me)
+        demand.step(); demand.step()
+        r = requests()
+        t('a request whose model just failed to load waits behind the others, which are served meanwhile',
+          ids() == [B, B + ':2'] and r['proj-f']['state'] == 'ready' and 'next try' in r['proj-e']['words'], (here, r))
+        load.side_effect = loading
+        demand.put('proj-e', other, 0, rid='e', pid=me); demand.put('proj-f', B, 0, rid='f', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+
+        third = 'test/third'
+        disk.append(dict(type='llm', modelKey=third, displayName='Third', sizeBytes=5 * G, maxContextLength=8192))
+        conf['families'][small] = dict(key=small, copies=1, context=4096, parallel=1, recycle=False)
+        here[:] = [as_loaded(B), as_loaded(B + ':2'), as_loaded(small, 4096, 1)]
+        demand.put('proj-g', third, 2, context=4096, parallel=1, rid='g', pid=me); demand.step()
+        went = ids()
+        demand.put('proj-g', third, 0, rid='g', pid=me)
+        demand.put('proj-h', B, 1, rid='h', pid=me); demand.step()
+        back = ids()
+        demand.put('proj-h', B, 0, rid='h', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('every family loaded before the switches loads back, also when a request asked for one of them',
+          went == [third] and back == [B, B + ':2'] and ids() == [B, B + ':2', small] and demand.view()['switched'] is None,
+          (went, back, here, demand.view()))
+        del conf['families'][small]; disk.pop()
+
+    for bad in ('[', '[]', json.dumps({'requests': {'x': 'y'}, 'switched': 3, 'hand': [], 'failed': 'z'})):
+        with open(demand.FILE, 'w') as f: f.write(bad)
+        v = demand.view()
+        if v['requests'] or v['switched'] or v['hand'] or demand.step(): break
+    else: bad = None
+    t('an unreadable record reads as empty, and a pass over it does nothing', bad is None, bad)
+
+
+def switch_request_review(box):
+    """Switch requests against races with other changes, odd records, other projects' names, and what loads back."""
+    from localmodels import names
+    real_oldest, real_started, real_done, real_options = models.recycle.oldest_first, maint.use_started, maint.use_done, models.switch_options
+    with demand_box(box) as h:
+        demand, here, other, small, me, ids, later = h.demand, h.here, h.other, h.small, h.me, h.ids, h.later
+        state = lambda p: (h.requests().get(p) or {}).get('state')
+        words = lambda p: (h.requests().get(p) or {}).get('words', '')
+        shape = lambda: [(r['id'], r['context'], r['parallel']) for r in here]
+        late = {}
+
+        def fresh(*rows):
+            for f in (demand.FILE, maint.USING, maint.OFF):
+                try: os.remove(f)
+                except OSError: pass
+            maint._off_cache.update(mtime=None, rec=None)
+            here[:] = list(rows) or [h.as_loaded(B), h.as_loaded(B + ':2')]
+            h.leases.clear(); late.clear(); h.load.side_effect = h.loading; h.load.reset_mock()
+        refuse = lambda model: (lambda k, i, c, p: (False, 'engine refused') if k == model else h.loading(k, i, c, p))
+
+        fresh()
+        demand.put('proj-x', other, 5, rid='x', pid=me)
+        def ask_meanwhile(model, serve=True, by=None, **k):
+            if by == demand.BY and 'answer' not in late: late['answer'] = demand.put('proj-y', B, 2, rid='y', pid=me)[1]
+            return real_started(model, serve, by, **k)
+        with patch.object(maint, 'use_started', side_effect=ask_meanwhile): demand.step()
+        a = late.get('answer') or {}
+        t('a request for the loaded model that comes as a switch starts is never told it is ready while the switch unloads it',
+          a.get('state') in ('ready', 'waiting') and not (a['state'] == 'ready' and B not in ids()), (a, here))
+
+        fresh()
+        def withdrawn_meanwhile(*a, **k):
+            demand.put('proj-w', other, 0, rid='w', pid=me)
+            return real_options(*a, **k)
+        with patch.object(models, 'switch_options', side_effect=withdrawn_meanwhile):
+            code, body = demand.put('proj-w', other, 4, rid='w', pid=me)
+        t('a request withdrawn while it was still being checked does not come back', 'proj-w' not in h.requests() and body.get('state') == 'withdrawn',
+          (code, body, h.requests()))
+
+        fresh()
+        demand.put('proj-x', other, 5, rid='x', pid=me)
+        def person_first(model, serve=True, by=None, **k):
+            if by == demand.BY and not late.get('person'):
+                late['person'] = real_started(small) and models.switch_to(small, small, 4096, 1)
+            return real_started(model, serve, by, **k)
+        with patch.object(maint, 'use_started', side_effect=person_first): demand.step()
+        u = maint.last_use() or {}
+        t("a person's switch that ends just before the keeper's would start is kept: the keeper's switch does not start",
+          ids() == [small] and u.get('model') == small and not u.get('by'), (here, u))
+
+        fresh()
+        demand.put('proj-x', other, 5, rid='x', pid=me)
+        h.load.side_effect = refuse(other)
+        def done_then_person(ok_, words_='', **k):
+            real_done(ok_, words_, **k)
+            if not ok_ and not late.get('done'):
+                late['done'] = True
+                if real_started(small): models.switch_to(small, small, 4096, 1)
+        with patch.object(maint, 'use_done', side_effect=done_then_person): demand.step()
+        t("a person's switch made as a failed switch ends is not undone by what the failed switch loads back", ids() == [small], (here, maint.last_use()))
+
+        fresh()
+        demand.put('proj-x', other, 5, rid='x', pid=me)
+        def off_first(model, serve=True, by=None, **k):
+            if by == demand.BY and not late.get('off'):
+                late['off'] = True; maint.switch_off([B]); maint.off_done(maint.switched_off()['at'])
+            return real_started(model, serve, by, **k)
+        with patch.object(maint, 'use_started', side_effect=off_first): demand.step()
+        t('the local models switched off as a switch for a request starts: they stay off, and nothing loads for it',
+          bool(maint.switched_off()) and other not in ids(), (maint.switched_off(), here))
+        maint.switch_on()
+
+        fresh(h.as_loaded(small, 4096, 1))
+        demand.put('proj-f', B, 3, rid='f', pid=me)
+        h.conf['families'][B]['context'] = 8192
+        demand.step(); demand.step()
+        calls = [c.args for c in h.load.call_args_list]
+        t("a family's request loads it with the family's settings as they are now, then is ready: no reloads back and forth",
+          calls == [(B, B, 8192, 4), (B, B + ':2', 8192, 4)] and state('proj-f') == 'ready', (calls, h.requests()))
+        h.conf['families'][B]['context'] = 4096
+
+        fresh(h.as_loaded(other, 8192, 2, state='LOADING'))
+        code, body = demand.put('proj-l', other, 2, context=8192, parallel=2, rid='l', pid=me)
+        demand.step()
+        t('a model LM Studio lists as still loading is not ready, and nothing is loaded over it meanwhile',
+          body.get('state') == 'waiting' and state('proj-l') == 'waiting' and 'loading' in words('proj-l') and not h.load.called, (body, h.requests()))
+        here[0]['state'] = 'IDLE'; demand.step()
+        t('...it is once loaded', state('proj-l') == 'ready', h.requests())
+
+        fresh(h.as_loaded(small, 4096, 1))
+        real_started(other); models.switch_to(other, other, 8192, 2)
+        h.busy(other)
+        real_started(small); code, _ = models.switch_to(small, small, 4096, 1)
+        h.leases.clear()
+        demand.put('proj-h', B, 2, rid='h', pid=me); demand.step()
+        t("a person's switch that is refused leaves the one before it holding the requests",
+          code == 3 and ids() == [other] and state('proj-h') == 'waiting' and 'by hand' in words('proj-h'), (code, here, h.requests()))
+
+        fresh(h.as_loaded(other, 4096, 1))
+        demand.put('proj-o', other, 2, context=8192, parallel=4, rid='o', pid=me); demand.step()
+        went = shape()
+        demand.put('proj-o', other, 0, rid='o', pid=me); demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('a request for a loaded model with other options: afterwards it loads back with the options it had',
+          went == [(other, 8192, 4)] and shape() == [(other, 4096, 1)], (went, here))
+
+        alias = 'test/alias'
+        fresh(h.as_loaded(alias, 4096, 1, key=small))
+        demand.put('proj-a', other, 2, rid='a', pid=me); demand.step()
+        went = ids()
+        demand.put('proj-a', other, 0, rid='a', pid=me); demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('a model loaded under an identifier of its own loads back under it, from its key, with its options',
+          went == [other] and ids() == [alias] and h.load.call_args.args == (small, alias, 4096, 1), (went, here, h.load.call_args))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-s', other, 2, rid='s', pid=me); demand.step()
+        demand.put('proj-s', other, 0, rid='s', pid=me)
+        h.load.side_effect = refuse(small)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        mid, sw = ids(), demand.view()['switched'] or {}
+        h.load.side_effect = h.loading
+        demand.step(now=later(demand.REVERT_AFTER + demand.FAILED_WAIT + 2))
+        t('a model beside the others that fails to load back is tried again later; the record lasts until it is back',
+          mid == [B, B + ':2'] and small in sw.get('before', []) and ids() == [B, B + ':2', small] and demand.view()['switched'] is None,
+          (mid, sw, here, demand.view()))
+
+        fresh(h.as_loaded(alias, 4096, 1, key=other), h.as_loaded(small, 4096, 1), h.as_loaded(other, 4096, 1))
+        h.oldest.side_effect = real_oldest
+        code, said = models.use(other, alias, 4096, 1)
+        h.oldest.side_effect = None
+        t('a swap that LM Studio would carry out on another copy than the one named is refused before anything is unloaded',
+          code == 3 and ids() == sorted([alias, small, other]), (code, said, here))
+
+        fresh()
+        demand.put('proj-q', other, 2, rid='q', pid=me); demand.step()
+        demand.put('proj-q', other, 0, rid='q', pid=me)
+        soon = later(demand.REVERT_AFTER - 5)
+        demand.put('proj-r', other, 1, rid='r', pid=me, now=soon); demand.put('proj-r', other, 0, rid='r', pid=me, now=soon)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        first = ids()
+        demand.step(now=later(2 * demand.REVERT_AFTER))
+        t('a request that came and went between two passes counts: what was there loads back only two minutes after it ended',
+          first == [other] and ids() == [B, B + ':2'], (first, here))
+
+        fresh()
+        h.load.side_effect = refuse(other)
+        demand.put('proj-t', other, 2, rid='t', pid=me)
+        demand.step(now=time.time() - demand.FAILED_WAIT - 5)
+        h.load.reset_mock(); demand.step()
+        t('a failed switch waits its full time from when it ended, however long it took', not any(c.args[0] == other for c in h.load.call_args_list),
+          h.load.call_args_list)
+
+        def doctor(**change):
+            rec = json.load(open(demand.FILE))
+            r = next(iter(rec['requests'].values()))
+            for k, v in change.items():
+                if v is None: r.pop(k, None)
+                else: r[k] = v
+            with open(demand.FILE, 'w') as f: json.dump(rec, f)
+        fresh()
+        demand.put('proj-p', other, 2, rid='p', pid=me); doctor(pid=10**30)
+        try: got = (demand.view()['requests'], demand.step(), demand.put('proj-p2', other, 1, rid='p2', pid=me)[0])
+        except Exception as e: got = e
+        t('a request whose pid is out of range is dropped, and nothing fails over it', isinstance(got, tuple) and not got[0] and got[2] == 200, got)
+
+        fresh()
+        with open(maint.USING, 'w') as f: json.dump(dict(at=1, done='yesterday'), f)
+        demand.put('proj-u', other, 2, rid='u', pid=me)
+        try: got = (demand.step(), maint.using(), maint.use_started(small, True))
+        except Exception as e: got = e
+        t('a malformed switch record (using.json) reads as none: passes and switches go on', isinstance(got, tuple) and bool(got[2]), got)
+        maint.use_done(True)
+
+        fresh()
+        demand.put('proj-z', other, 2, rid='z', pid=me); doctor(queued=0)
+        demand.step()
+        t('a request stored with no work queued is none: nothing switches for it', ids() == [B, B + ':2'] and not h.requests(), (here, h.requests()))
+        demand.put('proj-z', other, 2, rid='z', pid=me); doctor(state=None, words=None)
+        try: got = demand.put('proj-z', other, 2, rid='z', pid=me)
+        except Exception as e: got = e
+        t('a request stored without its state is taken again as new on its renewal, without failing', isinstance(got, tuple) and got[0] == 200, got)
+        code, _ = demand.put('proj-n', other, 1, rid='abc\n', pid=me)
+        t('an id that ends in a line break is refused', code == 400, code)
+
+        fresh()
+        demand.put('proj-v', other, 2, why='card check', rid='v', pid=me)
+        with patch.object(names, 'presenting', return_value=dict(until=time.time() + 60, keep=[])):
+            got = demand.api('proj-v')
+        listed, mine = (got.get('requests') or [{}])[0], (got.get('mine') or [{}])[0]
+        t('the listing (GET /hub/switch-requests) in screenshot mode names projects as the screens do, with no reasons or words; a program still sees its own',
+          listed.get('project') == names.OTHER and not listed.get('why') and not listed.get('words') and mine.get('why') == 'card check', got)
+
+        fresh()
+        nm = os.path.join(box, 'names-demand.json')
+        with open(nm, 'w') as f: json.dump({'projects': {'secret-folder': {'name': 'Private', 'private': True}}}, f)
+        with patch.object(names, 'FILE', nm):
+            names._cache['mtime'] = None
+            demand.put('secret-folder', B, 2, rid='s1', pid=me)
+            demand.put('proj-pub', other, 5, rid='p1', pid=me); demand.step()
+            shown = demand.screen()['requests']
+            h.busy(B, project='secret-folder'); demand.put('secret-folder', B, 0, rid='s1', pid=me); demand.step()
+            shown += demand.screen()['requests'] + demand.api('proj-pub').get('mine', [])
+        names._cache['mtime'] = None
+        said = ' '.join(r['words'] for r in shown)
+        t("another project's name in a request's words is the name the screens give that project", 'Private' in said and 'secret-folder' not in said, shown)
+
+        fresh()
+        demand.put('alpha beta', other, 2, why='first', rid='same', pid=me)
+        demand.put('alpha_beta', other, 3, why='second', rid='same', pid=me)
+        both = h.requests()
+        demand.put('alpha_beta', other, 0, rid='same', pid=me)
+        t('two projects whose names differ only in punctuation keep requests of their own, and withdraw only their own',
+          (both.get('alpha beta') or {}).get('why') == 'first' and (both.get('alpha_beta') or {}).get('why') == 'second' and list(h.requests()) == ['alpha beta'],
+          (both, h.requests()))
+        fresh()
+
+
+def switch_request_races(box):
+    """Switch requests against what changes while the instance manager decides and acts: a person's switch, a request told
+    it is ready, replaced or withdrawn, a load-back cut short, a swap cut short by an error, and odd records."""
+    from localmodels import names
+    real_started, real_done, real_options, real_using = maint.use_started, maint.use_done, models.switch_options, maint.using
+    with demand_box(box) as h:
+        demand, here, other, small, me, ids, later = h.demand, h.here, h.other, h.small, h.me, h.ids, h.later
+        real_marked, unloading = demand._marked, h.unload.side_effect
+        late = {}
+
+        def fresh(*rows):
+            for f in (demand.FILE, maint.USING, maint.OFF):
+                try: os.remove(f)
+                except OSError: pass
+            maint._off_cache.update(mtime=None, rec=None)
+            here[:] = list(rows) or [h.as_loaded(B), h.as_loaded(B + ':2')]
+            h.leases.clear(); late.clear(); h.load.side_effect = h.loading; h.load.reset_mock(); h.unload.side_effect = unloading
+            with models.crashes._state() as st: st['stalled'] = {}
+        fails = lambda *which: (lambda k, i, c, p: (False, 'engine refused') if k in which or i in which else h.loading(k, i, c, p))
+
+        def doctor(**change):
+            rec = json.load(open(demand.FILE))
+            r = next(iter(rec['requests'].values()))
+            r.update(change)
+            with open(demand.FILE, 'w') as f: json.dump(rec, f)
+
+        def after_keeper_loads(model, then):
+            def done(ok_, words_='', **k):
+                rec = maint.last_use() or {}
+                real_done(ok_, words_, **k)
+                if rec.get('by') == demand.BY and rec.get('model') == model and ok_ and not late.get('then'):
+                    late['then'] = True; then()
+            return done
+
+        fresh()
+        demand.put('proj-x', other, 5, rid='x', pid=me)
+        armed = [1]
+        def read_then_person(*a, **k):
+            rows = list(here)
+            if armed and k.get('fresh'):
+                armed.clear()
+                if real_started(small): models.switch_to(small, small, 4096, 1)
+            return rows
+        with patch.object(llmshare, 'loaded', side_effect=lister(read_then_person)): demand.step()
+        u = maint.last_use() or {}
+        t("a person's switch that ends while the instance manager reads the listing is kept: no switch for a request follows it",
+          ids() == [small] and u.get('model') == small and not u.get('by'), (here, u))
+
+        fresh()
+        demand.put('proj-x', other, 5, rid='x', pid=me)
+        real_started(small)
+        def ends_meanwhile(*a, **k):
+            if not late.get('ended'):
+                late['ended'] = True; models.switch_to(small, small, 4096, 1)
+            return real_using(*a, **k)
+        with patch.object(maint, 'using', side_effect=ends_meanwhile): demand.step()
+        if not late.get('ended'): models.switch_to(small, small, 4096, 1)
+        u = maint.last_use() or {}
+        t("a person's switch under way when the instance manager looks is waited for, also when it ends before the manager's would start",
+          ids() == [small] and u.get('model') == small and not u.get('by'), (here, u))
+
+        fresh(h.as_loaded(other, 4096, 1, state='LOADING'))
+        demand.put('proj-l', other, 1, context=4096, parallel=1, rid='l', pid=me)
+        demand.put('proj-s', small, 5, rid='s', pid=me)
+        def ready_meanwhile(*a, **k):
+            if 'told' not in late:
+                here[0] = dict(here[0], state='IDLE')
+                late['told'] = demand.put('proj-m', other, 1, context=4096, parallel=1, rid='m', pid=me)[1]
+            return real_marked(*a, **k)
+        with patch.object(demand, '_marked', side_effect=ready_meanwhile): demand.step()
+        a = late.get('told') or {}
+        t('a request told its model is ready just as a switch is decided keeps that model: the switch waits for the next pass',
+          a.get('state') == 'ready' and other in ids(), (a, here))
+
+        fresh(h.as_loaded(small, 4096, 1))
+        demand.put('proj-b', B, 3, rid='b', pid=me)
+        def first_copy_then_fail(k, i, c, p):
+            if i == B + ':2': return False, 'engine refused'
+            out = h.loading(k, i, c, p)
+            if i == B and 'told' not in late: late['told'] = demand.put('proj-n', B, 1, rid='n', pid=me)[1]
+            return out
+        h.load.side_effect = first_copy_then_fail
+        demand.step()
+        a = late.get('told') or {}
+        t('a request that comes while a switch runs is told to wait, not that its model is ready: the switch may still fail and load back what was there',
+          a.get('state') == 'waiting' and ids() == [small], (a, here))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-c', other, 2, rid='c', pid=me); demand.step()
+        demand.put('proj-c', other, 0, rid='c', pid=me)
+        def person(): real_started(other) and models.switch_to(other, other, 4096, 1)
+        with patch.object(maint, 'use_done', side_effect=after_keeper_loads(B, person)): demand.step(now=later(demand.REVERT_AFTER + 1))
+        t("a person's switch made between loading back the first model and those beside it is kept: nothing more loads beside it",
+          late.get('then') and ids() == [other], (here, maint.last_use()))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-c', other, 2, rid='c', pid=me); demand.step()
+        demand.put('proj-c', other, 0, rid='c', pid=me)
+        def off(): maint.switch_off([B]); maint.off_done(maint.switched_off()['at'])
+        with patch.object(maint, 'use_done', side_effect=after_keeper_loads(B, off)): demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('the local models switched off between loading back the first model and those beside it: nothing more loads',
+          late.get('then') and small not in ids(), (here, maint.switched_off()))
+        maint.switch_on()
+
+        fresh(h.as_loaded(small, 4096, 1))
+        nm = os.path.join(box, 'names-races.json')
+        with open(nm, 'w') as f: json.dump({'projects': {'secret-folder': {'name': 'Private', 'private': True}}}, f)
+        with patch.object(names, 'FILE', nm):
+            names._cache['mtime'] = None
+            demand.put('proj-pv', B, 3, rid='pv', pid=me)
+            def copy_fails_as_a_run_starts(k, i, c, p):
+                if i == B + ':2': h.busy(B, project='secret-folder'); return False, 'engine refused'
+                return h.loading(k, i, c, p)
+            h.load.side_effect = copy_fails_as_a_run_starts
+            demand.step()
+            words = (real_using() or {}).get('words', '')
+            kept = (demand._read()['failed'].get(B) or {}).get('words', '')
+            shown = llmshare.shown(words, names.project)
+        names._cache['mtime'] = None
+        bare = re.sub('\x1f[^\x1f]*\x1f', '', words)
+        t("a failed switch's words keep another project's name marked, in its record and the switch requests', for each screen to name it",
+          'secret-folder' in words and 'secret-folder' not in bare and '\x1fsecret-folder\x1f' in kept and 'Private' in shown, (words, kept))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-p', other, 2, rid='p', pid=me); demand.step()
+        demand.put('proj-p', other, 0, rid='p', pid=me)
+        h.load.side_effect = fails(B + ':2')
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        mid = demand.view()['switched']
+        h.load.side_effect = h.loading
+        demand.step(now=later(demand.REVERT_AFTER + demand.FAILED_WAIT + 2))
+        t('a load-back that fails part-way keeps what is still to load, and loads it on a later pass', mid is not None and small in ids(), (mid, here))
+
+        fresh(h.as_loaded(small, 4096, 1), h.as_loaded(other, 4096, 1))
+        demand.put('proj-e', B, 2, rid='e', pid=me)
+        def cut_short(ident):
+            if ident == other: raise http.client.IncompleteRead(b'')
+            return unloading(ident)
+        h.unload.side_effect = cut_short
+        demand.step()
+        t('a switch cut short by an error among its unloads loads back what it unloaded, before its outcome is recorded',
+          ids() == sorted([small, other]) and (real_using() or {}).get('ok') is False, (here, real_using()))
+
+        fresh()
+        def replaced_while_checked(*a, **k):
+            if not late.get('again'):
+                late['again'] = True
+                demand.put('proj-w', other, 0, rid='w', pid=me)
+                demand.put('proj-w', small, 2, rid='w', pid=me, now=time.time() + 1)
+            return real_options(*a, **k)
+        with patch.object(models, 'switch_options', side_effect=replaced_while_checked):
+            demand.put('proj-w', other, 4, rid='w', pid=me)
+        t('a request still being checked when its program withdrew it and asked for another model does not replace the newer one',
+          (h.requests().get('proj-w') or {}).get('model') == small, h.requests())
+
+        fresh()
+        demand.put('proj-r', other, 5, rid='r', pid=me)
+        def replaced_meanwhile(*a, **k):
+            if not late.get('r'):
+                late['r'] = True; demand.put('proj-r', small, 5, rid='r', pid=me)
+            return real_marked(*a, **k)
+        with patch.object(demand, '_marked', side_effect=replaced_meanwhile): demand.step()
+        t('a request replaced after the pass looked is not switched for: nothing loads for the model it no longer asks for',
+          other not in ids() and not h.load.called, (here, h.requests()))
+
+        fresh()
+        demand.put('proj-q', other, 2, rid='q', pid=me); demand.step()
+        demand.put('proj-q', other, 0, rid='q', pid=me)
+        at = later(demand.REVERT_AFTER + 1)
+        def came_and_went(*a, **k):
+            if not late.get('q'):
+                late['q'] = True
+                demand.put('proj-q2', small, 1, rid='q2', pid=me, now=at); demand.put('proj-q2', small, 0, rid='q2', pid=me, now=at)
+            return real_marked(*a, **k)
+        with patch.object(demand, '_marked', side_effect=came_and_went): demand.step(now=at)
+        first = ids()
+        demand.step(now=at + demand.REVERT_AFTER + 1)
+        t('a request that comes and goes as a load-back is decided defers it: what was there loads back two minutes after that request ended',
+          first == [other] and ids() == [B, B + ':2'], (first, here))
+
+        fresh(h.as_loaded(other, 4096, 1), h.as_loaded(small, 4096, 1))
+        demand.put('proj-k', B, 2, rid='k', pid=me)
+        h.load.side_effect = fails(B, small)
+        demand.step()
+        demand.put('proj-k', B, 0, rid='k', pid=me)
+        h.load.side_effect = h.loading; h.load.reset_mock()
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('a model that failed to load back as a failed switch was undone is tried again only after its full wait',
+          not any(c.args[1] == small for c in h.load.call_args_list), h.load.call_args_list)
+
+        fresh()
+        demand.put('proj-st', other, 2, rid='st', pid=me)
+        def stalls(k, i, c, p):
+            out = h.loading(k, i, c, p)
+            if i == other:
+                with models.crashes._state() as st: st.setdefault('stalled', {})[other] = dict(at=time.time())
+            return out
+        h.load.side_effect = stalls
+        demand.step()
+        sw = demand.view()['switched'] or {}
+        with models.crashes._state() as st: st['stalled'] = {}
+        t('a switch whose new copy stalls as it loads still counts as made: what was there is kept to load back',
+          ids() == [other] and sw.get('before') == [B], (here, sw))
+
+        fresh()
+        with open(maint.USING, 'w') as f: json.dump(dict(v=1, at=time.time(), pid=me, done=None), f)
+        demand.put('proj-m2', other, 2, rid='m2', pid=me)
+        try: demand.step(); err = None
+        except Exception as e: err = e
+        t('a switch record (using.json) without its model reads as none: the passes go on', err is None and other in ids(), (err, here))
+
+        fresh()
+        demand.put('proj-e2', other, 2, rid='e2', pid=me); doctor(model='', model_key=small)
+        demand.step()
+        t('a request stored with an empty model is none: nothing switches for it', small not in ids() and not h.requests(), (here, h.requests()))
+
+        fresh()
+        demand.put('proj-g', other, 2, rid='g', pid=me); demand.step()
+        demand.put('proj-g', other, 0, rid='g', pid=me)
+        h.busy(other)
+        demand.step(now=later(demand.REVERT_AFTER + 2 * 3600))
+        held = demand.view()['switched']
+        h.leases.clear()
+        demand.step(now=later(demand.REVERT_AFTER + 2 * 3600 + 60))
+        t('a load-back held up by a run for over an hour waits for it, then loads back: waiting on a run is not failing',
+          held is not None and ids() == [B, B + ':2'], (held, here))
+        fresh()
+
+
+def switch_request_hazards(box):
+    """Switch requests against a listing older than the last switch's record, one that cannot be read, a switch that runs
+    long, maintenance and a switch-off while a switch waits, models that fail to load, and requests that change or go."""
+    real_started, real_done, real_options, real_swapping = maint.use_started, maint.use_done, models.switch_options, llmshare.swapping
+    with demand_box(box) as h:
+        demand, here, other, small, me, ids, later = h.demand, h.here, h.other, h.small, h.me, h.ids, h.later
+        real_marked, unloading = demand._marked, h.unload.side_effect
+        late = {}
+
+        def fresh(*rows):
+            for f in (demand.FILE, maint.USING, maint.OFF):
+                try: os.remove(f)
+                except OSError: pass
+            maint._off_cache.update(mtime=None, rec=None)
+            here[:] = list(rows) or [h.as_loaded(B), h.as_loaded(B + ':2')]
+            h.leases.clear(); late.clear(); h.load.side_effect = h.loading; h.load.reset_mock(); h.unload.side_effect = unloading
+            with models.crashes._state() as st: st['stalled'] = {}
+        fails = lambda *which: (lambda k, i, c, p: (False, 'engine refused') if k in which or i in which else h.loading(k, i, c, p))
+
+        @contextlib.contextmanager
+        def as_swap_waits(meanwhile):
+            def swapping(wait=120):
+                if not late.get('swap'): late['swap'] = True; meanwhile()
+                return real_swapping(wait=wait)
+            with patch.object(llmshare, 'swapping', side_effect=swapping): yield
+
+        fresh()
+        stale = list(here)
+        real_started(small); models.switch_to(small, small, 4096, 1)
+        demand.put('proj-sl', other, 3, rid='sl', pid=me)
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here) if k.get('force') else list(stale))): demand.step()
+        t("a switch is decided on a listing read after the last switch's record, never a cached one from before it: a person's model stays",
+          ids() == [small], (here, maint.last_use()))
+
+        fresh()
+        def same_id_meanwhile(*a, **k):
+            if not late.get('b'):
+                late['b'] = True; late['first'] = demand.put('proj-id', B, 2, rid='same', pid=me)[1]
+            return real_options(*a, **k)
+        with patch.object(models, 'switch_options', side_effect=same_id_meanwhile):
+            got = demand.put('proj-id', other, 4, rid='same', pid=me)[1]
+        t('a call whose request another call for the same id replaced while it was checked is not told the other model is ready',
+          (late.get('first') or {}).get('state') == 'ready' and got.get('state') != 'ready', (got, late.get('first')))
+
+        fresh(h.as_loaded(other, 4096, 1, state='LOADING'))
+        demand.put('proj-l', other, 1, context=4096, parallel=1, rid='l', pid=me)
+        demand.put('proj-s', small, 5, rid='s', pid=me)
+        def changed_and_back(*a, **k):
+            if 'told' not in late:
+                here[0] = dict(here[0], state='IDLE')
+                demand.put('proj-l', other, 1, context=2048, parallel=1, rid='l', pid=me)
+                late['told'] = demand.put('proj-l', other, 1, context=4096, parallel=1, rid='l', pid=me)[1]
+            return real_marked(*a, **k)
+        with patch.object(demand, '_marked', side_effect=changed_and_back): demand.step()
+        a = late.get('told') or {}
+        t('a request changed and changed back after the pass looked, then told its model is ready, keeps that model',
+          a.get('state') == 'ready' and other in ids(), (a, here))
+
+        fresh(h.as_loaded(small, 4096, 1))
+        stale = list(here)
+        demand.put('proj-f', B, 2, rid='f', pid=me)
+        def second_copy_fails_unseen(k, i, c, p):
+            if i == B + ':2': late['blind'] = True; return False, 'engine refused'
+            return h.loading(k, i, c, p)
+        h.load.side_effect = second_copy_fails_unseen
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(stale) if late.get('blind') else list(here),
+                                                                  lambda **k: not late.get('blind'))), \
+             patch.object(llmshare, 'read_ok', side_effect=lambda: not late.get('blind')):
+            demand.step()
+        h.load.side_effect = h.loading
+        demand.put('proj-f', B, 0, rid='f', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('a failed switch whose listing cannot be read afterwards keeps what is to load back, and loads it once the listing reads again',
+          small in ids(), (here, demand.view()['switched']))
+
+        fresh()
+        now0 = time.time()
+        def record(**k):
+            with open(maint.USING, 'w') as f:
+                json.dump(dict(dict(v=1, at=now0 - 7200, pid=me, model=other, serve=True, by=None, done=None, ok=None, words=''), **k), f)
+        record(beat=now0 - 30); live = maint.running(maint.last_use())
+        record(beat=now0 - 1200); dead = maint.running(maint.last_use())
+        t('a switch whose process still reports in counts as under way however long it runs; one that stopped reporting does not',
+          live and not dead, (live, dead))
+
+        fresh(h.as_loaded(small, 4096, 1))
+        real_started(B)
+        def newer_reservation(k, i, c, p):
+            if not late.get('r2'):
+                late['r2'] = True; os.remove(maint.USING); real_started(other)
+            return h.loading(k, i, c, p)
+        h.load.side_effect = newer_reservation
+        models.switch_to(B, B, 4096, 4)
+        u = maint.last_use() or {}
+        t('a switch records its outcome on its own reservation only, never on one made after it', u.get('model') == other and not u.get('done'), u)
+
+        fresh(h.as_loaded(small, 4096, 1))
+        real_started(B)
+        h.load.side_effect = lambda k, i, c, p: (time.sleep(0.15), h.loading(k, i, c, p))[1]
+        with patch.object(maint, 'BEAT', 0.05, create=True): models.switch_to(B, B, 4096, 4)
+        u = maint.last_use() or {}
+        t('a switch under way reports in while it runs', u.get('ok') and (u.get('beat') or 0) > u.get('at', 0), u)
+
+        fresh()
+        with demand._record(time.time()) as rec: rec['switching'] = dict(model=other, drop=[B], pid=me, at=time.time() - 4000)
+        told = demand.put('proj-mk', B, 1, rid='mk', pid=me)[1]
+        t("a switch's mark lasts while its process runs, however long the switch takes: a request that comes then is told to wait",
+          told.get('state') == 'waiting', told)
+
+        fresh(h.as_loaded(small, 4096, 1))
+        demand.put('proj-mt', B, 2, rid='mt', pid=me)
+        with as_swap_waits(lambda: maint.announce(start=time.time(), minutes=10, why='deploy')): demand.step()
+        maint.end()
+        t('maintenance that begins while a switch waits for the swap lock stops it before anything is unloaded', ids() == [small], here)
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-es', other, 2, rid='es', pid=me); demand.step()
+        demand.put('proj-es', other, 0, rid='es', pid=me)
+        started_while_off = []
+        def off_after_first(ok_, words_='', **k):
+            rec = maint.last_use() or {}
+            real_done(ok_, words_, **k)
+            if rec.get('by') == demand.BY and rec.get('model') == B and ok_ and not late.get('off'):
+                late['off'] = True; maint.switch_off([B]); maint.off_done(maint.switched_off()['at'])
+        models.ensure_server.side_effect = lambda *a, **k: started_while_off.append(bool(maint.switched_off())) or True
+        with patch.object(maint, 'use_done', side_effect=off_after_first): demand.step(now=later(demand.REVERT_AFTER + 1))
+        models.ensure_server.side_effect = None
+        maint.switch_on()
+        t("loading back stops for a switch-off before it would start LM Studio's server", late.get('off') and True not in started_while_off,
+          started_while_off)
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-h', other, 2, rid='h', pid=me); demand.step()
+        demand.put('proj-h', other, 0, rid='h', pid=me)
+        t1 = later(demand.REVERT_AFTER + 1)
+        h.load.side_effect = fails(small)
+        demand.step(now=t1)
+        h.load.side_effect = h.loading
+        demand.put('proj-h2', other, 2, rid='h2', pid=me, now=t1 + 30); demand.step(now=t1 + 30)
+        demand.put('proj-h2', other, 0, rid='h2', pid=me, now=t1 + 3700)
+        demand.step(now=t1 + 3700 + demand.REVERT_AFTER + 1)
+        t('a later switch starts loading back afresh: a failure before it does not count once its request ran for an hour',
+          ids() == sorted([B, B + ':2', small]), (here, demand.view()['switched']))
+
+        fresh()
+        demand.put('proj-g2', other, 2, rid='g2', pid=me); demand.step()
+        demand.put('proj-g2', other, 0, rid='g2', pid=me)
+        t1 = later(demand.REVERT_AFTER + 1)
+        h.unload.side_effect = lambda ident: (True, 'ok')
+        demand.step(now=t1)
+        h.unload.side_effect = unloading
+        h.busy(other)
+        for dt in (demand.FAILED_WAIT + 1, 3600, 2 * 3600): demand.step(now=t1 + dt)
+        h.leases.clear()
+        demand.step(now=t1 + 2 * 3600 + 60)
+        t('a load-back held up by a run after a failed try is tried again once the run ends: waiting on a run is not failing',
+          ids() == [B, B + ':2'], (here, demand.view()['switched']))
+
+        fresh()
+        demand.put('proj-o', other, 2, rid='o', pid=me); demand.step()
+        t0 = time.time()
+        demand.put('proj-o', other, 0, rid='o', pid=me, now=t0)
+        demand.put('proj-o2', small, 2, rid='o2', pid=me, now=t0 + 10)
+        def withdrawn_then_refused():
+            demand.put('proj-o2', small, 0, rid='o2', pid=me, now=t0 + 100); h.busy(other)
+        with as_swap_waits(withdrawn_then_refused): demand.step(now=t0 + 10)
+        h.leases.clear()
+        demand.step(now=t0 + 10 + demand.REVERT_AFTER + 1)
+        t('a switch refused after its request was withdrawn keeps the withdrawal: what was there loads back two minutes after it, not before',
+          ids() == [other], (here, demand.view()['switched']))
+
+        fresh(h.as_loaded(small, 4096, 1))
+        demand.put('proj-9', B, 3, rid='9', pid=me)
+        h.load.side_effect = fails(B, small)
+        demand.step()
+        demand.put('proj-9c', other, 2, rid='9c', pid=me)
+        h.load.side_effect = fails(B, small, other); h.load.reset_mock()
+        demand.step(now=time.time() + 30)
+        t('a model that failed to load back is not tried again by the next failed switch before its wait is over',
+          h.load.called and not any(c.args[1] == small for c in h.load.call_args_list), h.load.call_args_list)
+        fresh()
+
+
+def switch_request_fences(box):
+    """A forced listing while a read is under way or as another process's is taken in, a switch whose reservation a later
+    one took (also as it drains or switches the local models on), maintenance that begins once a switch holds the swap
+    lock, listings that fail as a switch ends, load-backs that half succeed, and requests that shrink, go or renew as a
+    switch starts or a pass reads."""
+    class Waited:
+        """llmshare._ps_lock, telling when a caller waits for it."""
+        def __init__(self): self.lock, self.waiting = threading.Lock(), threading.Event()
+        def acquire(self, blocking=True, timeout=-1):
+            if blocking and self.lock.locked(): self.waiting.set()
+            return self.lock.acquire(blocking, timeout)
+        def release(self): self.lock.release()
+    saved, entered, release, calls, got, lock = dict(llmshare._ps), threading.Event(), threading.Event(), [], {}, Waited()
+    def ps():
+        calls.append(1)
+        if len(calls) == 1: entered.set(); release.wait(5); return [row('test/old')], True
+        return [row('test/new')], True
+    with patch.object(llmshare, '_lms_ps', side_effect=ps), patch.object(llmshare, '_publish_listing'), patch.object(llmshare, '_ps_lock', lock), \
+         patch.object(llmshare, '_adopt'), patch.object(llmshare, 'api_models', return_value=None):
+        first = threading.Thread(target=lambda: llmshare.loaded(fresh=True, force=True)); first.start(); entered.wait(5)
+        second = threading.Thread(target=lambda: got.update(rows=llmshare.loaded(fresh=True, force=True))); second.start()
+        lock.waiting.wait(5); release.set(); first.join(5); second.join(5)   # the second call began while the first read ran
+    llmshare._ps.clear(); llmshare._ps.update(saved)
+    t('a forced listing comes from a read begun after the call, never from one already under way',
+      lock.waiting.is_set() and [r['id'] for r in got.get('rows') or []] == ['test/new'], (got, len(calls)))
+
+    class Adopting(dict):
+        """llmshare._ps, with another process's listing taken in (_adopt) just as this thread's failed read is recorded."""
+        def update(self, *a, **k):
+            super().update(*a, **k)
+            if k.get('ok') is False and not self.get('adopted'):
+                super().update(rows=[row('test/adopted')], at=self['adopt_at'], good_at=self['adopt_at'], ok=True, adopted=True)
+    t0 = time.time()
+    with patch.object(llmshare, '_ps', Adopting(saved, rows=[row('test/old')], ok=True, good_at=t0 - 100, at=t0 - 100, tried=0.0, adopt_at=t0 - 0.5)), \
+         patch.object(llmshare, '_lms_ps', return_value=([], False)), patch.object(llmshare, '_publish_listing'), patch.object(llmshare, '_adopt'):
+        read = llmshare.loaded(fresh=True, force=True, sure=True)
+    t("a forced read that fails says so, also when another process's older listing is taken in as it is recorded", read[1] is False, read)
+
+    real_started, real_swapping = maint.use_started, llmshare.swapping
+    with demand_box(box) as h:
+        demand, here, other, small, me, ids, later = h.demand, h.here, h.other, h.small, h.me, h.ids, h.later
+        real_marked, real_use, unloading = demand._marked, models.use, h.unload.side_effect
+        late = {}
+
+        def fresh(*rows):
+            for f in (demand.FILE, maint.USING, maint.OFF):
+                try: os.remove(f)
+                except OSError: pass
+            maint._off_cache.update(mtime=None, rec=None); maint._cache.update(mtime=None, rec=None)
+            here[:] = list(rows) or [h.as_loaded(B), h.as_loaded(B + ':2')]
+            h.leases.clear(); late.clear(); h.load.side_effect = h.loading; h.load.reset_mock(); h.unload.side_effect = unloading
+            with models.crashes._state() as st: st['stalled'] = {}
+        fails = lambda *which: (lambda k, i, c, p: (False, 'engine refused') if k in which or i in which else h.loading(k, i, c, p))
+
+        def taken_since(lapsed, model):
+            """A later switch (a person's, to `model`) reserved and ended after the one reserved at `lapsed`."""
+            with open(maint.USING) as f: rec = json.load(f)
+            with open(maint.USING, 'w') as f:
+                json.dump(dict(rec, at=lapsed + 1, beat=lapsed + 1, model=model, by=None, done=lapsed + 2, ok=True, words=f'{model} loaded'), f)
+            maint._cache.update(mtime=None, rec=None)
+
+        @contextlib.contextmanager
+        def as_swap_waits(meanwhile):
+            def swapping(wait=120):
+                if not late.get('swap'): late['swap'] = True; meanwhile()
+                return real_swapping(wait=wait)
+            with patch.object(llmshare, 'swapping', side_effect=swapping): yield
+
+        fresh(h.as_loaded(small, 4096, 1))
+        lapsed = real_started(other)
+        taken_since(lapsed, small)
+        code, words = models.switch_to(other, other, 8192, 2, at=lapsed)
+        u = maint.last_use() or {}
+        t('a switch whose reservation a later switch took changes nothing: what that switch loaded stays, and so does its record',
+          code == 3 and ids() == [small] and u.get('at') == lapsed + 1 and u.get('ok') is True, (code, words, here, u))
+
+        fresh(h.as_loaded(small, 4096, 1))
+        lapsed = real_started(other, False)
+        taken_since(lapsed, small)
+        with patch.dict(h.conf, peers=[dict(name='peer', url='http://127.0.0.1:9')]), \
+             patch.object(models, '_drain_to_peers', return_value=None) as drain, patch.object(models, 'catalog', return_value=dict(models=[])):
+            code, words = models.switch_to(other, other, 8192, 2, serve=False, at=lapsed)
+        t('a manual-use switch whose reservation a later switch took neither switches the local models off nor on again',
+          code == 3 and not drain.called and not maint.switched_off() and ids() == [small], (code, words, drain.call_args_list, here))
+
+        fresh()
+        demand.put('proj-ml', other, 3, rid='ml', pid=me)
+        def maintenance_on_listing(**k):
+            if k.get('force') and late.get('swap') and not late.get('maint'):
+                late['maint'] = True; maint.announce(start=time.time(), minutes=10, why='deploy')
+            return list(here)
+        try:
+            with as_swap_waits(lambda: None), patch.object(llmshare, 'loaded', side_effect=lister(maintenance_on_listing)): demand.step()
+        finally: maint.end()
+        t("maintenance that begins while a switch reads LM Studio's listing stops it before anything is unloaded",
+          late.get('maint') and ids() == [B, B + ':2'], (here, maint.last_use()))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-es', other, 3, rid='es', pid=me); demand.step()
+        demand.put('proj-es', other, 0, rid='es', pid=me)
+        def server_starts(why='after a load'):
+            if 'switch requests' in why: maint.announce(start=time.time(), minutes=10, why='deploy')
+            return True
+        try:
+            with patch.object(models, 'ensure_server', side_effect=server_starts): demand.step(now=later(demand.REVERT_AFTER + 1))
+        finally: maint.end()
+        t("loading back stops for maintenance that begins while LM Studio's server starts: nothing more is loaded",
+          B in ids() and small not in ids(), (here, demand.view()['switched']))
+
+        fresh()
+        demand.put('proj-rk', other, 3, rid='rk', pid=me)
+        def other_fails(k, i, c, p):
+            if i == other: late['failed'] = True; return False, 'engine refused'
+            return h.loading(k, i, c, p)
+        h.load.side_effect = other_fails
+        stale = [h.as_loaded(B), h.as_loaded(B + ':2')]
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(stale) if late.get('failed') else list(here),
+                                                                  lambda **k: not late.get('failed'))), \
+             patch.object(llmshare, 'read_ok', return_value=True):
+            demand.step()
+        h.load.side_effect = h.loading
+        demand.put('proj-rk', other, 0, rid='rk', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('a switch whose own last listing failed, while another read answered, keeps what is to load back: it decides on its own read',
+          B in ids(), (here, demand.view()['switched']))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1))
+        demand.put('proj-r7', other, 3, rid='r7', pid=me)
+        def first_back_then_blind(*a, **k):
+            out = real_use(*a, **k)
+            if (a[1] if len(a) > 1 else k.get('ident')) == B: late.update(blind=True, stale=list(here))
+            return out
+        h.load.side_effect = fails(other)
+        with patch.object(models, 'use', side_effect=first_back_then_blind), \
+             patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(late['stale']) if late.get('blind') else list(here),
+                                                                  lambda **k: not late.get('blind'))), \
+             patch.object(llmshare, 'read_ok', side_effect=lambda: not late.get('blind')):
+            demand.step()
+        kept = small not in ids()
+        h.load.side_effect = h.loading; late['blind'] = False
+        demand.put('proj-r7', other, 0, rid='r7', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t("a failed switch loads nothing more once LM Studio's listing cannot be read: the rest loads back once it reads again",
+          kept and B in ids() and small in ids(), (kept, here, demand.view()['switched']))
+
+        now0 = time.time()
+        def back_due(before, fails_):
+            fresh(h.as_loaded(other, 8192, 2))
+            with demand._record(now0) as rec:
+                rec['switched'] = dict(model=other, before=before, loads={b: [b, 4096, 4 if b == B else 1] for b in before}, at=now0 - 600,
+                                       wanted=now0 - 600, phase='back', left=list(before), words='', fails=fails_)
+        back_due([B, small], demand.BACK_TRIES - 1)
+        h.load.side_effect = fails(small)
+        demand.step(now=now0)
+        sw = demand._read()['switched'] or {}
+        t('a load-back try that loads one model and fails another is one failed try since it loaded one: the other is tried again',
+          B in ids() and sw.get('fails') == 1 and sw.get('left') == [small], (here, sw))
+
+        back_due([B], demand.BACK_TRIES - 1)
+        h.load.side_effect = fails(B)
+        out = demand.step(now=now0)
+        t('the failed try that ends a load-back says so among what its pass did',
+          demand._read()['switched'] is None and any('not loaded back after' in w for w in out), out)
+
+        fresh()
+        demand.put('proj-w8', other, 3, rid='w8', pid=me)
+        def withdrawn_as_it_starts(*a, **k):
+            if not late.get('w'): late['w'] = True; demand.put('proj-w8', other, 0, rid='w8', pid=me, now=now0 + 30)
+            return real_started(*a, **k)
+        with patch.object(maint, 'use_started', side_effect=withdrawn_as_it_starts): demand.step(now=now0)
+        sw = demand._read()['switched'] or {}
+        t('a request withdrawn as its switch starts keeps its time: what was there loads back two minutes after the withdrawal',
+          other in ids() and sw.get('wanted', 0) >= now0 + 30, (here, sw))
+
+        fresh()
+        demand.put('proj-q9', other, 9, rid='q9', pid=me)
+        demand.put('proj-q8', small, 8, rid='q8', pid=me)
+        def fewer_meanwhile(*a, **k):
+            if not late.get('q'): late['q'] = True; demand.put('proj-q9', other, 1, rid='q9', pid=me)
+            return real_marked(*a, **k)
+        with patch.object(demand, '_marked', side_effect=fewer_meanwhile): demand.step()
+        first_, told = ids(), h.requests()['proj-q9']['state']
+        demand.step()
+        t('a request whose queued work drops after the pass looked does not go first on its old count, and once that switch does not start it is told it waits: the next pass decides on the new one',
+          first_ == [B, B + ':2'] and told == 'waiting' and small in ids() and other not in ids(), (first_, told, here))
+
+        peers = [dict(name='peer', url='http://127.0.0.1:9')]
+        def off_writes(force, why, peers_only):
+            maint.switch_off([B], why, peers=peers_only); return 200, dict(ok=True)
+        drains = lambda: (patch.dict(h.conf, peers=peers), patch.object(models, '_switch_off', side_effect=off_writes),
+                          patch.object(models, 'off_pass', side_effect=lambda off: maint.off_done(off['at'])))
+        fresh(h.as_loaded(small, 4096, 1))
+        lapsed = real_started(other, False)
+        def models_then_taken():
+            taken_since(lapsed, small); return dict(models=[])
+        a, b, c = drains()
+        with a, b as off_, c, patch.object(models, 'catalog', side_effect=models_then_taken):
+            code, words = models.switch_to(other, other, 8192, 2, serve=False, at=lapsed)
+        t('a manual-use switch whose reservation a later switch took as it read the models does not switch the local models off',
+          code == 3 and not off_.called and not maint.switched_off() and ids() == [small], (code, words, off_.call_args_list, here))
+
+        fresh()
+        lapsed = real_started(other, False)
+        h.load.side_effect = fails(other)
+        real_on = models.switch_on
+        def taken_first(*a_, **k_):
+            late['taken'] = True; taken_since(lapsed, small); return real_on(*a_, **k_)
+        a, b, c = drains()
+        with a, b, c, patch.object(models, 'catalog', return_value=dict(models=[])), patch.object(models, 'switch_on', side_effect=taken_first):
+            code, words = models.switch_to(other, other, 8192, 2, serve=False, at=lapsed)
+        h.load.side_effect = h.loading
+        t('a failed manual-use switch whose reservation a later switch took as it went to switch the local models on does not: they stay as the later one left them',
+          code == 1 and late.get('taken') and 'later model switch' in words and maint.switched_off() and B not in ids(), (code, words, here, maint.switched_off()))
+
+        fresh()
+        demand.put('proj-m2', other, 3, rid='m2', pid=me)
+        planned = []
+        def order_checked(rows, i):
+            planned.append(i); return None
+        def maintenance_after_planning(**k):
+            if k.get('force') and len(planned) == 2 and not late.get('m2'):   # both unloads planned: the read just before the first
+                late['m2'] = True; maint.announce(start=time.time(), minutes=10, why='deploy')
+            return list(here)
+        try:
+            with patch.object(models.recycle, 'oldest_first', side_effect=order_checked), \
+                 patch.object(llmshare, 'loaded', side_effect=lister(maintenance_after_planning)): demand.step()
+        finally: maint.end()
+        t("maintenance that begins as a switch checks LM Studio's listing just before its first unload stops it: nothing is unloaded",
+          late.get('m2') and ids() == [B, B + ':2'], (planned, here, maint.last_use()))
+
+        fresh(); here.clear()
+        demand.put('proj-m3', other, 3, rid='m3', pid=me)
+        def listed_as_maintenance_begins():
+            if late.get('swap') and not late.get('m3'): late['m3'] = True; maint.announce(start=time.time(), minutes=10, why='deploy')
+            return {r['id'] for r in here}
+        try:
+            with as_swap_waits(lambda: None), patch.object(models, '_listed', side_effect=listed_as_maintenance_begins): demand.step()
+        finally: maint.end()
+        t('...and, with nothing to unload, maintenance that begins as it lists the models just before its first load: nothing is loaded',
+          late.get('m3') and here == [], (here, maint.last_use()))
+
+        back_due([B, small], demand.BACK_TRIES - 1)
+        h.load.side_effect = fails(B + ':2')
+        demand.step(now=now0)
+        sw = demand._read()['switched'] or {}
+        h.load.side_effect = h.loading
+        demand.step(now=now0 + 30)
+        t("a load-back try whose family's first copy loads before its second fails made progress: the count starts again, and the rest loads",
+          B in ids() and sw.get('fails') == 1 and small in ids(), (sw, here))
+
+        fresh(h.as_loaded(other, 8192, 2))
+        demand.put('proj-r6', other, 5, context=8192, parallel=2, rid='r6', pid=me)
+        ready = h.requests()['proj-r6']['state']
+        here[:] = [h.as_loaded(B), h.as_loaded(B + ':2')]
+        def renewed_as_read(**k):
+            if k.get('force') and not late.get('r6'):
+                late['r6'] = True; demand.put('proj-r6', other, 4, context=8192, parallel=2, rid='r6', pid=me)
+            return list(here)
+        with patch.object(llmshare, 'loaded', side_effect=lister(renewed_as_read)): demand.step()
+        r = h.requests()['proj-r6']
+        t("a ready request whose model was unloaded is no longer told it is ready, also when a renewal changed its count as the pass read the listing",
+          ready == 'ready' and late.get('r6') and r['state'] in ('waiting', 'switching') and r['queued'] == 4, (ready, r))
+
+        fresh()
+        demand.put('proj-n2', other, 3, context=8192, parallel=2, rid='n2', pid=me)
+        def loaded_meanwhile():                          # as the switch waits for the swap lock
+            here[:] = [h.as_loaded(other, 8192, 2)]; maint.announce(start=time.time(), minutes=10, why='deploy')
+        try:
+            with as_swap_waits(loaded_meanwhile), patch.object(models, 'ensure_server', return_value=True) as server: demand.step()
+        finally: maint.end()
+        u, r = maint.last_use(), h.requests()['proj-n2']
+        t('a switch whose model another caller loaded while it waited, as maintenance began, is refused: no server start, no success recorded',
+          late.get('swap') and not server.called and not (u and u.get('ok')) and 'maintenance' in (r.get('words') or '')
+          and other not in demand._read()['failed'], (server.call_args_list, u, r))
+
+        fresh()
+        demand.put('proj-n4', other, 3, rid='n4', pid=me)
+        planned.clear()
+        def maintenance_then_blind(**k):
+            if k.get('force') and late.get('swap'):
+                if not late.get('m4'): late['m4'] = True; maint.announce(start=time.time(), minutes=10, why='deploy')
+                elif len(planned) == 2: late['blind'] = True   # LM Studio's listing fails at the check just before the first unload
+            return list(here)
+        try:
+            with as_swap_waits(lambda: None), patch.object(models.recycle, 'oldest_first', side_effect=order_checked), \
+                 patch.object(llmshare, 'loaded', side_effect=lister(maintenance_then_blind, lambda **k: not late.get('blind'))), \
+                 patch.object(llmshare, 'read_ok', side_effect=lambda: not late.get('blind')):
+                demand.step()
+        finally: maint.end()
+        u, r4 = maint.last_use(), h.requests()['proj-n4']
+        t('a switch that cannot read the listing again once maintenance began is refused, not failed: its model gets no ten-minute wait',
+          late.get('blind') and 'maintenance' in (r4.get('words') or '') and not (u and u.get('ok')) and other not in demand._read()['failed']
+          and ids() == [B, B + ':2'], (r4, u, demand._read()['failed'], here))
+
+        fresh()
+        demand.put('proj-n7', other, 3, rid='n7', pid=me)
+        def omitted_after_maintenance(**k):
+            if k.get('force') and late.get('swap'):
+                if not late.get('m7'): late['m7'] = True; maint.announce(start=time.time(), minutes=10, why='deploy'); return list(here)
+                late['omitted'] = late.get('omitted', 0) + 1
+                return [r for r in here if r['id'] not in (B, B + ':2')]     # `lms ps` leaves out what LM Studio's API still lists
+            return list(here)
+        h.unload.reset_mock()
+        try:
+            with as_swap_waits(lambda: None), patch.object(llmshare, 'loaded', side_effect=lister(omitted_after_maintenance, lambda **k: True)), \
+                 patch.object(llmshare, 'read_ok', return_value=True):
+                demand.step()
+        finally: maint.end()
+        u, r7 = maint.last_use(), h.requests()['proj-n7']
+        t("a switch whose two listings disagree, so it unloads nothing, is refused, not failed, once maintenance began: its model gets no ten-minute wait",
+          late.get('omitted', 0) >= 4 and 'maintenance' in (r7.get('words') or '') and not (u and u.get('ok')) and other not in demand._read()['failed']
+          and ids() == [B, B + ':2'] and not h.unload.called, (late.get('omitted'), r7, u, demand._read()['failed'], here))
+
+        back_due([B, small], demand.BACK_TRIES - 1)
+        def second_fails_then_blind(k, i, c, p):
+            if i == B + ':2': late['blind'] = True; return False, 'engine refused'
+            return h.loading(k, i, c, p)
+        h.load.side_effect = second_fails_then_blind
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here), lambda **k: not late.get('blind'))):
+            demand.step(now=now0)
+        sw = demand._read()['switched'] or {}
+        h.load.side_effect = h.loading; late['blind'] = False
+        demand.step(now=now0 + 30)
+        t("a load-back try whose outcome LM Studio's listing could not tell counts until a listing tells: the next pass finds the family back, so it loads the rest",
+          sw.get('unsure') is True and B in ids() and small in ids() and not demand._read()['switched'], (sw, here, demand._read()['switched']))
+
+        back_due([B, small], demand.BACK_TRIES - 1)
+        def first_fails_then_blind(k, i, c, p):
+            late['blind'] = True; return False, 'engine refused'
+        h.load.side_effect = first_fails_then_blind
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here), lambda **k: not late.get('blind'))):
+            demand.step(now=now0)
+        h.load.side_effect = h.loading; late['blind'] = False
+        out = demand.step(now=now0 + 30)
+        t("...and one that loaded nothing keeps its count: after the last try loading back is given up",
+          B not in ids() and small not in ids() and not demand._read()['switched'] and any('not loaded back' in w for w in out), (out, here))
+
+        back_due([B, small], demand.BACK_TRIES - 1)
+        h.load.side_effect = second_fails_then_blind
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here), lambda **k: not late.get('blind'))):
+            demand.step(now=now0)
+        h.load.side_effect = h.loading; late['blind'] = False
+        demand.put('proj-b6', B, 2, rid='b6', pid=me)
+        demand.step(now=now0 + 30)
+        sw6, r6 = demand._read()['switched'] or {}, h.requests()['proj-b6']
+        t("...also when a request for that family came meanwhile: the first listing that shows the family back starts the count again",
+          r6['state'] == 'ready' and sw6.get('unsure') is False and sw6.get('fails') == 1, (r6, sw6))
+
+        back_due([B, small], demand.BACK_TRIES - 1)
+        h.load.side_effect = second_fails_then_blind
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here), lambda **k: not late.get('blind'))):
+            demand.step(now=now0)
+        h.load.side_effect = h.loading; late['blind'] = False
+        demand.put('proj-b8', B, 2, rid='b8', pid=me)
+        here[:] = [dict(x, state='LOADING') if x['id'] == B else x for x in here]   # LM Studio still lists the copy as loading
+        demand.step(now=now0 + 30)
+        still = dict(demand._read()['switched'] or {})
+        here[:] = [dict(x, state='IDLE') if x['id'] == B else x for x in here]
+        demand.step(now=now0 + 60)
+        settled = dict(demand._read()['switched'] or {})
+        demand.put('proj-b8', B, 0, rid='b8', pid=me)
+        out = demand.step(now=now0 + 60 + demand.REVERT_AFTER + 5)
+        t("...and a listing that shows the family still loading settles nothing: once it is loaded the count starts again, and the rest loads back",
+          still.get('unsure') is True and still.get('fails') == demand.BACK_TRIES and settled.get('unsure') is False and settled.get('fails') == 1
+          and small in ids(), (still, settled, out, here))
+
+
+def switch_request_client(box):
+    """The client (llmshare.SwitchRequest) against a gateway that takes a connection and never answers, or answers in part."""
+    def server(answer):
+        srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(8)
+        def serve():
+            while True:
+                try: c, _ = srv.accept()
+                except OSError: return
+                threading.Thread(target=answer, args=(c,), daemon=True).start()
+        threading.Thread(target=serve, daemon=True).start()
+        return srv, f'http://127.0.0.1:{srv.getsockname()[1]}'
+    def read_request(c):
+        data = b''
+        while b'\r\n\r\n' not in data:
+            got = c.recv(65536)
+            if not got: return
+            data += got
+        head, _, body = data.partition(b'\r\n\r\n')
+        n = re.search(rb'(?i)content-length:\s*(\d+)', head)
+        while n and len(body) < int(n.group(1)):
+            got = c.recv(65536)
+            if not got: return
+            body += got
+    held = []
+    srv, url = server(held.append)
+    with patch.object(llmshare, 'HUB', url):
+        sr = llmshare.SwitchRequest('music', 'test/other', 2); sr.state = 'waiting'
+        began = time.time(); got = sr.wait(timeout=1, poll=0.2); took = time.time() - began
+    srv.close()
+    for c in held: c.close()
+    t('a wait ends near its timeout when the gateway takes the connection and never answers; the state stays as last answered',
+      got is False and took < 3 and sr.state == 'waiting', (got, round(took, 1), sr.state))
+    for status, want in (('200 OK', 'unanswered'), ('404 Not Found', 'refused')):
+        def cut(c, status=status):
+            read_request(c)
+            c.sendall(f'HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"state": "re'.encode())
+            c.shutdown(socket.SHUT_WR); c.close()
+        srv, url = server(cut)
+        with patch.object(llmshare, 'HUB', url):
+            try: got = llmshare.SwitchRequest('music', 'test/other', 2).send()
+            except Exception as e: got = e
+        srv.close()
+        t(f'an answer cut short ({status}) raises nothing: {want}', got == want, got)
+    def answers_late(c):
+        read_request(c); time.sleep(0.4)
+        body = b'{"state": "ready", "words": ""}'
+        try: c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+        except OSError: pass
+        c.close()
+    srv, url = server(answers_late)
+    with patch.object(llmshare, 'HUB', url):
+        sr = llmshare.SwitchRequest('music', 'test/other', 2); sr.state = 'waiting'
+        got = sr.wait(timeout=0.3, poll=0.1)
+    srv.close()
+    t('a wait never runs past its timeout: an answer that comes after it is not waited for', got is False, got)
+    bodies = []
+    def slow_and_noted(c):
+        data = b''
+        while b'\r\n\r\n' not in data:
+            got = c.recv(65536)
+            if not got: return
+            data += got
+        head, _, body = data.partition(b'\r\n\r\n')
+        n = int(re.search(rb'(?i)content-length:\s*(\d+)', head).group(1))
+        while len(body) < n: body += c.recv(65536)
+        bodies.append(json.loads(body)); time.sleep(0.3)
+        out = b'{"state": "waiting", "words": ""}'
+        try: c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n' % len(out) + out)
+        except OSError: pass
+        c.close()
+    srv, url = server(slow_and_noted)
+    with patch.object(llmshare, 'HUB', url):
+        sr = llmshare.SwitchRequest('music', 'test/other', 2)
+        asking = threading.Thread(target=sr.send); asking.start(); time.sleep(0.1)
+        sr.send(0, timeout=0); asking.join()
+    srv.close()
+    t('a withdrawal goes out also when an ask is under way and no time is given: once that ask ends',
+      any(b.get('queued') == 0 for b in bodies), bodies)
+    said = iter([b'waiting'] + [b'ready'] * 20)
+    def answers_in_turn(c):
+        read_request(c)
+        body = b'{"state": "%s", "words": ""}' % next(said)
+        c.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n' % len(body) + body); c.close()
+    srv, url = server(answers_in_turn)
+    with patch.object(llmshare, 'HUB', url):
+        sr = llmshare.SwitchRequest('music', 'test/other', 2); sr.send()
+        got = [sr.wait(timeout=0.3, poll=0.3) for _ in range(4)]
+    srv.close()
+    t('waits no longer than their poll still ask, once the last ask is that old: the model is seen loaded', got[-1] is True, got)
+    bodies.clear()
+    srv, url = server(slow_and_noted)
+    with patch.object(llmshare, 'HUB', url), patch.object(llmshare, 'WITHDRAW_WAIT', 0.05, create=True):
+        sr = llmshare.SwitchRequest('music', 'test/other', 2)
+        sr._lock.acquire()                               # an ask under way that outlasts a withdrawal's wait
+        sr.send(0, timeout=0)
+        sr._lock.release()
+        sr.send()                                        # the next renewal
+    srv.close()
+    t('a withdrawal that cannot wait out an ask under way is not lost: the next renewal withdraws the request, never renews it',
+      [b.get('queued') for b in bodies] == [0] and sr.queued == 0, (bodies, sr.queued))
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-mutationtest-')
-    try: run(box); switching(box)
+    try:
+        run(box); switching(box); switch_requests(box); switch_request_review(box); switch_request_races(box)
+        switch_request_hazards(box); switch_request_fences(box); switch_request_client(box)
     finally: shutil.rmtree(box, ignore_errors=True)
     print(f'{sum(ok)} of {len(ok)} ok')
     return 0 if all(ok) else 1

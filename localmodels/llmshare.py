@@ -42,7 +42,7 @@ The rules every project follows:
 
   python3 llmshare.py          what is using LM Studio now: models, runs by project, requests running, the last week
 """
-import contextlib, fcntl, glob, itertools, json, os, re, shutil, subprocess, threading, time, urllib.error, urllib.request
+import contextlib, fcntl, glob, http.client, itertools, json, os, re, shutil, socket, subprocess, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
 STATE_PROTOCOL = 3     # Protocol 2 workers interpret run controls by name and can widen an ID-based pause to a project.
@@ -91,7 +91,7 @@ KINDS = ('batch', 'chat', 'eval', 'test', 'ask', 'other')
 PEOPLE = ('chat', 'ask')                                 # kinds a person is waiting on: the next free slot is theirs
 VERSION = 2                                              # the lease file format
 LISTING_EVERY, LISTING_LEAST, PS_TIMEOUT = 20, 5, 20     # seconds: `lms ps` is read this often at most, never more often than this, and given this long
-_ps = {'at': 0.0, 'rows': [], 'ok': False, 'good_at': 0.0, 'tried': 0.0, 'completed': 0.0}
+_ps = {'at': 0.0, 'rows': [], 'ok': False, 'good_at': 0.0, 'tried': 0.0}
 _ps_lock = threading.Lock()
 _api = {'at': 0.0, 'ids': None}
 _hub = {'at': 0.0, 'up': False}
@@ -125,6 +125,29 @@ def _safe(s): return re.sub(r'[^A-Za-z0-9._-]+', '_', str(s))[:120]
 def clean(s, n=80):
     """A header value or a name as the hub records and shows it: no control characters, at most n characters."""
     return re.sub(r'[\x00-\x1f\x7f]+', ' ', str(s or '')).strip()[:n]
+
+
+MARK = '\x1f'                                             # around a project's name in recorded words (mark, shown, tidy)
+
+
+def mark(project):
+    """A project's name in words the hub records, marked so that each reader names it as its screens do (shown)."""
+    return MARK + str(project or '').replace(MARK, '') + MARK
+
+
+def shown(words, show):
+    """Words with each marked project named by `show`, a function of the name as seen (names.project for a screen)."""
+    return re.sub(f'{MARK}([^{MARK}]*){MARK}', lambda m: show(m.group(1)), str(words or '')).replace(MARK, '')
+
+
+def tidy(words, n):
+    """Words to record, cleaned as clean() does but for the marks around projects' names, and cut at n characters, never
+    inside a marked name."""
+    s = MARK.join(re.sub(r'[\x00-\x1e\x7f]+', ' ', p) for p in str(words or '').split(MARK)).strip(' ')
+    if len(s) > n:
+        s = s[:n]
+        if s.count(MARK) % 2: s = s[:s.rindex(MARK)]
+    return s.rstrip(' ')
 
 
 def _error(where, e):
@@ -219,23 +242,30 @@ def _lms_ps():
     return rows, ok
 
 
-def loaded(fresh=False, force=False):
+def loaded(fresh=False, force=False, sure=False):
     """The models LM Studio holds, from `lms ps --json`: [{id, key, state, size, context, parallel, queued}]. Read at most
-    every 20 s (fresh=True: now, but never twice within 5 s unless force=True), by one thread at a time; a thread that is
-    not asking for a fresh look never waits. When the command fails or hangs, which it does under heavy load, the last good
-    listing stands and read_ok() says it is unsure, rather than an empty listing that would make the door route as if
-    nothing were loaded. Every good listing is also written to listing.json, and a newer one written by another process
-    is taken in its place (_adopt), so every gateway on this Mac routes by the newest listing any of them read."""
+    every 20 s (fresh=True: now, but never twice within 5 s unless force=True: then from a read begun after this call), by
+    one thread at a time; a thread that is not asking for a fresh look never waits. When the command fails or hangs, which
+    it does under heavy load, the last good listing stands and read_ok() says it is unsure, rather than an empty listing
+    that would make the door route as if nothing were loaded. sure=True: -> (rows, whether they come from a read that
+    answered whole), taken together, since read_ok() after this call can already describe another thread's read; when
+    this call reads, its own outcome, whatever another thread takes in meanwhile. Every good listing is also written to
+    listing.json, and a newer one written by another process is taken in its place (_adopt), so every gateway on this Mac
+    routes by the newest listing any of them read."""
+    def out(seen=None):
+        seen = dict(_ps) if seen is None else seen      # one copy: the rows and whether they read whole, from the same moment
+        return (seen['rows'], seen['ok']) if sure else seen['rows']
     started = time.time()
     if not fresh: _adopt()
     now = time.time()
     due = fresh or now - _ps['at'] > LISTING_EVERY
-    if not due or (now - _ps['tried'] < LISTING_LEAST and not force): return _ps['rows']
-    if not _ps_lock.acquire(blocking=fresh): return _ps['rows']
+    if not due or (now - _ps['tried'] < LISTING_LEAST and not force): return out()
+    if not _ps_lock.acquire(blocking=fresh): return out()
     try:
-        if force and _ps['ok'] and _ps.get('completed', 0.0) >= started: return _ps['rows']  # one good read served this waiter
+        seen = dict(_ps)
+        if force and seen['ok'] and seen['good_at'] >= started: return out(seen)   # a good read begun after this call serves it
         now = time.time()
-        if now - _ps['tried'] < LISTING_LEAST and not force: return _ps['rows']
+        if now - _ps['tried'] < LISTING_LEAST and not force: return out()
         _ps['tried'] = now
         rows, ok = _lms_ps()
         if ok:
@@ -245,9 +275,10 @@ def loaded(fresh=False, force=False):
             if gone:                                         # under load `lms ps` can leave an instance out: LM Studio's own
                 there = api_models()                         # server decides, so a partial listing never takes slots away
                 rows = rows + [dict(r) for r in gone if there is not None and r['id'] in there]
-            _ps.update(at=now, rows=rows, ok=True, good_at=now, completed=time.time())
+            _ps.update(at=now, rows=rows, ok=True, good_at=now)
             _publish_listing(rows, now)
         else: _ps.update(at=now, ok=False)
+        if sure: return (rows if ok else _ps['rows']), ok
         return _ps['rows']
     finally: _ps_lock.release()
 
@@ -522,10 +553,11 @@ def family_access(models, exclusive=False, wait=False):
 
 
 @contextlib.contextmanager
-def swap_guard(models, loading=()):
-    """The blocker check and the mutation it permits are one operation with respect to admission."""
+def swap_guard(models, loading=(), project=None):
+    """The blocker check and the mutation it permits are one operation with respect to admission. project: how a run's
+    project is written in the words (swap_blockers)."""
     with family_access(set(models) | set(loading), exclusive=True) as reserved:
-        why = swap_blockers(models)
+        why = swap_blockers(models, project=project)
         if not reserved and not why: why = ['a request or model change is acquiring this family']
         yield why
 
@@ -1216,7 +1248,7 @@ def _alive(pid):
     if pid <= 0: return False
     try: os.kill(pid, 0); return True
     except PermissionError: return True
-    except OSError: return False
+    except (OSError, OverflowError): return False
 
 
 HUB_LEASE = re.compile(r'-hub(-\d+)?\.json$')       # the hub's own leases: <project>-<holder>[-<front>]-hub-<gateway pid>.json (1.4.0: -hub.json)
@@ -1257,10 +1289,12 @@ def leases():
 
 
 # ---------------------------------------------------------------- rule 3: no swap under someone else's run
-def swap_blockers(models):
+def swap_blockers(models, note=True, project=None):
     """Why unloading or reloading these models must wait, in plain words; empty means the swap is safe. A run's own lease
-    does not count against itself (a run may swap its own model); the hub's leases for other programs always count."""
-    ms, why, seen = set(models or []), [], set()
+    does not count against itself (a run may swap its own model); the hub's leases for other programs always count.
+    note: count a refusal in waits.jsonl; a check repeated every pass while a request waits (demand.py) counts none.
+    project: how a run's project is written in the words (as seen when None; `mark` for words the hub records)."""
+    ms, why, seen, name = set(models or []), [], set(), project or str
     fams = {family(m) for m in ms}                        # a run on one copy may be sent to any copy of it next
     rows = loaded(fresh=True, force=True)
     if not read_ok():
@@ -1273,7 +1307,7 @@ def swap_blockers(models):
         seen.add(key)
         since = time.strftime('%H:%M', time.localtime(float(d.get('since') or 0)))
         what = 'requests via the gateway' if d.get('via') == 'hub' and d.get('kind') == 'other' else f"a {d.get('kind')}"
-        why.append(f"{what} in the {d.get('project')} project{' on ' + str(d['from']) if d.get('from') else ''} (since {since}) is using {', '.join(hit)}")
+        why.append(f"{what} in the {name(d.get('project'))} project{' on ' + str(d['from']) if d.get('from') else ''} (since {since}) is using {', '.join(hit)}")
     if not why:
         busy = busy_slots()
         for r in rows:
@@ -1281,7 +1315,7 @@ def swap_blockers(models):
             if busy.get(_safe(r['id'])): why.append(f"a prediction slot on {r['id']} is in use")
             elif r['state'] in ('GENERATING', 'PROCESSING'):
                 why.append(f"{r['id']} is generating now (LM Studio's chat or another client, outside the gateway)")
-    if why: _note('swap refused', ','.join(sorted(ms)))
+    if why and note: _note('swap refused', ','.join(sorted(ms)))
     return why
 
 
@@ -1339,6 +1373,91 @@ def hub_post(path, body=None, timeout=5):
         req = urllib.request.Request(HUB + path, data=json.dumps(body or {}).encode(), headers={'Content-Type': 'application/json'})
         return json.load(urlopen(req, timeout=timeout))
     except (OSError, ValueError): return None
+
+
+# ---------------------------------------------------------------- switch requests (demand.py): queued work asks for a model
+RENEW = 30                                               # seconds between a switch request's renewals (demand.TTL is 120)
+WITHDRAW_WAIT = 15                                       # seconds a withdrawal waits at least for an ask under way to end
+_requests = itertools.count(1)
+
+
+class SwitchRequest:
+    """One switch request (switch_request). state: unsent, waiting, switching, ready, withdrawn; refused when the hub
+    said no (words say why: an unknown model, options it does not take); unanswered when no gateway answered."""
+
+    def __init__(self, project, model, queued, why='', context=None, parallel=None, rid=None):
+        self.project, self.model, self.queued, self.why, self.context, self.parallel = project, model, queued, why, context, parallel
+        self.rid = rid or f'{os.getpid()}-{next(_requests)}'
+        self.state, self.words, self._lock, self._asked = 'unsent', '', threading.Lock(), 0.0
+
+    def send(self, queued=None, timeout=15):
+        """Add or renew the request with the work left; queued 0 withdraws it. A gateway that takes longer than `timeout`
+        seconds leaves the state as it last answered (it may still hold the request); one that refuses the connection or
+        answers in part leaves it unanswered. A request is not sent once its time is gone. The work left holds at once, so
+        what this call cannot send the next renewal does; a withdrawal waits for an ask under way to end, for its timeout
+        but at least WITHDRAW_WAIT seconds. -> its state."""
+        if queued is not None: self.queued = queued
+        if not self.queued: timeout = max(timeout, WITHDRAW_WAIT)
+        end = time.time() + timeout
+        if not self._lock.acquire(timeout=max(0, timeout)): return self.state
+        try:
+            if self.queued and end <= time.time(): return self.state
+            self._asked = time.time()
+            body = dict(model=self.model, queued=self.queued, why=self.why, id=self.rid)
+            body.update({k: v for k, v in (('context', self.context), ('parallel', self.parallel)) if v is not None})
+            req = urllib.request.Request(HUB + '/hub/switch-requests', data=json.dumps(body).encode(),
+                                         headers={'Content-Type': 'application/json', 'X-Project': str(self.project)})
+            try:
+                with urlopen(req, timeout=max(0.01, end - time.time())) as r: out = json.load(r)
+                self.state, self.words = str(out.get('state') or 'waiting'), str(out.get('words') or '')
+            except urllib.error.HTTPError as e:
+                try: out = json.load(e)
+                except (OSError, ValueError, http.client.HTTPException): out = None
+                finally: e.close()
+                self.state = 'refused' if e.code in (400, 404, 409) else 'unanswered'
+                self.words = str(out.get('error') if isinstance(out, dict) and out.get('error') else f'the gateway answered {e.code}')
+            except (OSError, ValueError, AttributeError, http.client.HTTPException) as e:
+                late = isinstance(e, socket.timeout) or isinstance(getattr(e, 'reason', None), socket.timeout)
+                if not (late and self.state not in ('unsent', 'unanswered')):
+                    self.state, self.words = 'unanswered', f'the gateway at {HUB} did not answer ({type(e).__name__})'
+            return self.state
+        finally: self._lock.release()
+
+    def wait(self, timeout=None, poll=5):
+        """Ask again whenever the last ask is `poll` seconds old, until the model is loaded (so short waits in a row still
+        ask every `poll` seconds). -> True once it is; False when the hub refused the request, or when `timeout` seconds
+        passed first. Each ask has only the time left, as the timeout of its connection and of each read: a gateway that
+        sends its answer in parts, each within that time, can hold a wait past `timeout` (the hub's sends each answer whole)."""
+        end = None if timeout is None else time.time() + timeout
+        left = lambda: float('inf') if end is None else end - time.time()
+        while self.state != 'ready':
+            if self.state == 'refused' or left() <= 0: return False
+            nap = self._asked + poll - time.time()
+            if nap > 0: time.sleep(min(nap, left()))
+            else: self.send(timeout=min(15, left()))
+        return True
+
+
+@contextlib.contextmanager
+def switch_request(project, model, queued, why='', context=None, parallel=None, rid=None):
+    """Ask the hub to switch to `model` for `queued` items of work while the block runs: the request is renewed every RENEW
+    seconds and withdrawn at the end (one the gateway still holds an ask for then expires two minutes after its last
+    renewal), and the hub loads back what it replaced once no request is left. The block gets the
+    SwitchRequest: .wait(timeout) until the model is loaded, .send(queued) with the work left. A family (a model in the hub's
+    settings) loads with its own context and slots: give context and parallel only for another model."""
+    sr = SwitchRequest(project, model, queued, why, context, parallel, rid)
+    sr.send()
+    stop = threading.Event()
+
+    def renew():
+        while not stop.wait(RENEW):
+            if sr.state != 'refused': sr.send()
+    t = threading.Thread(target=renew, name='switch-request', daemon=True)
+    t.start()
+    try: yield sr
+    finally:
+        stop.set(); t.join(timeout=20)
+        if sr.state != 'refused': sr.send(0)
 
 
 # ---------------------------------------------------------------- the hub's records, read

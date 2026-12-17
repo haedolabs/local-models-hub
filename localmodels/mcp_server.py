@@ -168,6 +168,12 @@ def status():
         if hw: out['heavy'] = hw + ' (localmodels heavy run -- COMMAND takes a turn; a heavy job started beside it slows both)'
     except Exception as e:
         from . import errors; errors.record('mcp status: heavy runs', e, source='mcp')
+    try:
+        from . import demand
+        sr = demand.lines()
+        if sr: out['switch_requests'] = sr
+    except Exception as e:
+        from . import errors; errors.record('mcp status: switch requests', e, source='mcp')
     if llmshare.settings_error(): out['settings_error'] = llmshare.settings_error()
     if s['door'].get('write_problem'): out['records_not_written'] = s['door']['write_problem']
     from . import cli
