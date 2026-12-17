@@ -7,7 +7,7 @@ subagent count. Only session and project metadata are queried. The other harness
 record the hub reads: their sessions are known from their requests and, where claims are set up, from their claims
 (claims.py).
 """
-import glob, json, os, sqlite3, time
+import glob, json, os, re, sqlite3, time
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
@@ -20,7 +20,7 @@ SOURCES = {'Claude Code': 'claude', 'OpenCode': 'opencode', 'Codex': 'codex', 'K
 LISTED = ('Claude Code', 'OpenCode')                      # the clients whose own records list their sessions
 WORKING = 60                                              # seconds: a transcript written this recently is a working session
 _files = {}                                               # path -> (mtime, parsed), so a refresh rereads only what changed
-_index = {'at': 0.0, 'by_cli': {}, 'by_host': {}}
+_index = {'at': 0.0, 'by_cli': {}, 'by_host': {}, 'hosts': {}, 'folders': {}}
 
 
 def source_of(session=None, host_session=None, harness=None):
@@ -46,28 +46,49 @@ def _cached(path, parse):
     hit = _files.get(path)
     if hit and hit[0] == m: return hit[1]
     try: val = parse(path)
-    except (OSError, ValueError, UnicodeDecodeError): val = None
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError): val = None
     _files[path] = (m, val)
     return val
 
 
 def _desktop_file(path):
-    d = json.load(open(path))
-    return dict(host=d.get('sessionId'), id=d.get('cliSessionId'), title=d.get('title') or '', archived=bool(d.get('isArchived')),
-                folder=d.get('cwd') or d.get('originCwd'), model=d.get('model'), last=(d.get('lastActivityAt') or 0) / 1000)
+    """A desktop record as the hub keeps it, each field checked so one odd value never breaks a screen."""
+    with open(path, encoding='utf-8') as f: d = json.load(f)
+    if not isinstance(d, dict): raise ValueError('a desktop record is a JSON object')
+    text = lambda k: d[k] if isinstance(d.get(k), str) and not re.search('[\ud800-\udfff]', d[k]) else None
+    title, last = d.get('title'), d.get('lastActivityAt')
+    title = re.sub('[\ud800-\udfff]', '', title) if isinstance(title, str) else ''      # half a character pair prints nowhere
+    return dict(host=text('sessionId'), id=text('cliSessionId'), title=title,
+                archived=bool(d.get('isArchived')), folder=text('cwd') or text('originCwd'), origin=text('originCwd'), model=text('model'),
+                last=last / 1000 if type(last) in (int, float) and 0 <= last < 1e15 else 0)
 
 
 def desktop(fresh=False):
     """-> ({transcript id: info}, {desktop id: info}) for the desktop app's sessions (cached 10 s)."""
     if fresh or time.time() - _index['at'] > 10:
-        by_cli, by_host = {}, {}
+        by_cli, by_host, hosts, folders = {}, {}, {}, {}
         for f in glob.glob(os.path.join(DESKTOP, '*', '*', 'local_*.json')):
             d = _cached(f, _desktop_file)
             if not d: continue
             if d.get('id'): by_cli[d['id']] = d
-            if d.get('host'): by_host[d['host']] = d
-        _index.update(at=time.time(), by_cli=by_cli, by_host=by_host)
+            if d.get('host'):
+                by_host[d['host']] = d
+                if d.get('id'): hosts.setdefault(d['id'], set()).add(d['host'])
+            for i in (d.get('id'), d.get('host')):                          # where it works now and where it started
+                if i: folders.setdefault(i, set()).update(f for f in (d.get('folder'), d.get('origin')) if f)
+        _index.update(at=time.time(), by_cli=by_cli, by_host=by_host, hosts=hosts, folders=folders)
     return _index['by_cli'], _index['by_host']
+
+
+def _every_id(d):
+    """The IDs of a desktop record's session: its transcript's, and each desktop record's of that transcript."""
+    return {i for i in (d.get('id'), d.get('host'), *_index['hosts'].get(d.get('id'), ())) if i}
+
+
+def folders(ids):
+    """Every folder the desktop app's records give these sessions: one transcript can have records in two."""
+    desktop()
+    return {f for i in ids for f in _index['folders'].get(i, ())}
 
 
 def _folder_from_transcript(path):
@@ -166,7 +187,7 @@ def aliases(session):
     by_cli, by_host = desktop()
     d = by_cli.get(session) or by_host.get(session)
     if not d: return {session, root_of(session)}
-    return {i for i in (session, d.get('id'), d.get('host')) if i}
+    return {session} | _every_id(d)
 
 
 def recent(hours=3.0):

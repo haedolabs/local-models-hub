@@ -595,6 +595,81 @@ def main():
     t('a pause file nested too deep to read breaks no title lookup', isinstance(found, bool), type(found).__name__)
     os.remove(runs.SESSION_PAUSES)
 
+    print('claims: odd desktop records, one transcript under two desktop IDs, and peers\' titles')
+    desk = os.path.join(sessions.DESKTOP, 'a', 'o')
+
+    def raw_record(name, text):
+        with open(os.path.join(desk, f'local_{name}.json'), 'w') as f: f.write(text)
+        sessions._index['at'] = 0.0
+    raw_record('list', '[]')
+    raw_record('late', json.dumps(dict(sessionId='local_late', cliSessionId='late', title='Odd time', cwd=APP, lastActivityAt='yesterday')))
+    record('lone', 'Half\ud800', APP)
+    added['lone'] = dict(harness='claude-code', session='lone', repo=APP, top=APP)
+    put('lone', dict(added['lone'], pid=me), age=1)
+    claims.current(fresh=True)
+    try:
+        code, out = capture(cli.claims_cmd)
+        out.encode('utf-8')
+    except Exception as e: code, out = None, ascii(e)
+    t('a desktop record of the wrong shape breaks nothing, and a title with half a character pair prints',
+      code == 0 and 'Claude Code session "Half" holds' in out, out[-300:])
+    raw_record('huge', '{"sessionId": "local_huge", "cliSessionId": "huge", "lastActivityAt": 1' + '0' * 400 + '}')
+    raw_record('path', json.dumps(dict(sessionId='local_path', cliSessionId='path', cwd=APP + '/\ud800')))
+    try: odd = sessions.desktop(fresh=True)[1]
+    except OverflowError as e: odd = {}
+    t('a time too big to divide reads as none, and a folder with half a character pair is left out',
+      (odd.get('local_huge', {}).get('last'), odd.get('local_path', {}).get('folder', '?')) == (0, None), str(odd.get('local_path'))[:200])
+
+    record('dup', 'Paint the fence', APP)
+    raw_record('dup-old', json.dumps(dict(sessionId='local_dup-old', cliSessionId='dup', title='Paint the fence', cwd=APP)))
+    unshown = next(h for h in ('local_dup', 'local_dup-old') if h != sessions.desktop(fresh=True)[0]['dup']['host'])
+    added['dup-secret'] = dict(harness='claude-code', session=unshown, repo=SECRET, top=SECRET)
+    put('dup-secret', dict(added['dup-secret'], pid=me), age=1)
+    claims.current(fresh=True)
+    t('a private claim under another desktop ID of the same transcript hides its title',
+      claims.session_title('claude-code', 'dup') is None and claims.session_title('claude-code', 'local_dup') is None, unshown)
+    added['dup-open'] = dict(harness='claude-code', session='dup', repo=APP, top=APP)
+    put('dup-open', dict(added['dup-open'], pid=me), age=1)
+    claims.current(fresh=True)
+    with quiet_mac(), patch.object(sessions, 'recent', return_value=[]):
+        shown = {r['id']: r['title'] for r in dash.recent_sessions()}
+    t('nor on the row of a session listed only by its claims', shown.get('dup') == 'a Claude Code session', shown.get('dup'))
+    runs.pause_session('p-cache', 'claude-code', '', ('acme',))
+    before = runs.session_paused('p-cache')
+    runs.session_saw(('p-cache',), 'secret')
+    t('a held request adds its project without touching the record other threads hold',
+      before['projects'] == ['acme'] and runs.session_paused('p-cache')['projects'] == ['acme', 'secret'], (before, runs.session_paused('p-cache')))
+    runs.resume_session('p-cache')
+    record('two', 'Oil the hinge', APP)
+    runs.pause_session('two', 'claude-code', '', ('acme',))
+    runs.pause_session('local_two', 'claude-code', '', ('acme',))
+    runs.session_saw(('two',), 'secret')
+    both = [r['projects'] for r in runs.session_pauses() if r['session'] in ('two', 'local_two')]
+    t('a held request marks every pause of its session, whichever of its IDs they name', both == [['acme', 'secret']] * 2, both)
+    runs.resume_session('two'); runs.resume_session('local_two')
+    raw_record('moved', json.dumps(dict(sessionId='local_moved', cliSessionId='moved', title='Stack the crates', cwd=APP, originCwd=SECRET)))
+    t('a session that started in a private folder keeps its title hidden after it moves to another',
+      sessions.title_of('moved', harness='claude-code') is None, sessions.desktop(fresh=True)[0].get('moved'))
+    record('split', 'Count the bolts', APP)
+    raw_record('split-old', json.dumps(dict(sessionId='local_split-old', cliSessionId='split', title='Count the bolts', cwd=APP)))
+    other = next(h for h in ('local_split', 'local_split-old') if h != sessions.desktop(fresh=True)[0]['split']['host'])
+    raw_record(other[len('local_'):], json.dumps(dict(sessionId=other, cliSessionId='split', title='Count the bolts', cwd=SECRET)))
+    read = sessions.desktop(fresh=True)[0]['split']['host']
+    t('a desktop record in a private folder hides the title, whichever record the transcript is read from',
+      read != other and sessions.title_of('split', harness='claude-code') is None and claims.session_title('claude-code', 'split') is None, (read, other))
+
+    far = [dict(harness='claude-code', session='taker', project='secret', title='Move the boxes'),
+           dict(harness='codex', session='held', project='acme', title='Held over there',
+                superseded=dict(by='Claude Code session taker', title='Move the boxes', reason='stuck')),
+           dict(harness='claude-code', session='local_far', project='secret', title='Under two IDs'),
+           dict(harness='claude-code', session='far-cli', project='acme', title='Under two IDs'),
+           dict(harness='claude-code', session='far-ok', project='acme', title='Free to show')]
+    with quiet_mac(), patch.object(peers, 'view', return_value=[dict(name='studio', state='up', claims=far)]):
+        screens = [claims.view()['peers'], dash.snapshot()['peers'], web._snapshot()['peers']]
+    got = [[c['title'] for c in p[0]['claims']] + [p[0]['claims'][1]['superseded']['title']] for p in screens]
+    t('a peer\'s claims on every screen: no title of a session private here, on its takeover or under another ID',
+      got == [[None, 'Held over there', None, None, 'Free to show', None]] * 3, got)
+
     for name in added: os.remove(os.path.join(FOLDER, name + '.json'))
     claims.current(fresh=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())

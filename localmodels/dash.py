@@ -576,7 +576,7 @@ def snapshot():
             extra[title] = [dict(kind='note', what=f'could not read: {e}', since=time.time())]
             from . import errors; errors.record(f'dash: {title}', e)
     from . import peers
-    local, remote, clients = mac(), peers.view(), users()
+    local, remote, clients = mac(), claims.screen_peers(peers.view()), users()
     cs = recent_sessions(users=clients)
     return dict(time=time.strftime('%H:%M:%S'), door=door(), lmstudio=lmstudio(), users=clients, sessions=cs, claude=sessions.by_source(cs)['Claude Code'],
                 last_hour=last_hour(), top=every('top', 5, top), mac=local, extra=extra, crashes=every('crashes', 5, crash_view),

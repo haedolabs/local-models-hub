@@ -244,11 +244,14 @@ def _private(claims, harness, *ids):
 
 
 def private_session(harness, *ids):
-    """Whether this session's title shows on no screen: a claim file of this Mac, live or not, or a session pause in force
-    puts it in a private project. A claim under an OpenCode child session counts for its root too."""
+    """Whether this session's title shows on no screen: a claim file of this Mac, live or not, a session pause in force,
+    or a desktop record's folder puts it in a private project. A claim under an OpenCode child session counts for its root
+    too."""
     from . import runs, sessions
+    ids = {j for i in ids if i for j in sessions.aliases(i)}                    # every desktop ID of the same transcript too
     paused = [r['session'] for r in runs.session_pauses() if r.get('projects_more') or any(names.private(p) for p in r.get('projects') or [])]
     if any(sessions.aliases(s).intersection(ids) for s in paused): return True
+    if any(names.private(p) for p in map(whois.project_of, sessions.folders(ids)) if p): return True
     on_file = load()
     roots = [dict(c, session=sessions.root_of(c['session'])) for c in on_file
              if (c['harness'] == 'opencode' or not _known(c['harness'])) and c['session'] and names.private(c['project'] or '?')]
@@ -399,12 +402,26 @@ def view():
     left = [c for c in (load() if folder else []) if c['id'] not in ids][:LEFT_SHOWN]
     out = dict(configured=bool(folder), here=[names.claim(c) for c in titled(here)], left=[names.claim(c) for c in titled(left)],
                refusals=[names.claim(r) for r in titled(refusals())], peers=[])
-    for p in peers.view():
+    for p in screen_peers(peers.view()):
         cs = p.get('claims')
-        if isinstance(cs, list):
-            got = [_peer_claim(c) for c in cs if isinstance(c, dict)]
-            # a project private only here hides that session's titles too
-            cs = [names.claim(dict(c, title=None) if _private(got, c['harness'], c['session']) else c) for c in got]
-        else: cs = None
-        out['peers'].append(dict(name=p.get('name'), state=p.get('state'), claims=cs))
+        out['peers'].append(dict(name=p.get('name'), state=p.get('state'), claims=cs if isinstance(cs, list) else None))
+    return out
+
+
+def screen_peers(ps):
+    """peers.view() with each peer's claims as this Mac's screens show them."""
+    return [dict(p, claims=_screened(p['claims'])) if isinstance(p.get('claims'), list) else p for p in ps]
+
+
+def _screened(rows):
+    """A peer report's claims for this Mac's screens: each field checked, names applied, and no title of a session with a
+    claim in a project private here, on its own claims or on a takeover of another's. The peer's IDs mean nothing here,
+    so claims of one session under two of them are matched by their title."""
+    got = [_peer_claim(c) for c in rows if isinstance(c, dict)]
+    hidden = {c['title'] for c in got if c['title'] and names.private(c['project'] or '?')}
+    out = []
+    for c in got:
+        if c['title'] in hidden or _private(got, c['harness'], c['session']): c = dict(c, title=None)
+        if c['superseded'] and c['superseded']['title'] in hidden: c = dict(c, superseded=dict(c['superseded'], title=None))
+        out.append(names.claim(c))
     return out

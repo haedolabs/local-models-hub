@@ -909,6 +909,37 @@ def run(box, transport_only=False):
         code2, err = ask_error('named-held', {'X-Session': named, 'X-Timeout': '4'})
         t('its 503 names it by title, and the command that resumes it by ID',
           code2 == 503 and 'coding session "Sweep the steps"' in err and f'localmodels resume --session {named}' in err, (code2, err))
+        code3, err3 = ask_error('vault-held', {'X-Session': named, 'X-Project': 'vault', 'X-Timeout': '4'})
+        kept = (runs.session_paused(named) or {}).get('projects') or []
+        t('a held request\'s project is kept on the pause, after the request has gone', code3 == 503 and 'vault' in kept, (code3, kept))
+        hub_call('/hub/pause', {'project': 'nook'})
+        code5, err5 = ask_error('nook-held', {'X-Session': named, 'X-Project': 'nook', 'X-Timeout': '4'})
+        kept = (runs.session_paused(named) or {}).get('projects') or []
+        t('a request its project\'s pause holds is kept on its session\'s pause too', code5 == 503 and 'nook' in kept, (code5, kept))
+        late, waiting = 'session-0199c3a1-late', []             # paused only once its request already waits
+        th = threading.Thread(target=lambda: waiting.append(ask_error('nook-late', {'X-Session': late, 'X-Project': 'nook', 'X-Timeout': '6'})))
+        th.start(); time.sleep(1.5)
+        runs.pause_session(late, 'claude-code')
+        for _ in range(12):
+            kept = (runs.session_paused(late) or {}).get('projects') or []
+            if kept: break
+            time.sleep(0.25)
+        t('a session paused while its request waits keeps the project on its pause before the wait ends',
+          th.is_alive() and kept == ['nook'], (th.is_alive(), kept))
+        th.join(20); runs.resume_session(late)
+        hub_call('/hub/resume', {'project': 'nook'})
+        link = gateway.LinkServer(('127.0.0.1', 0), gateway.Door)
+        link.hosts = {f'127.0.0.1:{link.server_port}'}
+        threading.Thread(target=link.serve_forever, daemon=True).start()
+        with open(_peers.TOKEN_FILE, 'w') as f: f.write('a' * 32)
+        os.chmod(_peers.TOKEN_FILE, 0o600)
+        req = urllib.request.Request(f'http://127.0.0.1:{link.server_port}/v1/chat/completions', data=json.dumps(dict(model=F, messages=[])).encode(),
+                                     headers={'Content-Type': 'application/json', 'X-Project': 'local-models', 'X-Session': named, 'X-Timeout': '4',
+                                              'X-Hub-From': 'front', 'X-Hub-Token': 'a' * 32})
+        try: code4, err4 = urllib.request.urlopen(req, timeout=30).status, ''
+        except urllib.error.HTTPError as e: code4, err4 = e.code, json.loads(e.read() or b'{}').get('error', '')
+        link.shutdown(); link.server_close()
+        t('over the link the 503 gives the ID and no title', code4 == 503 and 'Sweep the steps' not in err4 and named in err4, (code4, err4))
         hub_call('/hub/resume', {'session': named})
 
         print('the door: switched off (POST /hub/off) and on again (POST /hub/on)')

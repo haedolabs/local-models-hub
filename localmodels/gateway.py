@@ -1030,15 +1030,19 @@ class Door(http.server.BaseHTTPRequestHandler):
         budget runs out first; ConnectionAbortedError when the program hangs up."""
         p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
         if not p: return 0.0
+        runs.session_saw(self._sessions, project)
         if self._batch_pin: raise BatchPaused
         h0 = time.time()
         rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0); mark_write(mark, rec)
-        while p:
-            self._check_run(project, run)
-            if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
-            if until and time.monotonic() >= until: raise PausedOut(p, time.time() - h0)
-            time.sleep(min(runs.PAUSE_LOOK, max(0, until - time.monotonic())) if until else runs.PAUSE_LOOK)
-            p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
+        try:
+            while p:
+                self._check_run(project, run)
+                if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
+                if until and time.monotonic() >= until: raise PausedOut(p, time.time() - h0)
+                time.sleep(min(runs.PAUSE_LOOK, max(0, until - time.monotonic())) if until else runs.PAUSE_LOOK)
+                runs.session_saw(self._sessions, project)            # its session may have been paused while it waits
+                p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
+        finally: runs.session_saw(self._sessions, project)
         resumed = time.time()
         rec.pop('paused_at', None)
         rec.update(state='queued', t0=resumed, paused=rec.get('paused', 0) + resumed - h0)
@@ -1311,7 +1315,11 @@ class Door(http.server.BaseHTTPRequestHandler):
             note = runs.PAUSED
             pause_rec = e.args[0]
             one_session = pause_rec.get('session') and not pause_rec.get('project')     # a session is named by its title
-            pause_text = names.pause_words(pause_rec, hide=names.private(project), quiet=()) if one_session else runs.pause_words(pause_rec)
+            if one_session:
+                seen = names.pause(pause_rec, hide=names.private(project), quiet=())
+                if self.server.link: seen = dict(seen, title=None)                   # a peer gets titles only in the peer report
+                pause_text = names.view_words(seen)
+            else: pause_text = runs.pause_words(pause_rec)
             code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {pause_text} ({runs.resume_words(pause_rec)}); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
                                  retry_after=runs.PAUSE_RETRY)
         except NoPeer:
@@ -1591,7 +1599,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 else:                                                               # the poller is another gateway: ask it, then read its look
                     if method == 'POST': peers.ask_poll(3)
                     seen = peers.view()
-                return self._send(200, dict(me=peers.me(), peers=seen, serving=peers.serving(), listening=peers.listen_words(),
+                return self._send(200, dict(me=peers.me(), peers=claims.screen_peers(seen), serving=peers.serving(), listening=peers.listen_words(),
                                             problems=peers.problems()))
             if route == '/hub/recycle' and method == 'POST':
                 body = self._body()

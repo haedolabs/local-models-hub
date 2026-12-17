@@ -268,13 +268,18 @@ def session_pauses():
     """Every session pause in force, oldest first: [{session, harness, at, why, projects, projects_more}]."""
     try: m = os.stat(SESSION_PAUSES).st_mtime_ns
     except OSError: return []
-    if m != _session_cache['mtime']:
-        try:
-            with open(SESSION_PAUSES) as f: d = json.load(f)
-        except (OSError, ValueError, RecursionError): d = None
-        recs = d.get('paused') if isinstance(d, dict) and isinstance(d.get('paused'), list) else []
-        _session_cache.update(mtime=m, recs=[_session_rec(r) for r in recs if isinstance(r, dict) and isinstance(r.get('session'), str) and r['session']])
+    if m != _session_cache['mtime']: _session_cache.update(mtime=m, recs=_session_read())
     return list(_session_cache['recs'])
+
+
+def _session_read():
+    """The session pauses as the file holds them now. A writer changes these under the lock, never the cached records
+    other threads read without it."""
+    try:
+        with open(SESSION_PAUSES) as f: d = json.load(f)
+    except (OSError, ValueError, RecursionError): d = None
+    recs = d.get('paused') if isinstance(d, dict) and isinstance(d.get('paused'), list) else []
+    return [_session_rec(r) for r in recs if isinstance(r, dict) and isinstance(r.get('session'), str) and r['session']]
 
 
 def _session_rec(r):
@@ -315,7 +320,7 @@ def pause_session(session, harness=None, why='', projects=(), now=None):
     if not session: raise ValueError('a session pause needs a session ID')
     harness = llmshare.clean(harness, 40) or None
     with llmshare.flocked(PAUSES + '.lock'):                  # the lock a request's grant takes: a pause before it wins
-        recs = session_pauses()
+        recs = _session_read()
         have = next((r for r in recs if r['session'] == session), None)
         if have:
             if _seen_in(have, projects): _session_write(recs)
@@ -324,6 +329,24 @@ def pause_session(session, harness=None, why='', projects=(), now=None):
         _seen_in(rec, projects)
         _session_write(recs + [rec])
         return rec, True
+
+
+def session_saw(ids, project):
+    """A held request of a paused session, whatever pause holds it: add its project to those the session's pauses saw, so
+    every screen hides the session's title and the reason beside a private one, after the request has gone too."""
+    from . import sessions
+    project = llmshare.clean(project, 200)
+    ids = {j for i in ids if i for j in sessions.aliases(i)}           # a pause may name the session by another of its IDs
+    new = lambda r: r['session'] in ids and not r.get('projects_more') and project not in (r.get('projects') or [])
+    if not project or not any(new(r) for r in session_pauses()): return
+    try:
+        with llmshare.flocked(PAUSES + '.lock'):
+            recs = _session_read()
+            added = [_seen_in(r, (project,)) for r in recs if r['session'] in ids]
+            if any(added): _session_write(recs)
+    except OSError as e:
+        from . import errors
+        errors.record('session pause: projects', e)
 
 
 def _seen_in(rec, projects):
@@ -345,7 +368,7 @@ def resume_session(session):
     """Resume a coding session's requests. -> the records removed ([] when it was not paused)."""
     session = llmshare.clean(session, 200)
     with llmshare.flocked(PAUSES + '.lock'):
-        recs = session_pauses()
+        recs = _session_read()
         gone = [r for r in recs if r['session'] == session]
         if gone: _session_write([r for r in recs if r not in gone])
         return gone

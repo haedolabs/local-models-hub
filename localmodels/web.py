@@ -214,7 +214,7 @@ def _snapshot():
     try: out['model_switch'] = maint.using()
     except Exception as e: out['model_switch'] = None; errors.record('snapshot: model switch', e)
     try:                                          # this Mac's peers (each one's state, the link, the families it serves) and this Mac as a peer
-        out['peers'] = peers.view()
+        out['peers'] = claims.screen_peers(peers.view())
         for p in out['peers']:
             for f in (p.get('families') or {}).values(): f['holders'] = {names.project(k): v for k, v in (f.get('holders') or {}).items()}
         out['link'] = dict(me=peers.me(), serving=peers.serving(), listening=peers.LISTEN.get('words'), problems=peers.problems())
