@@ -289,7 +289,7 @@ The file is re-read when its modification time changes. A file that fails to par
 **Display names:** `~/Library/Application Support/LocalModels/names.json`, set with `localmodels name`, maps what a project is seen as (its `X-Project`, else its folder) to what every screen shows, at read time, so renames apply to past history too:
 - `localmodels name project <as seen> <shown>`: one project shown under one name; a folder and a header can show as one.
 - `localmodels name batch <project> <as seen> <shown>`: a label for one of its runs (`X-Run`), phases (`X-Phase`, or the phase in `X-Step`) or scripts.
-- `localmodels name private <project>`: show only the labels set for it, with no session titles and no unlabelled scripts, steps, or batch names; `localmodels name public <project>` undoes it.
+- `localmodels name private <project>`: show only the labels set for it, with no session titles (nor the title of a session with a claim in it) and no unlabelled scripts, steps, or batch names; `localmodels name public <project>` undoes it.
 - `localmodels name forget <project> [<as seen>]`: drop one label, or the project's whole entry.
 
 **Environment:**

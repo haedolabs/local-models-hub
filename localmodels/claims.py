@@ -230,26 +230,35 @@ def attach(rows, claims=None, now=None):
     return sorted(out, key=lambda s: -s['last'])
 
 
-def _quiet(claims):
-    """-> (harness, session) -> whether one of these claims puts that session in a private project, where its title stays
-    hidden. A harness left out on either side counts as the same."""
-    held = {(c['harness'], c['session']) for c in claims if names.private(c['project'] or '?')}
-    return lambda harness, session: any(s == session and (h == harness or not h or not harness) for h, s in held)
+def _private(claims, harness, *ids):
+    """Whether one of these claims puts a session known by one of these IDs in a private project: its title is free text,
+    so it then stays hidden. A harness left out on either side counts as the same."""
+    ids = {i for i in ids if i}
+    return any(names.private(c['project'] or '?') for c in claims
+               if c['session'] in ids and (c['harness'] == harness or not c['harness'] or not harness))
+
+
+def private_session(harness, *ids):
+    """_private over the claim files of this Mac, live or not: whether this session's title shows on no screen. A claim
+    under an OpenCode child session counts for its root too."""
+    from . import sessions
+    on_file = load()
+    roots = [dict(c, session=sessions.root_of(c['session'])) for c in on_file
+             if c['harness'] in (None, '', 'opencode') and c['session'] and names.private(c['project'] or '?')]
+    return _private(on_file + roots, harness, *ids)
 
 
 def titled(records):
     """Claims or refused claims with 'title' on each session they name where the hub knows it (sessions.title_of: Claude
     Code's and OpenCode's records hold titles), else None: on the record, on a takeover ('Codex session 0199c3a1', matched
-    to the claim file of that session) and on each holder of a refusal. A title is free text, so a session with a claim
-    on file in a private project has none here (title_of leaves out a session whose own folder is in one); names.claim
-    hides the rest beside a private project and in screenshot mode."""
+    to the claim file of that session) and on each holder of a refusal. title_of leaves out the title of a session in a
+    private project, by its folder or by a claim on file; names.claim hides the rest beside a private project and in
+    screenshot mode."""
     from . import sessions
     if not records: return []
     on_file = load()
-    quiet = _quiet(on_file)
 
-    def title(harness, session):
-        return None if not session or quiet(harness, session) else _text(sessions.title_of(session, harness=harness), 200)
+    def title(harness, session): return _text(sessions.title_of(session, harness=harness), 200)
 
     def taker(by):
         name, _, start = (by or '').partition(' session ')
@@ -383,8 +392,8 @@ def view():
         cs = p.get('claims')
         if isinstance(cs, list):
             got = [_peer_claim(c) for c in cs if isinstance(c, dict)]
-            quiet = _quiet(got)                      # a project private only here hides that session's titles too
-            cs = [names.claim(dict(c, title=None) if quiet(c['harness'], c['session']) else c) for c in got]
+            # a project private only here hides that session's titles too
+            cs = [names.claim(dict(c, title=None) if _private(got, c['harness'], c['session']) else c) for c in got]
         else: cs = None
         out['peers'].append(dict(name=p.get('name'), state=p.get('state'), claims=cs))
     return out

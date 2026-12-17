@@ -10,8 +10,8 @@ coding session's folder). names.json, in the hub's settings folder, maps what is
 
 - name: what every screen calls the project. Several names seen can show as one (a folder and a header, say).
 - labels: names for its batches (X-Run), its jobs (the phase in X-Step: "extract files 8 of 360") and its scripts.
-- private: the screens show only names set here for the project: no session titles, and no script names,
-  free-text steps or batch names without a label (a count such as "8 of 360" stays).
+- private: the screens show only names set here for the project: no session titles (nor the title of a session with a
+  claim in it), and no script names, free-text steps or batch names without a label (a count such as "8 of 360" stays).
 
 The names apply when a screen reads, never in the records, so a new name applies to all past history at once.
 `localmodels name` sets them.
@@ -154,11 +154,14 @@ def generic_session(source):
 
 
 def session(c):
-    """A coding session for a screen: the project as shown; its title only while the project is not private and
-    screenshot mode is off (titles are free text), else the same plain words, so every screen has a string to print.
-    Its claims (claims.attach), as claim() shows them."""
+    """A coding session for a screen: the project as shown; its title only while the project is not private, screenshot
+    mode is off and no claim of the session is in a private project (titles are free text), else the same plain words, so
+    every screen has a string to print. Its claims (claims.attach), as claim() shows them."""
+    from . import claims
     raw = c.get('project') or '?'
-    out = dict(c, project=project(raw), title=generic_session(c.get('source')) if presenting() or private(raw) else c.get('title'))
+    harness = next((h for h, name in llmshare.HARNESS_NAMES.items() if name == (c.get('source') or 'Claude Code')), None)
+    hide = presenting() or private(raw) or claims.private_session(harness, c.get('id'), c.get('host'))
+    out = dict(c, project=project(raw), title=generic_session(c.get('source')) if hide else c.get('title'))
     if c.get('claims'): out['claims'] = [claim(x, hide=private(raw)) for x in c['claims']]
     return out
 

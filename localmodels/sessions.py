@@ -153,6 +153,13 @@ def _opencode_root(uri, sid, tick):
     return rows[0] if rows else None
 
 
+def root_of(session):
+    """The root of an OpenCode session, whose title its row and requests show (the session itself where OpenCode's
+    records don't know it)."""
+    row = _opencode_root(_opencode_uri(), session, int(time.monotonic() // 3))
+    return row[0] if row else session
+
+
 def recent(hours=3.0):
     """Sessions active in this time window, newest first. Child agents are counts on their parent, not extra sessions."""
     by_cli, _ = desktop()
@@ -175,8 +182,8 @@ def recent(hours=3.0):
 
 
 def root_title(session=None, host=None, harness=None):
-    """The session row a request belongs to, and its title when that session's project allows it (only Claude Code's and
-    OpenCode's records hold titles)."""
+    """The session row a request belongs to, and its title when that session's project allows it, and no claim of its
+    puts it in a private one (only Claude Code's and OpenCode's records hold titles)."""
     if not (session or host): return None, None
     source = source_of(session, host, harness)
     if source not in LISTED: return session or host, None
@@ -185,12 +192,16 @@ def root_title(session=None, host=None, harness=None):
         if not row: return session, None
         sid, root, folder, title = row
         project = whois.project_of(root) or whois.project_of(folder)
+        ids = (session, host, sid)
     else:
         by_cli, by_host = desktop()
         d = by_cli.get(session) or by_host.get(host)
         if not d: return session or host, None
         sid, project, title = d.get('id') or host, whois.project_of(d.get('folder')), d.get('title')
+        ids = (session, host, d.get('id'), d.get('host'))                  # a claim may name the session by any of them
     if not project or names.presenting() or names.private(project): title = None
+    from . import claims
+    if title and claims.private_session(harness, *ids): title = None
     return sid, title or None
 
 

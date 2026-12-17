@@ -6,7 +6,7 @@ claims kept apart; each session by its title where the hub knows it; and pausing
 the MCP tool, and the records the gateway reads.
 It never reads a claim file of this Mac. `localmodels check` runs it; so can you: python3 tests/test_claims.py
 """
-import contextlib, io, json, os, subprocess, sys, time
+import contextlib, io, json, os, pathlib, sqlite3, subprocess, sys, time
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -467,6 +467,41 @@ def main():
     for project in ('acme', 'secret'):
         with quiet_mac([dict(asks, project=project)]): seen[project] = next(u for u in dash.users() if u['session'] == 'claude-1')['claim']
     t("a request's claim by title, hidden beside a private project's request", seen['acme']['title'] == 'Fix the rounding' and seen['secret']['title'] is None, seen)
+    listed = [dict(id=sid, host=None, source='Claude Code', project='acme', title=title, working=True, last=NOW, model=None, subagents=0, workflows=[])
+              for sid, title in (('claude-1', 'Fix the rounding'), ('both-ways', 'Move the letters'))]
+    with quiet_mac(), patch.object(sessions, 'recent', return_value=listed):
+        rows_ = {r['id']: r['title'] for r in dash.recent_sessions()}
+    asked = {}
+    for sid in ('claude-1', 'both-ways'):
+        with quiet_mac([dict(asks, session=sid, project='acme')]): asked[sid] = next(u for u in dash.users() if u['session'] == sid)['title']
+    with patch.object(llmshare, 'recent_requests', return_value=[dict(at=NOW, project='acme', session=sid, harness='claude-code') for sid in ('claude-1', 'both-ways')]):
+        logged = [r['title'] for r in web.recent()]
+    t('a session that claims a private project has its title on no screen: its row, its requests, the recent requests',
+      (rows_['claude-1'], rows_['both-ways']) == ('Fix the rounding', 'a Claude Code session')
+      and (asked['claude-1'], asked['both-ways']) == ('Fix the rounding', None) and logged == ['Fix the rounding', None]
+      and sessions.title_of('both-ways') is None, (rows_, asked, logged))
+    record('by-host', 'Sort the post', APP)
+    db = os.path.join(BOX, 'opencode.db')
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.execute('CREATE TABLE project (id, worktree)')
+        con.execute('CREATE TABLE session_v2 (id, parent_id, project_id, directory, title)')
+        con.execute("INSERT INTO project VALUES ('p', ?)", (APP,))
+        con.executemany('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)',
+                        [('oc-root', None, 'p', APP, 'Tidy the shelf'), ('oc-child', 'oc-root', 'p', APP, 'a subagent'),
+                         ('oc-other', None, 'p', APP, 'Oil the hinge'), ('oc-bare', 'oc-other', 'p', APP, 'a subagent')])
+        con.commit()
+    with patch.object(sessions, '_opencode_uri', return_value=pathlib.Path(db).as_uri() + '?mode=ro'):
+        def looked_up():
+            return (sessions.title_of('by-host', harness='claude-code'), sessions.title_of('oc-root', harness='opencode'),
+                    sessions.title_of('oc-other', harness='opencode'))
+        before = looked_up()
+        for name, rec in (('host', dict(harness='claude-code', session='local_by-host')), ('child', dict(harness='opencode', session='oc-child')),
+                          ('bare', dict(session='oc-bare'))):
+            added[name] = dict(rec, repo=SECRET, top=SECRET)
+            put(name, dict(added[name], pid=me), age=1)
+        after = looked_up()
+    t("a private claim under a session's other ID hides its title too: a desktop record's, an OpenCode child's, with no harness too",
+      before == ('Sort the post', 'Tidy the shelf', 'Oil the hinge') and after == (None, None, None), (before, after))
     for name in added: os.remove(os.path.join(FOLDER, name + '.json'))
     claims.current(fresh=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
