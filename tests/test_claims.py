@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Claims (localmodels/claims.py), the harness of a coding session (llmshare.me), and session pauses (runs.py), tested in a
+sandbox with fake claim files: nothing read while no folder is set; liveness by the TTL, the process and its start time;
+torn and odd files; the parse cache; matching a request to a claim; names and screenshot mode; refusals; each peer's
+claims kept apart; and pausing one session's requests from the CLI, the MCP tool, and the records the gateway reads.
+It never reads a claim file of this Mac. `localmodels check` runs it; so can you: python3 tests/test_claims.py
+"""
+import contextlib, io, json, os, subprocess, sys, time
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import _sandbox  # noqa: E402  (first: the state folder points into a temporary folder)
+from localmodels import claims, cli, dash, llmshare, mcp_server, names, peers, runs, sessions, web, whois
+
+ok = []
+BOX = _sandbox.BOX
+PROJECTS = os.path.join(BOX, 'Projects')
+
+
+def folder(*parts):
+    path = os.path.join(PROJECTS, *parts)
+    os.makedirs(path, exist_ok=True)
+    return os.path.realpath(path)
+
+
+APP, TREE, SECRET = folder('acme', 'app'), folder('.worktrees', 'app', 'feature'), folder('secret')
+FOLDER = os.path.join(BOX, 'claims')
+REFUSALS = os.path.join(BOX, 'refusals.jsonl')
+NOW = time.time()
+
+
+def t(name, good, note=''):
+    ok.append(bool(good)); print(f"  {'ok  ' if good else 'FAIL'} {name}" + (f': {note}' if note else ''))
+
+
+def configure(**c):
+    """models.json: the repo's defaults, with the claims setting given (none: unset)."""
+    d = json.load(open(llmshare.MODELS_DEFAULT))
+    if c: d['claims'] = c
+    llmshare._write(llmshare.MODELS, d)
+    llmshare._conf['mtime'] = None                     # read again, however close in time the last write was
+    claims.current(fresh=True)
+
+
+@contextlib.contextmanager
+def quiet_mac(marks=()):
+    """dash.users without this Mac's own programs: the given inflight marks only, no lease, LM Studio idle."""
+    with patch.object(llmshare, 'inflight', return_value=list(marks)), patch.object(llmshare, 'leases', return_value=[]), \
+            patch.object(dash, 'gateway_pids', return_value=set()), patch.object(whois, 'clients_of', return_value={}), \
+            patch.object(dash, 'lmstudio', return_value=dict(models=[], families=[], server='on')):
+        dash._cache.clear()
+        yield
+
+
+def lstart(pid):
+    return subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def put(name, rec, age=0.0, raw=None):
+    path = os.path.join(FOLDER, name + '.json')
+    with open(path, 'w') as f: f.write(raw if raw is not None else json.dumps(rec))
+    os.utime(path, (NOW - age, NOW - age))
+    return path
+
+
+def capture(fn, *a):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): code = fn(*a)
+    return code, out.getvalue()
+
+
+def main():
+    me = os.getpid()
+    dead = subprocess.Popen([sys.executable, '-c', 'pass']); dead.wait()
+
+    print('the harness of a coding session (llmshare.me), the innermost first')
+    t('none: {}', llmshare.me({}) == {})
+    t('Claude Code: its session and the desktop app\'s', llmshare.me({'CLAUDE_CODE_SESSION_ID': 'c1', 'CLAUDE_CODE_HOST_SESSION_ID': 'h1'})
+      == dict(harness='claude-code', session='c1', host_session='h1'))
+    t('the desktop app\'s ID alone is still Claude Code', llmshare.me({'CLAUDE_CODE_HOST_SESSION_ID': 'h1'}) == dict(harness='claude-code', host_session='h1'))
+    t('Codex started inside Claude Code is Codex, with no Claude Code host', llmshare.me({'CODEX_THREAD_ID': 'x1', 'CLAUDE_CODE_SESSION_ID': 'c1',
+                                                                                         'CLAUDE_CODE_HOST_SESSION_ID': 'h1'}) == dict(harness='codex', session='x1'))
+    t('OpenCode', llmshare.me({'OPENCODE_SESSION_ID': 'ses_1'}) == dict(harness='opencode', session='ses_1'))
+    t('Kimi: its code session first, then its session', llmshare.me({'KIMI_SESSION_ID': 'k2'}) == dict(harness='kimi', session='k2')
+      and llmshare.me({'KIMI_CODE_SESSION_ID': 'k1', 'KIMI_SESSION_ID': 'k2'})['session'] == 'k1')
+    t('Antigravity: the root conversation before the conversation', llmshare.me({'ANTIGRAVITY_CONVERSATION_ID': 'a2', 'ANTIGRAVITY_ROOT_CONVERSATION_ID': 'a1'})
+      == dict(harness='antigravity', session='a1'))
+    t('an empty variable is not a session', llmshare.me({'CODEX_THREAD_ID': '', 'OPENCODE_SESSION_ID': 'ses_2'})['harness'] == 'opencode')
+    whois._cache.clear()
+    with patch.object(whois, 'args_env', return_value=(['codex'], {'CODEX_THREAD_ID': 'thread-9'})), patch.object(whois, 'cwd_of', return_value=APP):
+        who = whois.identity(987001)
+    t('whois.identity carries the harness with the session', who.get('harness') == 'codex' and who.get('session') == 'thread-9' and who.get('project') == 'acme', who)
+    t('a session is named by its harness, an older record by its ID', sessions.source_of('x', harness='codex') == 'Codex'
+      and sessions.source_of('ses_1') == 'OpenCode' and sessions.source_of('c1') == 'Claude Code' and sessions.source_of('pid4', harness='shell') == 'shell')
+    by = sessions.by_source([dict(source='Codex'), dict(source='Claude Code')])
+    t('by_source keeps Claude Code and OpenCode, empty or not, then any other client', list(by) == ['Claude Code', 'OpenCode', 'Codex'] and not by['OpenCode'], by)
+    t('a session whose harness keeps no record the hub reads has no title to look up', sessions.root_title('x1', harness='kimi') == ('x1', None))
+
+    print('claims: nothing read while no folder is set')
+    os.makedirs(FOLDER, exist_ok=True)
+    put('codex-early', dict(harness='codex', session='early', repo=APP, top=APP, pid=me))
+    configure()
+    t('no setting: no folder, no claim, nothing shown', claims.settings()[0] is None and claims.current(fresh=True) == [] and claims.load() == []
+      and claims.view()['configured'] is False and claims.view()['here'] == [])
+    for bad in ('x', {'dir': ''}, {'dir': 3}, {'dir': FOLDER, 'ttl_hours': 0}, {'dir': FOLDER, 'refusals': ''}):
+        try: llmshare.validate(dict(json.load(open(llmshare.MODELS_DEFAULT)), claims=bad)); good = False
+        except ValueError: good = True
+        t('a bad claims setting is refused', good, bad)
+    llmshare.validate(dict(json.load(open(llmshare.MODELS_DEFAULT)), claims={'dir': FOLDER, 'ttl_hours': 2.5, 'refusals': REFUSALS}))
+    os.remove(os.path.join(FOLDER, 'codex-early.json'))
+
+    print('claims: liveness, torn files, the cache')
+    put('codex-live', dict(schema=1, harness='codex', session='thread-1', repo=APP, top=APP, branch='main', since=NOW - 600, task='tidy the parser',
+                           model='gpt-5.5', pid=me, pid_started=lstart(me), release='tool end --path ' + APP + ' --harness codex --session thread-1'), age=30)
+    put('claude-tree', dict(harness='claude-code', session='claude-1', repo=APP, top=TREE, branch='feature', since=NOW - 300, pid=me, pid_started='',
+                            superseded=dict(by='Codex session thread-1', reason='the other session is done', at=NOW - 60)), age=10)
+    put('shell-secret', dict(harness='shell', session=f'pid{me}', repo=SECRET, top=SECRET, branch='main', since=NOW - 50, task='private words', pid=me,
+                             pid_started=lstart(me), release='tool end --path ' + SECRET), age=5)
+    put('dead', dict(harness='opencode', session='ses_dead', repo=APP, top=APP, pid=dead.pid, release='tool end --path ' + APP + ' --session ses_dead'), age=100)
+    put('reused', dict(harness='kimi', session='k-old', repo=APP, top=APP, pid=me, pid_started='Mon Jan  1 00:00:00 2001'), age=100)
+    put('expired', dict(harness='antigravity', session='ag-1', repo=APP, top=APP, pid=me, pid_started=lstart(me)), age=5 * 3600)
+    put('torn', None, raw='{"harness": "codex", "sess')
+    put('list', None, raw='[1, 2]')
+    put('odd', dict(harness='codex', session='odd-1', repo=APP, top=APP, pid='123', since='yesterday', superseded='x', schema='one', task=['x']))
+    configure(dir=FOLDER, refusals=REFUSALS)
+    all_ = claims.load()
+    ids = {c['id'] for c in all_}
+    t('a torn file and one that is not an object are left out; the rest are read', ids == {'codex-live', 'claude-tree', 'shell-secret', 'dead', 'reused', 'expired', 'odd'}, ids)
+    odd = next(c for c in all_ if c['id'] == 'odd')
+    t('an odd field drops alone: the claim is still read', odd['pid'] is None and odd['since'] is None and odd['superseded'] is None and odd['schema'] == 1
+      and odd['task'] is None and odd['session'] == 'odd-1', odd)
+    put('huge', None, raw='{"harness": "codex", "session": "huge-1", "repo": %s, "top": %s, "pid": %d, "since": Infinity, "superseded": {"by": "x", "at": NaN}}'
+        % (json.dumps(APP), json.dumps(APP), 2 ** 80))
+    huge = next((c for c in claims.load() if c['id'] == 'huge'), None)
+    t('a pid past any process ID, and a NaN or infinite time, drop alone', huge and huge['pid'] is None and huge['since'] is None
+      and huge['superseded']['at'] is None and claims.words(huge, now=NOW).startswith('Codex session huge-1'), huge)
+    t('the live claims still read with it on file', {c['id'] for c in claims.current(fresh=True)} == {'codex-live', 'claude-tree', 'shell-secret'})
+    os.remove(os.path.join(FOLDER, 'huge.json'))
+    live = {c['id'] for c in claims.current(fresh=True)}
+    t('live: modified within the TTL, its process running and started when the claim says (none said: running is enough)',
+      live == {'codex-live', 'claude-tree', 'shell-secret'}, live)
+    c = next(x for x in claims.current() if x['id'] == 'codex-live')
+    t('a claim as the hub keeps it: project from its main checkout, the checkout below the projects folder, last activity its mtime',
+      c['project'] == 'acme' and c['checkout'] == 'acme/app' and c['worktree'] is None and abs(c['last'] - (NOW - 30)) < 1 and c['client'] == 'Codex', c)
+    w = next(x for x in claims.current() if x['id'] == 'claude-tree')
+    t('a worktree claim: its project is its repository\'s, its worktree named', w['project'] == 'acme' and w['worktree'] == 'feature' and w['top'] == TREE, w)
+    configure(dir=FOLDER, ttl_hours=0.005, refusals=REFUSALS)
+    t('the TTL comes from the setting', claims.settings()[1] == 0.005 * 3600)
+    t('a shorter ttl_hours: a claim quiet longer is not live', {x['id'] for x in claims.current(fresh=True)} == {'shell-secret', 'claude-tree'},
+      {x['id'] for x in claims.current()})
+    configure(dir=FOLDER, refusals=REFUSALS)
+    parsed = []
+    real = claims._claim
+    with patch.object(claims, '_claim', side_effect=lambda *a: parsed.append(a[1]) or real(*a)):
+        claims.load(); n0 = len(parsed)
+        claims.load(); n1 = len(parsed)
+        put('codex-live', dict(json.load(open(os.path.join(FOLDER, 'codex-live.json'))), task='tidy the lexer'), age=20)
+        claims.load(); n2 = len(parsed)
+    t('a file is parsed again only when it changed (mtime and size)', n0 == 0 and n1 == 0 and n2 == 1, (n0, n1, n2))
+    before = next(x for x in claims.load() if x['id'] == 'codex-live')
+    put('codex-live', None, raw='{"schema": 1, "harness": "codex", "sess', age=5)
+    after = next((x for x in claims.load() if x['id'] == 'codex-live'), None)
+    t('caught mid-write: the last good reading stays, with the new activity time', after and after['task'] == 'tidy the lexer' and after['last'] > before['last'], after)
+    put('codex-live', dict(schema=1, harness='codex', session='thread-1', repo=APP, top=APP, branch='main', since=NOW - 600, task='tidy the parser',
+                           model='gpt-5.5', pid=me, pid_started=lstart(me), release='tool end --path ' + APP + ' --harness codex --session thread-1'), age=3)
+    t('a later schema is read as far as its fields go', claims._claim(dict(schema=2, harness='codex', session='s', top=APP, extra=1), 'x/y.json', NOW)['schema'] == 2)
+
+    print('claims: which session and checkout a request belongs to')
+    cs = claims.current(fresh=True)
+    m, how = claims.match('codex', 'thread-1', None, cs)
+    t('by its harness and session first', how == 'session' and m['id'] == 'codex-live', (how, m and m['id']))
+    t('the same ID under another harness is not that session', claims.match('kimi', 'thread-1', None, cs) == (None, None))
+    m, how = claims.match(None, 'thread-1', None, cs)
+    t('a request whose harness is unknown matches on the session', how == 'session' and m['id'] == 'codex-live')
+    m, how = claims.match(None, 'unknown', os.path.join(TREE, 'src'), cs)
+    t('else by the checkout its folder is in', how == 'checkout' and m['id'] == 'claude-tree', (how, m and m['id']))
+    m, how = claims.match(None, None, os.path.join(APP, 'lib'), cs)
+    t('in the main checkout: the claim on it', how == 'checkout' and m['id'] == 'codex-live', (how, m and m['id']))
+    t('outside every claimed checkout: none', claims.match(None, 'nobody', BOX, cs) == (None, None))
+    rows = claims.attach([dict(id='claude-1', host='h1', source='Claude Code', project='acme', title='a title', working=True, last=NOW, subagents=0, workflows=[])], cs, NOW)
+    t('a listed session gets its claims; a session listed nowhere gets a row from its claims',
+      rows[0]['claims'][0]['id'] == 'claude-tree' and {r['id'] for r in rows} == {'claude-1', 'thread-1', f'pid{me}'}
+      and next(r for r in rows if r['id'] == 'thread-1')['source'] == 'Codex' and next(r for r in rows if r['id'] == 'thread-1').get('from_claims'), rows)
+
+    print('claims: names, private projects and screenshot mode')
+    names.set_private('secret', True)
+    v = claims.view()
+    sec = next(c for c in v['here'] if c['session'] == f'pid{me}')
+    pub = next(c for c in v['here'] if c['session'] == 'thread-1')
+    t("a private project's claim: no task, checkout, branch or release command", sec['task'] is None and sec['checkout'] is None and sec['release'] is None
+      and sec['branch'] is None, sec)
+    t('another project\'s claim shows them', pub['task'] == 'tidy the parser' and pub['release'].startswith('tool end') and pub['branch'] == 'main', pub)
+    t('a claim shown beside a private project hides them too', names.claim(pub, hide=True)['task'] is None)
+    names.set_present(5, ['acme'])
+    pub = next(c for c in claims.view()['here'] if c['session'] == 'thread-1')
+    t('screenshot mode hides every claim\'s free text, as it hides session titles', pub['task'] is None and pub['release'] is None
+      and pub['checkout'] is None and next(c for c in claims.view()['here'] if c['session'] == 'claude-1')['superseded']['reason'] is None, pub)
+    names.present_off()
+    t('a claim\'s line for a terminal', claims.words(next(c for c in claims.current() if c['session'] == 'thread-1'), now=NOW).startswith(
+        'Codex session thread-1 (gpt-5.5) holds acme/app (main checkout), branch main, since'), claims.words(next(c for c in claims.current() if c['session'] == 'thread-1')))
+    view = claims.view()
+    t('the claims no longer live are listed apart, with their release commands', {c['session'] for c in view['left']} >= {'ses_dead', 'k-old', 'ag-1'}
+      and not {c['session'] for c in view['left']} & {'thread-1', 'claude-1'} and any(c.get('release') for c in view['left']), [c['session'] for c in view['left']])
+
+    print('claims: refusals')
+    with open(REFUSALS, 'w') as f:
+        f.write(json.dumps(dict(at=NOW - 7200, harness='codex', session='old', repo=APP, top=APP, why='held')) + '\n')
+        f.write(json.dumps(dict(at=NOW - 60, harness='kimi', session='k-9', repo=APP, top=APP, why='held',
+                                held_by=[dict(harness='codex', session='thread-1')])) + '\n')
+        f.write('{"at": torn\n')
+        f.write('{"at": Infinity, "harness": "codex", "session": "inf"}\n')
+    r = claims.refusals()
+    t('the last hour\'s refusals, newest first; an old, torn, or impossible line is left out', [x['session'] for x in r] == ['k-9'] and r[0]['held_by'][0]['client'] == 'Codex', r)
+    t('a refusal in words', 'Kimi session k-9 refused in acme/app (main checkout): held by Codex session thread-1' in claims.refusal_words(r[0]), claims.refusal_words(r[0]))
+
+    print('claims: each Mac apart')
+    rep = claims.for_peer()
+    t("this Mac's claims for a front: no process IDs; a private project's free text left out",
+      rep and all('pid' not in c and 'pid_started' not in c for c in rep) and next(c for c in rep if c['session'] == f'pid{me}')['task'] is None
+      and next(c for c in rep if c['session'] == 'thread-1')['task'] == 'tidy the parser', rep)
+    names.set_present(5, ['acme'])
+    rep = claims.for_peer()
+    names.present_off()
+    t("in screenshot mode the peer report carries no claim's free text, a kept project's included",
+      rep and all(c['task'] is None and c['release'] is None and c['checkout'] is None and c['branch'] is None for c in rep), rep)
+    real = llmshare.settings
+    conf = dict(json.load(open(llmshare.MODELS_DEFAULT)), claims={'dir': FOLDER, 'refusals': REFUSALS}, peers={'studio': dict(url='http://192.168.213.9:1235'), 'mini': dict(url='http://192.168.213.10:1235')})
+    llmshare.settings = lambda: conf
+    try:
+        L = peers.Link(); L.sync()
+        s_, m_ = L.peers['studio'], L.peers['mini']
+        s_.state, s_.report = 'up', dict(families={}, claims=[dict(harness='codex', client='Codex', session='far-1', project='acme', checkout='acme/app', branch='main',
+                                                                   since=NOW - 30, last=NOW - 5, task='over there', release='tool end --path /x'),
+                                                              dict(harness='codex', session='far-2', since='yesterday', last=float('inf'), task=['x'], superseded='x',
+                                                                   project=7)])
+        m_.state, m_.report = 'up', dict(families={})
+        L.write()
+        v = claims.view()
+        st = next(p for p in v['peers'] if p['name'] == 'studio')
+        mi = next(p for p in v['peers'] if p['name'] == 'mini')
+        t("a peer's claims stay under that peer, never among this Mac's", st['claims'][0]['session'] == 'far-1' and all(c['session'] != 'far-1' for c in v['here']), v['peers'])
+        odd_ = st['claims'][1]
+        t("a peer's odd fields drop alone, as a file's do", (odd_['since'], odd_['last'], odd_['task'], odd_['superseded'], odd_['project']) == (None, None, None, None, '?')
+          and all(claims.words(c) for c in st['claims']), odd_)
+        t('a peer from before claims reports none: None, not an empty list', mi['claims'] is None, mi)
+        code, out = capture(cli.claims_cmd)
+        t('localmodels claims: here, the release command, the refusals, each peer apart', code == 0 and 'claims here: 3 live' in out and 'release: tool end --path ' + APP in out
+          and 'refused in the last hour: 1' in out and 'peer studio: 2 live' in out and 'peer mini: no claims reported' in out and 'no longer live, still on file' in out, out)
+    finally: llmshare.settings = real
+    t('the peer report carries the claims', 'claims' in peers.report() and isinstance(peers.report()['claims'], list))
+
+    print('claims: the rows of the screens')
+    os.chdir(TREE)
+    whois._cache.clear()
+    marks = [dict(pid=me, project='acme', session='thread-1', harness='codex', state='answering', model='m', since=NOW),
+             dict(pid=me, project='elsewhere', session='nobody', state='queued', model='m', since=NOW),
+             dict(pid=0, project='acme', session='far-1', harness='codex', state='answering', model='m', since=NOW, **{'from': 'studio'})]
+    with quiet_mac(marks):
+        us = dash.users()
+    by = {u['session']: u for u in us}
+    t('a request matches its session\'s claim', (by['thread-1'].get('claim') or {}).get('session') == 'thread-1' and by['thread-1'].get('claim_match') == 'session'
+      and by['thread-1'].get('session_source') == 'Codex', by.get('thread-1'))
+    t('a request from a claimed checkout with no claim of its own: that checkout\'s claim', (by['nobody'].get('claim') or {}).get('session') == 'claude-1'
+      and by['nobody'].get('claim_match') == 'checkout', by.get('nobody'))
+    link_row = next((u for u in us if u.get('session') == 'far-1'), None)
+    t("a front's request over the link is never matched to this Mac's claims", link_row and not link_row.get('claim'), link_row)
+    listed = [dict(id='claude-1', host='h1', source='Claude Code', project='acme', title='t', working=False, last=NOW - 50, subagents=0, workflows=[])]
+    with quiet_mac(), patch.object(sessions, 'recent', return_value=listed):
+        cs_ = dash.recent_sessions()
+        facts = dash.session_facts('claude-1')
+    t('the recent sessions: claims attached, claim-only rows added', next(c for c in cs_ if c['id'] == 'claude-1')['claims'][0]['session'] == 'claude-1'
+      and any(c['id'] == 'thread-1' and c['source'] == 'Codex' for c in cs_), [(c['id'], c['source']) for c in cs_])
+    t('what this Mac knows of a session: its harness and projects', facts == ('claude-code', {'acme'}), facts)
+    with quiet_mac(marks):
+        tagged, linked = dash.session_facts('nobody'), dash.session_facts('far-1')
+    t("a session's projects come only from requests the gateway attributed itself: not an X-Session tag, not a front's word",
+      tagged == (None, set()) and linked == (None, set()), (tagged, linked))
+
+    print('session pauses: their own record, read beside the run pauses')
+    rec, new = runs.pause_session('thread-1', 'codex', 'review')
+    t('a session pause is recorded in its own file, not in paused.json', new and runs.session_paused('thread-1') == rec and not runs.pauses()
+      and json.load(open(runs.SESSION_PAUSES))['paused'][0]['session'] == 'thread-1' and not os.path.exists(runs.PAUSES), rec)
+    t('paused again: the same record', runs.pause_session('thread-1')[1] is False)
+    t('a request of that session is held, whatever its project', runs.paused_for('anything', sessions=('thread-1',)) == rec
+      and runs.paused_for('anything', sessions=('x', 'thread-1')) == rec and runs.paused_for('anything') is None and runs.paused_for('anything', sessions=('x',)) is None)
+    prec, _ = runs.pause('acme')
+    t("its project's own pause comes first", runs.paused_for('acme', sessions=('thread-1',)) == prec)
+    runs.resume('acme')
+    p = names.pause(rec)
+    t('on a screen: key s:<session>, no project, the harness named', p['key'] == 's:thread-1' and p['scope'] == 'session' and p['project'] is None and p['client'] == 'Codex', p)
+    t('in words, with the command that resumes it', names.pause_words(rec).startswith('Codex session thread-1, since') and runs.resume_words(rec) == 'localmodels resume --session thread-1')
+    names.set_present(5, [])
+    t('screenshot mode hides the reason', names.pause(rec)['why'] is None)
+    names.present_off()
+    t('the empty session is refused', _raises(lambda: runs.pause_session('')))
+    hush, _ = runs.pause_session('quiet-1', 'codex', 'a private reason', {'secret', 'acme'})
+    code, out = capture(cli.main, ['pause'])
+    t('a session pause seen in a private project keeps its reason off the screens', names.pause(hush)['why'] is None and hush['projects'] == ['acme', 'secret']
+      and 'a private reason' not in out and 'Codex session quiet-1' in out, (hush, out))
+    runs.resume_session('quiet-1')
+    first, _ = runs.pause_session('quiet-2', 'codex', 'a reason', {'acme'})
+    shown = names.pause(first)['why']
+    again, new = runs.pause_session('quiet-2', 'codex', '', {'secret'})
+    t('paused again: the projects seen since are added, and a private one hides the reason from then on',
+      shown == 'a reason' and not new and again['projects'] == ['acme', 'secret'] and names.pause(runs.session_paused('quiet-2'))['why'] is None, (shown, again))
+    many, _ = runs.pause_session('quiet-3', 'codex', 'a reason', {f'p{i:03}' for i in range(runs.PROJECTS_KEPT + 1)})
+    t('past PROJECTS_KEPT projects the record is marked, and the reason stays hidden', len(many['projects']) == runs.PROJECTS_KEPT
+      and many.get('projects_more') is True and names.pause(many)['why'] is None, {k: v for k, v in many.items() if k != 'projects'})
+    later, _ = runs.pause_session(f'pid{me}', 'shell', 'a reason')
+    t('a session that holds a live claim in a private project keeps its reason hidden, whatever the pause recorded',
+      'projects' not in later and names.pause(later)['why'] is None, later)
+    for x in ('quiet-2', 'quiet-3', f'pid{me}'): runs.resume_session(x)
+    runs.pause_session('quiet-4', 'codex', 'a reason', {'acme'})
+    rows_ = [dict(pid=me, project='acme', session='quiet-4', harness='codex', state='paused', model='m', since=NOW),
+             dict(pid=os.getppid(), project='secret', session='quiet-4', harness='codex', state='paused', model='m', since=NOW)]
+    with quiet_mac(rows_):
+        us_ = {u['project']: u for u in dash.users(shown=False) if u.get('session') == 'quiet-4'}
+    t("beside a private project's request the reason stays hidden, beside another's it shows",
+      (us_.get('acme', {}).get('session_paused') or {}).get('why') == 'a reason' and us_.get('secret', {}).get('session_paused')
+      and us_['secret']['session_paused']['why'] is None, us_)
+    pv_ = lambda marks: next(p for p in web.pauses_view(marks) if p['key'] == 's:quiet-4')
+    t("the pause list hides it while the session has a request in a private project", pv_([dict(project='acme', session='quiet-4', state='paused')])['why']
+      == 'a reason' and pv_([dict(project='secret', session='quiet-4', state='paused')])['why'] is None, pv_([]))
+    with quiet_mac([dict(project='secret', session='quiet-4', state='paused')]):
+        code, out = capture(cli.main, ['pause'])
+    t('and so does localmodels pause', code == 0 and 'Codex session quiet-4' in out and 'a reason' not in out, out)
+    runs.resume_session('quiet-4')
+    kept_ = json.load(open(runs.SESSION_PAUSES))['paused']
+    with open(runs.SESSION_PAUSES, 'w') as f:
+        json.dump(dict(v=1, paused=kept_ + [dict(session='odd-1', harness=[], projects=42, why=7, at='x'),
+                                            dict(session='odd-2', projects='secret-repo', why='w', at=float('inf'))]), f)
+    runs._session_cache['mtime'] = None
+    odd_ = [r for r in runs.session_pauses() if r['session'].startswith('odd-')]
+    t('odd fields in a session pause read back are checked: nothing breaks, and the reason stays hidden', [r['session'] for r in odd_] == ['odd-1', 'odd-2']
+      and all(r.get('projects_more') is True and 'projects' not in r and names.pause(r)['why'] is None and names.pause_words(r) for r in odd_)
+      and 'harness' not in odd_[0] and odd_[0]['why'] == '' and odd_[1]['at'] == 0.0, odd_)
+    code, out = capture(cli.main, ['pause'])
+    t('and localmodels pause lists them', code == 0 and 'coding session odd-1' in out and 'secret-repo' not in out, out)
+    again_, _ = runs.pause_session('odd-2', None, '', {'acme'})
+    t('pausing such a session again keeps the mark', again_.get('projects_more') is True and again_['projects'] == ['acme'], again_)
+    for x in ('odd-1', 'odd-2'): runs.resume_session(x)
+    t('resume: the record goes', runs.resume_session('thread-1') == [rec] and runs.session_paused('thread-1') is None and runs.resume_session('thread-1') == [])
+
+    print('session pauses: the CLI')
+    with quiet_mac(): code, out = capture(cli.main, ['pause', '--session', 'claude-1', '--why', 'hold'])
+    t('localmodels pause --session: the harness found, the command that resumes it said', code == 0 and 'paused: Claude Code session claude-1' in out
+      and 'localmodels resume --session claude-1' in out, out)
+    code, out = capture(cli.main, ['pause'])
+    t('localmodels pause lists it with the run pauses', code == 0 and 'Claude Code session claude-1' in out and '(hold)' in out, out)
+    code, out = capture(cli.main, ['pause', '--session', 'claude-1', 'acme'])
+    t('a session pause takes no project', code == 2, out)
+    code, out = capture(cli.main, ['inspect', '--session', 'claude-1'])
+    t('inspect takes no --session', code == 2, out)
+    code, out = capture(cli.main, ['resume', '--session', 'claude-1'])
+    t('localmodels resume --session', code == 0 and 'resumed: Claude Code session claude-1' in out and not runs.session_pauses(), out)
+    code, out = capture(cli.main, ['resume', '--session', 'claude-1'])
+    t('resuming a session not paused: exit 1', code == 1 and 'not paused' in out, out)
+
+    print('session pauses and claims: the MCP tools')
+    t('the claims tool is listed', 'claims' in {x['name'] for x in mcp_server.TOOLS})
+    got = mcp_server.call('claims', {})
+    t('the claims tool: this Mac\'s claims in words, the refusals, the peers', got['ok'] and got['configured'] and any(c['words'].startswith('Codex session thread-1') for c in got['here'])
+      and got['refusals'] and 'peers' in got, got)
+    scope = mcp_server.Project(APP, APP)
+    with quiet_mac(), patch.object(mcp_server, '_session_folder', return_value=scope), patch.object(llmshare, 'me', return_value=dict(harness='claude-code', session='own-1')):
+        own = mcp_server.call('run_control', dict(session='own-1', action='pause'))
+        claimed = mcp_server.call('run_control', dict(session='thread-1', action='pause', why='mcp'))
+        other = mcp_server.call('run_control', dict(session='stranger', action='pause'))
+        both = mcp_server.call('run_control', dict(session='own-1', run_id='x' * 32))
+        looked = mcp_server.call('run_control', dict(session='thread-1'))
+        mcp_server.call('run_control', dict(session='own-1', action='resume')); mcp_server.call('run_control', dict(session='thread-1', action='resume'))
+    t('run_control pauses this session itself', own['ok'] and own['paused']['session'] == 'own-1' and own['paused']['client'] == 'Claude Code', own)
+    t('and a session holding a live claim in this project', claimed['ok'] and claimed['paused']['client'] == 'Codex' and claimed['claims'], claimed)
+    t('never any other session', not other['ok'] and 'localmodels pause --session' in other['error'], other)
+    t('run_id or session, not both', not both['ok'], both)
+    t('inspect: paused or not, with its claims', looked['ok'] and looked['paused'] and looked['words'].startswith('paused: Codex session'), looked)
+    t('resumed by the same tool', not runs.session_pauses(), runs.session_pauses())
+    with quiet_mac(marks), patch.object(dash, 'door', return_value=dict(up=True)):
+        status = mcp_server.status()
+    using = [u for u in status.get('using_now') or [] if u.get('session_source') == 'Codex' and u.get('claim')]
+    t("the status tool: a client's request with its session's claim, and the claims counted",
+      using and using[0]['claim'].startswith('holds acme/app') and status.get('claims') == '3 live (the claims tool lists them)',
+      (status.get('using_now'), status.get('claims')))
+    t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
+    print(f'{sum(ok)} of {len(ok)} ok')
+    return 0 if all(ok) else 1
+
+
+def _raises(fn):
+    try: fn(); return False
+    except ValueError: return True
+
+
+if __name__ == '__main__':
+    sys.exit(main())

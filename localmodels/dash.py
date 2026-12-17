@@ -10,13 +10,14 @@ LM STUDIO      server state, gateway state, each loaded instance: generating or 
                since load against the recycle threshold, instances down or being recycled, peer replicas
 CLIENTS        every process with a request in flight or a lease held, by project: via the gateway or direct to LM
                Studio, its coding session, current step, batch and job progress, local agent jobs
-SESSIONS       Claude Code and OpenCode sessions of the last three hours, by project: working or idle, subagents, workflows
+SESSIONS       coding sessions of the last three hours, by project: working or idle, subagents, workflows, the checkout
+               each holds (claims.py)
 LAST HOUR      requests through the gateway by project: count, tokens, time queued
 THE MAC        the programs using the most processor and memory; the bar: time, memory, load, free disk
 """
 import collections, glob, hashlib, json, os, re, shutil, subprocess, sys, time, urllib.request
 
-from . import HOME, llmshare, maint, names, runs, sessions, whois
+from . import HOME, claims, llmshare, maint, names, runs, sessions, whois
 
 COLOR = sys.stdout.isatty() and '--no-color' not in sys.argv
 TRUE = os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit')
@@ -306,14 +307,14 @@ def client_state(row):
 
 
 def users(shown=True):
-    """Every program using a local model now, one row per program: [{pid, project, app, session, title, kind, models,
-    since, answering, waiting, direct, via, step, batch}], busiest first."""
+    """Every program using a local model now, one row per program: [{pid, project, app, harness, session, title, claim,
+    kind, models, since, answering, waiting, direct, via, step, batch}], busiest first."""
     rows = {}
 
     def row(pid, project=None):
         r = rows.get((pid, project))
         if r is None:
-            r = rows[pid, project] = dict(pid=pid, project=project, app=None, session=None, host_session=None, kind=None, models=[], since=time.time(), blocked=0, blockers=[],
+            r = rows[pid, project] = dict(pid=pid, project=project, app=None, harness=None, session=None, host_session=None, kind=None, models=[], since=time.time(), blocked=0, blockers=[],
                                  answering=0, waiting=0, held=0, direct=0, via=None, step=None, batch=None, lease=False)
         return r
     for d in llmshare.leases():                      # a front's requests over the link: one row per front and project
@@ -325,7 +326,7 @@ def users(shown=True):
         r['via'] = r['via'] or ('hub' if d.get('via') == 'hub' else None)
         r['models'] += [m for m in d.get('models') or [] if m not in r['models']]
         r['since'] = min(r['since'], d.get('since') or time.time())
-        for f in ('session', 'host_session', 'app', 'step'): r[f] = r[f] or d.get(f)
+        for f in ('session', 'host_session', 'harness', 'app', 'step'): r[f] = r[f] or d.get(f)
         if d.get('log_dir'):
             try: r['batch'] = batch(d['log_dir'])          # a client's folder: progress that cannot be read is recorded, the row stays
             except Exception as e:
@@ -340,7 +341,7 @@ def users(shown=True):
         if f.get('run') not in r.setdefault('runs', []): r['runs'].append(f.get('run'))
         if f.get('run_id') not in r.setdefault('run_ids', []): r['run_ids'].append(f.get('run_id'))
         if f.get('model') and f['model'] not in r['models']: r['models'].append(f['model'])
-        for x in ('session', 'host_session', 'app', 'project', 'step'): r[x] = r[x] or f.get(x)
+        for x in ('session', 'host_session', 'harness', 'app', 'project', 'step'): r[x] = r[x] or f.get(x)
         r['since'] = min(r['since'], f.get('since') or time.time())
     lm = every('lmpid', 30, lambda: {p for p, (_, c) in _procs().items() if 'LM Studio' in c or '.lmstudio' in c})
     hubs = gateway_pids()
@@ -348,13 +349,18 @@ def users(shown=True):
         who = whois.identity(pid)
         r = row(pid, who.get('project'))
         r['direct'] = n
-        for x in ('session', 'host_session', 'app'): r[x] = r[x] or who.get(x)
+        for x in ('session', 'host_session', 'harness', 'app'): r[x] = r[x] or who.get(x)
         r['project'] = r['project'] or who.get('project') or who.get('app')
-    out = []
+    out, held = [], claims.current()
     for r in rows.values():
         if not r['project']: r['project'] = '?'
-        r['session_source'] = sessions.source_of(r['session'], r['host_session'])
-        r['session_root'], r['title'] = sessions.root_title(r['session'], r['host_session'])
+        r['session_source'] = sessions.source_of(r['session'], r['host_session'], r['harness'])
+        r['session_root'], r['title'] = sessions.root_title(r['session'], r['host_session'], r['harness'])
+        link = isinstance(r['pid'], tuple) and r['pid'][0] == 'link'     # a front's requests: their claims are on the front
+        folder = whois.identity(r['pid']).get('folder') if isinstance(r['pid'], int) and r['pid'] > 0 else None
+        r['claim'], r['claim_match'] = claims.match(r['harness'], r['session'], folder, held) if held and not link else (None, None)
+        sp = runs.session_paused(r['session'], r['host_session'])
+        r['session_paused'] = names.pause(sp, hide=names.private(r['project'])) if sp else None
         out.append(r)
     models = lmstudio()['models']
     busy = [m['id'] for m in models if m['state'] in ('GENERATING', 'PROCESSING')]
@@ -427,12 +433,38 @@ def _hub_pid():
 
 
 def recent_sessions(hours=3, users=None):
-    raw = every(('sessions', hours), 3, lambda: sessions.recent(hours))
+    """The coding sessions of the last hours (sessions.recent), each with its live claims and its session pause, and a row
+    for each session that holds a claim without being listed (claims.attach)."""
+    raw = claims.attach(every(('sessions', hours), 3, lambda: sessions.recent(hours)))
+    for c in raw:
+        sp = runs.session_paused(c['id'], c.get('host'))
+        c['paused'] = names.pause(sp, hide=names.private(c.get('project') or '?')) if sp else None
     cs = [names.session(c) for c in raw]
     if users is not None:
         using = {u[k] for u in users for k in ('session', 'host_session', 'session_root') if u.get(k)}
         for c in cs: c['uses'] = c['id'] in using or c.get('host') in using
     return cs
+
+
+def session_facts(session):
+    """What this Mac knows of a coding session: (its harness or None, the projects it was seen in), from its requests and
+    leases now, its live claims, and the session records the hub reads. A request counts only when the gateway found its
+    session in the program's own environment (its harness known): an X-Session tag, or a front's word over the link, could
+    name any session."""
+    harness, projects = None, set()
+    for c in claims.of_session(session):
+        harness = harness or (c['harness'] if c['harness'] in llmshare.HARNESS_NAMES else None)
+        if c.get('project'): projects.add(c['project'])
+    for r in users(shown=False):
+        if not r.get('harness') or (isinstance(r.get('pid'), tuple) and r['pid'][0] == 'link'): continue
+        if session in (r.get('session'), r.get('host_session')):
+            harness = harness or r.get('harness')
+            if r.get('project') and r['project'] != '?': projects.add(r['project'])
+    for c in every(('sessions', 3), 3, lambda: sessions.recent(3)):
+        if session in (c.get('id'), c.get('host')):
+            harness = harness or {'Claude Code': 'claude-code', 'OpenCode': 'opencode'}.get(c.get('source') or 'Claude Code')
+            if c.get('project'): projects.add(c['project'])
+    return harness, projects
 
 
 def claude(hours=3):
@@ -593,22 +625,23 @@ def kind_words(r):
 
 
 def running(s=None):
-    """What is running for another program's page: coding sessions (kind claude or opencode)
-    and every program using a local model, with a batch's agents under it."""
+    """What is running for another program's page: coding sessions (kind claude, opencode, codex, kimi, antigravity or
+    shell) and every program using a local model, with a batch's agents under it."""
     s = s or snapshot()
     rows, cs = [], s.get('sessions', s.get('claude', []))
     for c in cs:
         if not c['working']: continue
         extra = (f" · {c['subagents']} subagent{'s' if c['subagents'] != 1 else ''}" if c['subagents'] else '') + \
                 ''.join(f" · workflow {w['finished']} of {w['agents']} done" for w in c['workflows'] if w['live'] and w['running'])
-        rows.append(dict(kind=sessions.SOURCES[c.get('source', 'Claude Code')], what=f"{c['project']} · {c['title'][:40]}{extra}", since=c['last'], pct=None, left=None))
+        source = c.get('source') or 'Claude Code'
+        rows.append(dict(kind=sessions.SOURCES.get(source, 'session'), what=f"{c['project']} · {(c['title'] or names.generic_session(source))[:40]}{extra}", since=c['last'], pct=None, left=None))
     for source, group in sessions.by_source(cs).items():
         if any(c['working'] for c in group): continue
-        rows.append(dict(kind=sessions.SOURCES[source], what=f"{source}: idle ({len(group)} session{'s' if len(group) != 1 else ''} in the last 3 hours)",
+        rows.append(dict(kind=sessions.SOURCES.get(source, 'session'), what=f"{source}: idle ({len(group)} session{'s' if len(group) != 1 else ''} in the last 3 hours)",
                          since=time.time(), pct=None, left=None, idle=True))
     for r in s['users']:
         b = r.get('batch') or {}
-        by = sessions.SOURCES.get(sessions.source_of(r.get('session'), r.get('host_session')))
+        by = sessions.SOURCES.get(sessions.source_of(r.get('session'), r.get('host_session'), r.get('harness')))
         state = client_state(r)
         what = f"{r['project']}: {kind_words(r)} on {', '.join(short(m) for m in r['models'][:2]) or 'a model'} · {state}" + pause_note(r) + (f" · {r['step']}" if r.get('step') else '')
         rows.append(dict(kind=r.get('kind') if r.get('kind') in ('batch', 'chat') else 'local', what=what, since=r['since'],
@@ -688,7 +721,7 @@ def show(s, w=80, h=24):
             if not p or not p.get('total'): continue
             fin = k(f" → {time.strftime('%H:%M', time.localtime(p['finish']))}", 'c') if p.get('finish') else ''
             lines.append(f"    {k(word.ljust(5), 'B')} {prog(p.get('pct'), p.get('left'), r['since'])} {p['done']}/{p['total']}{fin} {k((p.get('name') or '')[:24], 'd')}")
-        source = sessions.source_of(r.get('session'), r.get('host_session'))
+        source = sessions.source_of(r.get('session'), r.get('host_session'), r.get('harness'))
         who = k(f'← {source}', 'm', 'B') + (f" · {r['title']}" if r.get('title') else '') if source else \
             k(f"← {r['app']}", 'd') if r.get('app') else ''
         flag = k(' ⚠ direct to LM Studio', 'r') if r['direct'] and r.get('via') != 'hub' else ''
@@ -712,8 +745,9 @@ def show(s, w=80, h=24):
         bits = (f" · {c['subagents']} subagent{'s' if c['subagents'] != 1 else ''}" if c['subagents'] else '') + \
                ''.join(f" · workflow {x['finished']}/{x['agents']}" for x in c['workflows'] if x['live'] and x['running']) + \
                 (k(' · uses a local model', 'y') if c.get('uses', c['id'] in uses) else '')
-        L.append(f"  {k(c['project'][:14].ljust(14), 'B')} {c.get('source', 'Claude Code'):<11} {st} {c['title'][:36]}{bits}")
-    sections.append(['Claude Code and OpenCode sessions', L, 1])
+        held = ''.join(k(' · holds ' + claims.place(x), 'd') for x in (c.get('claims') or [])[:1])
+        L.append(f"  {k(c['project'][:14].ljust(14), 'B')} {c.get('source', 'Claude Code'):<11} {st} {(c['title'] or '')[:36]}{bits}{held}")
+    sections.append(['Coding sessions', L, 1])
     # another program's own rows
     for title, xs in (s.get('extra') or {}).items():
         if not xs: continue

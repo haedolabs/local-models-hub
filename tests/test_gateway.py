@@ -862,6 +862,42 @@ def run(box, transport_only=False):
         code, body = hub_call('/hub/pause', {})
         t('a pause that names nothing: 400', code == 400, (code, body))
 
+        print('the door: one coding session paused and resumed (POST /hub/pause {"session"})')
+        sid = 'session-0199c3a1-test'
+
+        def ask_error(tag, headers):
+            req = urllib.request.Request(url + '/v1/chat/completions', data=json.dumps(dict(model=F, messages=[], tag=tag)).encode(),
+                                         headers={'Content-Type': 'application/json', 'X-Project': 'local-models', **headers})
+            try: return urllib.request.urlopen(req, timeout=30).status, ''
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b'{}').get('error', '')
+        for bad in ({'session': sid, 'project': 'local-models'}, {'session': ''}, {'session': sid, 'harness': 'unknown'}, {'session': 7}):
+            t('a session pause names a session and nothing wider', hub_call('/hub/pause', bad)[0] == 400 and not runs.session_pauses(), bad)
+        refused = urllib.request.Request(url + '/hub/pause', data=json.dumps({'session': sid}).encode(), headers={'Content-Type': 'application/json', 'X-Project': 'elsewhere'})
+        try: scoped = urllib.request.urlopen(refused, timeout=10).status
+        except urllib.error.HTTPError as e: scoped = e.code
+        t('a client scoped to a project (X-Project) cannot pause a session it has never seen there', scoped == 403 and not runs.session_pauses(), scoped)
+        code, body = hub_call('/hub/pause', {'session': sid, 'harness': 'codex', 'why': 'review'})
+        t('pause: 200, recorded apart from the run pauses, named by its harness', code == 200 and runs.session_paused(sid) and not runs.pauses()
+          and (body.get('paused') or {}).get('key') == 's:' + sid and body.get('words', '').startswith('Codex session'), (code, body))
+        plan()
+        code2, err = ask_error('session-held', {'X-Session': sid, 'X-Timeout': '4'})
+        t("a paused session's request waits, never sent; past its budget: 503 \"run paused\" with the command that resumes it",
+          code2 == 503 and err.startswith(runs.PAUSED) and f'localmodels resume --session {sid}' in err and 'session-held' not in [s_[1] for s_ in Fake.seen], (code2, err))
+        t("another session's request is answered meanwhile", ask(tag='other-session', headers={'X-Session': 'another-session'})[0] == 200)
+        got = {}
+        th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='session-resumed', headers={'X-Session': sid}, timeout=60)))); th.start()
+        held = until(lambda: [m for m in llmshare.inflight() if m.get('state') == 'paused' and m.get('session') == sid], 10)
+        snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+        mine = [p for p in snap.get('paused') or [] if p.get('scope') == 'session']
+        t('the snapshot lists the session pause with its request held', held and mine and mine[0].get('held') == 1 and mine[0].get('client') == 'Codex'
+          and mine[0].get('project') is None, mine)
+        code, body = hub_call('/hub/resume', {'session': sid})
+        th.join(20)
+        t('resumed: the held request is sent and answered, and its row says how long it was held',
+          code == 200 and got.get('code') == 200 and not runs.session_paused(sid) and rows_logged()[0].get('paused', 0) > 0, (code, body, got.get('code')))
+        code, body = hub_call('/hub/resume', {'session': sid})
+        t('resuming a session not paused: 200 with a note', code == 200 and body.get('note') and not body.get('resumed'), body)
+
         print('the door: switched off (POST /hub/off) and on again (POST /hub/on)')
         maint.OFF = os.path.join(box, 'off.json')
         def hub_post(route, body):

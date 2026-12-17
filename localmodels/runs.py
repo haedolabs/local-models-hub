@@ -222,14 +222,19 @@ PAUSES = None            # paused.json in the shared state: [{project, run (None
 PAUSE_LOOK = 1.0         # seconds between a held request's looks at the record
 PAUSE_RETRY = 30         # Retry-After on the 503 a held request gets when its program's own budget (X-Timeout) runs out
 PAUSED = 'run paused'    # the words that 503 starts with: the hub's own client (agent.py) keeps waiting on them
+SESSION_PAUSES = None    # paused-sessions.json: [{session, harness, at, why, projects, projects_more}]: one coding session's requests. Kept apart from
+                         # paused.json, which a worker from before session pauses also reads and rewrites
+PROJECTS_KEPT = 100      # the projects a session pause lists of those its session was seen in
 _pause_cache = {'mtime': None, 'recs': []}
+_session_cache = {'mtime': None, 'recs': []}
 
 
 @llmshare.on_state
 def _pause_path(root):
-    global PAUSES, PLANS
+    global PAUSES, PLANS, SESSION_PAUSES
     PLANS = os.path.join(root, 'runs')
     PAUSES = os.path.join(root, 'paused.json'); _pause_cache.update(mtime=None, recs=[])
+    SESSION_PAUSES = os.path.join(root, 'paused-sessions.json'); _session_cache.update(mtime=None, recs=[])
 
 
 def pauses():
@@ -245,8 +250,9 @@ def pauses():
     return list(_pause_cache['recs'])
 
 
-def paused_for(project, run=None, run_id=None):
-    """The pause that holds a request of this project and run (its run's own, else its project's), or None."""
+def paused_for(project, run=None, run_id=None, sessions=()):
+    """The pause that holds a request of this project and run (its run's own, else its project's), else the pause of the
+    coding session it came from (sessions: its session IDs, the harness's and the desktop app's), or None."""
     project_pause = None
     for r in pauses():
         if r['project'] != project or (r.get('run') and r['run'] != run): continue
@@ -255,7 +261,94 @@ def paused_for(project, run=None, run_id=None):
             continue
         if r.get('run_id') and not run_id: run_id = (current(project, run) or {}).get('run_id')
         if not r.get('run_id') or r['run_id'] == run_id: return r
-    return project_pause
+    return project_pause or (session_paused(*sessions) if sessions else None)
+
+
+def session_pauses():
+    """Every session pause in force, oldest first: [{session, harness, at, why, projects, projects_more}]."""
+    try: m = os.stat(SESSION_PAUSES).st_mtime_ns
+    except OSError: return []
+    if m != _session_cache['mtime']:
+        try:
+            with open(SESSION_PAUSES) as f: d = json.load(f)
+        except (OSError, ValueError): d = None
+        recs = d.get('paused') if isinstance(d, dict) and isinstance(d.get('paused'), list) else []
+        _session_cache.update(mtime=m, recs=[_session_rec(r) for r in recs if isinstance(r, dict) and isinstance(r.get('session'), str) and r['session']])
+    return list(_session_cache['recs'])
+
+
+def _session_rec(r):
+    """A session pause as read back (another version of the hub may have written it), its optional fields checked: an odd
+    harness is dropped, an odd reason or time cleared, and an odd project list replaced by the mark that keeps the reason
+    hidden (projects_more)."""
+    out = dict(r)
+    if not isinstance(out.get('harness'), str) or not out['harness']: out.pop('harness', None)
+    if not isinstance(out.get('why'), str): out['why'] = ''
+    at = out.get('at')
+    if not (isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= at < 2 ** 34): out['at'] = 0.0
+    if not _projects_ok(out.get('projects')): out.pop('projects', None); out['projects_more'] = True
+    return out
+
+
+def _projects_ok(ps):
+    return ps is None or isinstance(ps, list) and all(isinstance(p, str) for p in ps)
+
+
+def session_paused(*ids):
+    """The pause of the first of these session IDs that is paused, or None."""
+    ids = [i for i in ids if i]
+    if not ids: return None
+    return next((r for r in session_pauses() if r['session'] in ids), None)
+
+
+def _session_write(recs):
+    os.makedirs(os.path.dirname(SESSION_PAUSES), exist_ok=True)
+    llmshare._write(SESSION_PAUSES, dict(v=1, paused=recs)); _session_cache['mtime'] = None
+
+
+def pause_session(session, harness=None, why='', projects=(), now=None):
+    """Pause one coding session's requests: those answering finish, the rest wait at the gateway, out of the queue, until
+    resume_session(). A durable batch it submitted keeps its own control (its run_id). PROJECTS, those the session was seen
+    in, are kept (and added to on a pause of a session already paused) so a screen can hide the reason beside a private
+    one. -> (the record, whether it is new)."""
+    session = llmshare.clean(session, 200)
+    if not session: raise ValueError('a session pause needs a session ID')
+    harness = llmshare.clean(harness, 40) or None
+    with llmshare.flocked(PAUSES + '.lock'):                  # the lock a request's grant takes: a pause before it wins
+        recs = session_pauses()
+        have = next((r for r in recs if r['session'] == session), None)
+        if have:
+            if _seen_in(have, projects): _session_write(recs)
+            return have, False
+        rec = dict(session=session, at=now or time.time(), why=llmshare.clean(why, 120) or '', **({'harness': harness} if harness else {}))
+        _seen_in(rec, projects)
+        _session_write(recs + [rec])
+        return rec, True
+
+
+def _seen_in(rec, projects):
+    """Add PROJECTS to those a session pause's session was seen in. -> whether the record changed. Past PROJECTS_KEPT the
+    rest are dropped and the record marked (projects_more), so a screen hides the reason rather than show it beside a
+    private project the record no longer lists."""
+    ok = _projects_ok(rec.get('projects'))
+    old = list(rec.get('projects') or []) if ok else []
+    every = sorted(set(old) | {q for q in (llmshare.clean(p, 200) for p in projects if isinstance(p, str)) if q})
+    more = not ok or bool(rec.get('projects_more')) or len(every) > PROJECTS_KEPT
+    if ok and every[:PROJECTS_KEPT] == old and more == bool(rec.get('projects_more')): return False
+    for k in ('projects', 'projects_more'): rec.pop(k, None)
+    if every: rec['projects'] = every[:PROJECTS_KEPT]
+    if more: rec['projects_more'] = True
+    return True
+
+
+def resume_session(session):
+    """Resume a coding session's requests. -> the records removed ([] when it was not paused)."""
+    session = llmshare.clean(session, 200)
+    with llmshare.flocked(PAUSES + '.lock'):
+        recs = session_pauses()
+        gone = [r for r in recs if r['session'] == session]
+        if gone: _session_write([r for r in recs if r not in gone])
+        return gone
 
 
 def pause_key(project, run=None):
@@ -308,8 +401,18 @@ def resume(project, run=None, run_id=None, legacy_key=False):
 
 
 def pause_words(rec):
-    """'local-models · survey, since 21:10' (the names as recorded: a screen maps them through names.py)."""
-    return f"{rec['project']}{' · ' + rec['run'] if rec.get('run') else ' (every request)'}, since {time.strftime('%H:%M', time.localtime(rec.get('at') or 0))}"
+    """'local-models · survey, since 21:10', or for a session 'Codex session 0199c3a1, since 21:10' (the names as recorded: a
+    screen maps them through names.py)."""
+    since = f", since {time.strftime('%H:%M', time.localtime(rec.get('at') or 0))}"
+    if rec.get('session') and not rec.get('project'):
+        return f"{llmshare.HARNESS_NAMES.get(rec.get('harness'), 'coding')} session {rec['session'][:8]}{since}"
+    return f"{rec['project']}{' · ' + rec['run'] if rec.get('run') else ' (every request)'}{since}"
+
+
+def resume_words(rec):
+    """The command that resumes a pause."""
+    if rec.get('session') and not rec.get('project'): return f"localmodels resume --session {rec['session']}"
+    return 'localmodels resume' + (f" --run-id {rec['run_id']}" if rec.get('run_id') else f" {rec['project']}" + (f" {rec['run']}" if rec.get('run') else ''))
 
 
 def plans(now=None):

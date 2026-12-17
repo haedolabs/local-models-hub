@@ -558,9 +558,11 @@ def main():
           '.kpis > .card { flex: 1 1 0; min-width: 0; }' in page and '.h-status, .h-ext { flex-wrap: nowrap;' in page and 'id="alerts-more"' in page
           and '.legend { display: flex; flex-wrap: nowrap;' in page and 'function steady(box, key)' in page and "steady($('runs-card'), 'runs')" in page
           and 'STEADY_FOR = 60000' in page)
-        t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a pause with no request now from its own line): '
-          'POST /hub/pause or /hub/resume with the opaque key, the button busy until the snapshot shows the change, the run marked paused with its requests finishing and held',
-          'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and 'JSON.stringify({key})' in page
+        t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a coding session from its row, a pause with no request '
+          'now from its own line): POST /hub/pause or /hub/resume with the opaque key (a session\'s ID for a session), the button busy until the snapshot shows the change, '
+          'the run marked paused with its requests finishing and held; a session row\'s narrow last column holds its control alone, its state on the line below',
+          'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and "key.startsWith('s:') ? {session: key.slice(2)} : {key}" in page
+          and "pauseButton('s:' + c.id, c.paused, 'session')" in page and 'const state = control || (' in page
           and page.count("pauseButton(u.pause_key, u.paused, u.pause_scope)") == 2 and '(S.paused || [])' in page
           and "el('span', {class: 'ptag'}, 'paused')" in page and 'held at the gateway' in page and "'runrow paused'" in page)
         t("the Runs panel holds runs only (and submitted batches, and pauses with no request now); a client with no run is a row of Sessions and clients, "

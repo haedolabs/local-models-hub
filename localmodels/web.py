@@ -18,7 +18,7 @@ runs while nobody looks, except the memory sample.
 """
 import collections, json, os, re, subprocess, threading, time
 
-from . import HOME, NAME, VERSION, admission, batches, crashes, dash, errors, llmshare, maint, names, peers, recycle, routing, sessions
+from . import HOME, NAME, VERSION, admission, batches, claims, crashes, dash, errors, llmshare, maint, names, peers, recycle, routing, sessions
 from . import names as names_mod          # colors() takes a parameter called names
 
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dash.html')
@@ -128,21 +128,23 @@ def snapshot():
 
 
 def pauses_view(marks=None):
-    """Every pause in force (runs.pause), as screens and clients see it: names.pause() with held (its requests waiting at the
-    gateway now) and finishing (its requests still answering). One view for /hub/snapshot and /hub/runs."""
+    """Every pause in force (runs.pause, runs.pause_session), as screens and clients see it: names.pause() with held (its
+    requests waiting at the gateway now) and finishing (its requests still answering). One view for /hub/snapshot and
+    /hub/runs. A request counts under the pause the gateway holds it by: its run's or project's, else its session's."""
     from . import runs
     marks = llmshare.inflight() if marks is None else marks
-    ps = sorted(runs.pauses(), key=lambda p: not p.get('run'))
+    ps, ss = sorted(runs.pauses(), key=lambda p: not p.get('run')), runs.session_pauses()
     held, finishing = collections.Counter(), collections.Counter()
     for f in marks:
-        for p in ps:
-            if (f.get('project') == p['project'] and (not p.get('run') or f.get('run') == p['run'])
-                    and (not p.get('run_id') or f.get('run_id') == p['run_id'])):
-                k = names.pause(p)['key']
-                if f.get('state') == 'paused': held[k] += 1
-                elif f.get('state') == 'answering': finishing[k] += 1
-                break
-    return [dict(p, held=held[p['key']], finishing=finishing[p['key']]) for p in map(names.pause, ps)]
+        p = next((p for p in ps if f.get('project') == p['project'] and (not p.get('run') or f.get('run') == p['run'])
+                  and (not p.get('run_id') or f.get('run_id') == p['run_id'])), None)
+        p = p or next((x for x in ss if x['session'] in (f.get('session'), f.get('host_session'))), None)
+        if not p: continue
+        k = names.pause(p)['key']
+        if f.get('state') == 'paused': held[k] += 1
+        elif f.get('state') == 'answering': finishing[k] += 1
+    quiet = names.private_sessions(marks)
+    return [dict(p, held=held[p['key']], finishing=finishing[p['key']]) for p in (names.pause(x, hide=x.get('session') in quiet) for x in ps + ss)]
 
 
 def _embeddings(rows):
@@ -191,6 +193,8 @@ def _snapshot():
     out['about'] = _cached('about', 3600, about)
     try: out['paused'] = pauses_view(marks)      # pauses in force (runs.pause), each with its requests held and those still finishing
     except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
+    try: out['claims'] = claims.view()           # which session holds which checkout: here, and each peer's apart
+    except Exception as e: out['claims'] = None; errors.record('snapshot: claims', e)
     from . import runs
     out['declared'] = []
     for plan in dash.every('runplans', 5, runs.plans):
@@ -341,8 +345,8 @@ def recent(n=25):
         out.append(dict(at=r.get('at'), project=r.get('project'), run_id=r.get('run_id'), kind=r.get('kind'), model=r.get('model'), copy=r.get('copy'),
                         seconds=r.get('seconds'), waited=r.get('waited'), tokens=(r.get('prompt_tokens') or 0) + (r.get('completion_tokens') or 0),
                         out_tokens=r.get('completion_tokens') or 0, status=r.get('status'), step=r.get('step'), note=r.get('note'), tries=r.get('tries'),
-                        session_source=sessions.source_of(r.get('session'), r.get('host_session')),
-                        title=None if names.presenting() or names.private(raw.get('project')) else sessions.title_of(r.get('session'), r.get('host_session'))))
+                        session_source=sessions.source_of(r.get('session'), r.get('host_session'), r.get('harness')),
+                        title=None if names.presenting() or names.private(raw.get('project')) else sessions.title_of(r.get('session'), r.get('host_session'), r.get('harness'))))
     return out
 
 

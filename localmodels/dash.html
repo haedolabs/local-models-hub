@@ -219,6 +219,7 @@ dialog#use h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text
 .heavyq .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .heavyq .oth b { color: var(--ink); font-weight: 500; }
 .ptag.q { color: var(--ink-2); box-shadow: 0 0 0 1px var(--ring); }
+#sessions td:last-child .ptag { margin-right: 0; letter-spacing: .06em; }   /* the 75 px column holds the tag whole */
 @media (max-width: 1100px) { .runrow { grid-template-columns: 1fr; } }
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
 .soc .socbody { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -478,7 +479,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
     <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
       <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
-    <article class="card"><h2>Sessions and clients</h2><div class="hint" id="session-counts">programs using the models with no run, then Claude Code and OpenCode sessions · last 3 h</div><div class="body" id="sessions"></div></article>
+    <article class="card"><h2>Sessions and clients</h2><div class="hint" id="session-counts">programs using the models with no run, then the coding sessions and the checkouts they hold · last 3 h</div><div class="body" id="sessions"></div></article>
   </section>
 
   <footer><span id="foot-left"><span id="clock" class="muted"></span><button class="btn" id="theme" title="Light, dark or the Mac's setting">theme: auto</button><select id="accent" title="The dashboard's color: Haedo Labs™ Sapphire, the Mac's system accent (System Settings > Appearance), or a color of your own" aria-label="Color"><option value="sapphire">color: Haedo Labs™ Sapphire</option><option value="system">color: system accent</option><option value="own">color: your own</option></select><input type="color" id="accent-own" value="#0f52ba" title="Your own color" aria-label="Your own color" hidden></span><span id="about"></span></footer>
@@ -1250,6 +1251,7 @@ function pauseButton(key, paused, what) {   // pause or resume a run (or a proje
   const b = el('button', {class: 'btn act pz' + (busy ? ' busy' : ''), 'data-pause': key, 'data-want': busy ? p.want : want,
     title: paused ? `Resume this ${what} (POST /hub/resume): its requests held at the gateway go back into the queue`
       : what === 'project' ? 'Pause every request of this project at the gateway (POST /hub/pause), its runs included: those answering now finish, nothing is cut; the rest wait out of the queue until resumed'
+      : what === 'session' ? 'Pause every request this coding session sends, whatever project it names (POST /hub/pause): those answering now finish, nothing is cut; the rest wait out of the queue until resumed. A durable batch it submitted keeps its own control'
       : `Pause this ${what} at the gateway (POST /hub/pause): its requests answering now finish, nothing is cut; the rest wait out of the queue until resumed`},
     busy ? (p.want === 'pause' ? 'pausing' : 'resuming') : paused ? 'resume' : what === 'project' ? 'pause project' : 'pause');
   if (busy) b.disabled = true;
@@ -1367,10 +1369,12 @@ function renderRuns() {            // the runs: a block each, then submitted bat
       p.name ? ` · ${p.name}` : ' · run', inspectRun(p.run_id), ...jobs(p.run_id).map(batchStatus)));
   const keys = new Set(us.map(u => u.pause_key).filter(Boolean));
   for (const p of remaining) { keys.add(p.run_id); visible.add(p.run_id); }
+  for (const c of S.sessions || []) if (c.paused) keys.add(c.paused.key);   // a session's pause: on its row in Sessions and clients
   const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
   if (subs.length || idle.length) out.push(el('div', {class: 'others'},
     ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
-      el('b', {}, p.project), p.scope === 'run' ? ` · ${p.run || '(unnamed run)'}` : ' · every request', ` · since ${clock(p.at)}`,
+      ...(p.scope === 'session' ? [el('b', {}, `${p.client || 'a coding'} session ${p.session.slice(0, 8)}`), ' · every request it sends']
+        : [el('b', {}, p.project), p.scope === 'run' ? ` · ${p.run || '(unnamed run)'}` : ' · every request']), ` · since ${clock(p.at)}`,
       p.held || p.finishing ? ` · ${p.held || 0} held, ${p.finishing || 0} finishing` : ' · no request of it now')),
     ...subs.filter(b => !b.run_id || !visible.has(b.run_id)).map(b =>
       el('div', {class: 'oth'}, el('b', {}, b.project), b.run_id ? inspectRun(b.run_id) : '', batchStatus(b)))));
@@ -1388,40 +1392,74 @@ function blockerWords(u) {
   return [...new Set((u.blockers || []).map(b => b.reason))].join(' · ');
 }
 
+function claimPlace(c) {            // the checkout a claim (claims.py) holds and its branch; its project alone where those are hidden
+  return c.checkout ? `${c.checkout} (${c.worktree ? 'worktree ' + c.worktree : 'main checkout'})${c.branch ? ', branch ' + c.branch : ''}` : (c.project || 'a checkout');
+}
+
+function claimTip(c) {              // a claim in full for a tooltip: since when, its last activity, its task, and the command that releases it (never run here)
+  const sup = c.superseded;
+  return [`${c.client || 'A'} session ${(c.session || '').slice(0, 8)} holds ${claimPlace(c)}, since ${c.since ? clock(c.since) : '?'}, active ${c.last ? ago(c.last) + ' ago' : '?'}`,
+    c.model ? 'model: ' + c.model : '', c.task ? 'task: ' + c.task : '',
+    sup ? `taken over by ${sup.by || 'another session'}${sup.reason ? ' (' + sup.reason + ')' : ''}` : '',
+    c.release ? 'release, run by hand: ' + c.release : ''].filter(Boolean).join('\n');
+}
+
 function clientRow(u) {            // a program using the models with no run: what it is, from where, what it is doing; pausable while it has work
   const active = u.answering || u.waiting || u.held || u.blocked;
   const program = u.app && u.app !== u.project ? `program: ${u.app}${typeof u.pid === 'number' ? ` (pid ${u.pid})` : ''}` : '';
   const from = u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : '';
+  const held = u.claim ? `${u.claim_match === 'session' ? 'its session holds' : 'in'} ${claimPlace(u.claim)}` : '';
   const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held, 'paused'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
   const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`);
-  return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : ''].filter(Boolean).join(' · ')},
+  return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : '', u.claim ? claimTip(u.claim) : ''].filter(Boolean).join(' · ')},
     el('td', {}, u.app || 'a program'),
     el('td', {title: u.project}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
     el('td', {}, kindWords(u.kind), ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : []),
-      el('div', {class: 'muted'}, [from, ...also, blockerWords(u), u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
-    el('td', {}, u.paused ? el('span', {class: 'ptag'}, 'paused') : active ? el('span', {class: 'badge live'}, doing)
+      el('div', {class: 'muted'}, [from, held, ...also, blockerWords(u), u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
+    el('td', {}, u.paused ? el('span', {class: 'ptag'}, 'paused') : u.session_paused ? el('span', {class: 'ptag', title: 'its session is paused: resume it on the session\'s row'}, 'paused')
+      : active ? el('span', {class: 'badge live'}, doing)
       : u.direct ? el('span', {class: 'badge warn', title: 'connected straight to LM Studio: it bypasses the gateway'}, doing) : el('span', {class: 'muted'}, 'idle')));
 }
 
-function renderSessions() {          // the programs using the models with no run (clientRow), then the coding sessions
+function sessionRow(c) {           // a coding session: its client, project, title (or its claim's task), the checkouts it holds; pausable while it uses a model
+  const bits = [], held = c.claims || [];
+  if (c.uses) bits.push('using a local model');
+  if (c.subagents) bits.push(`${c.subagents} subagent${c.subagents === 1 ? '' : 's'}`);
+  for (const w of c.workflows || []) if (w.live && w.running) bits.push(`workflow ${w.finished} of ${w.agents}`);
+  for (const x of held) bits.push(`holds ${claimPlace(x)}` + (x.superseded ? ', taken over' : ''));
+  const name = c.title || (held.find(x => x.task) || {}).task || `a ${c.source || 'coding'} session`;
+  const control = c.paused || c.uses ? pauseButton('s:' + c.id, c.paused, 'session') : '';   // the narrow last column holds one thing: the control, when there is one
+  if (control) bits.unshift(c.paused ? `paused since ${c.paused.at ? clock(c.paused.at) : '?'}` + (c.paused.why ? ` (${c.paused.why})` : '')
+    : c.working ? 'working' : `idle ${ago(c.last)}`);
+  const state = control || (c.working ? el('span', {class: 'badge live'}, 'working') : el('span', {class: 'muted'}, `idle ${ago(c.last)}`));
+  return el('tr', {title: held.map(claimTip).join('\n\n')},
+    el('td', {}, c.source || 'Claude Code'),
+    el('td', {title: c.project}, c.project),
+    el('td', {title: name}, name, bits.length ? el('div', {class: 'muted'}, bits.join(' · ')) : ''),
+    el('td', {}, state));
+}
+
+function peerRows() {              // each peer's claims as its last poll reported them, a row per peer: never mixed with this Mac's
+  return ((S.claims || {}).peers || []).filter(p => p.claims && p.claims.length).map(p => el('tr', {title: p.claims.map(claimTip).join('\n\n')},
+    el('td', {}, `on ${p.name}`),
+    el('td', {}, [...new Set(p.claims.map(c => c.project || '?'))].join(', ')),
+    el('td', {}, p.claims.map(c => `${c.client || 'a'} session ${(c.session || '').slice(0, 8)} holds ${claimPlace(c)}`).join(' · ')),
+    el('td', {}, el('span', {class: 'muted'}, `${p.claims.length} claim${p.claims.length === 1 ? '' : 's'}`))));
+}
+
+function renderSessions() {          // the programs using the models with no run (clientRow), the coding sessions (sessionRow), each peer's claims (peerRows)
   const box = $('sessions'), cs = S.sessions || S.claude || [], busy = u => !!(u.paused || u.answering || u.waiting || u.held || u.blocked || u.direct);
   const clients = (S.users || []).filter(u => !(u.batch && u.batch.total)).sort((a, b) => busy(b) - busy(a));   // the busy ones first: they are what fits
-  const open = cs.filter(c => c.source === 'OpenCode').length;
-  $('session-counts').textContent = `${clients.length} program${clients.length === 1 ? '' : 's'} with no run · Claude Code: ${cs.length - open} · OpenCode: ${open} · last 3 h`;
-  if (!cs.length && !clients.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No program with no run, and no recent coding session.')); return; }
+  const by = {};
+  for (const c of cs) by[c.source || 'Claude Code'] = (by[c.source || 'Claude Code'] || 0) + 1;
+  const sources = ['Claude Code', 'OpenCode', ...Object.keys(by).filter(k => k !== 'Claude Code' && k !== 'OpenCode')];
+  const live = ((S.claims || {}).here || []).length, peers = peerRows();
+  $('session-counts').textContent = `${clients.length} program${clients.length === 1 ? '' : 's'} with no run · ` + sources.map(k => `${k}: ${by[k] || 0}`).join(' · ')
+    + ((S.claims || {}).configured ? ` · ${live} claim${live === 1 ? '' : 's'} held` : '') + ' · last 3 h';
+  if (!cs.length && !clients.length && !peers.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No program with no run, and no recent coding session.')); return; }
   const head = ['client', 'project', 'session / kind', 'now'].map(h => el('th', {}, h));
-  const rows = [...clients.map(clientRow), ...cs.map(c => {
-    const bits = [];
-    if (c.uses) bits.push('using a local model');
-    if (c.subagents) bits.push(`${c.subagents} subagent${c.subagents === 1 ? '' : 's'}`);
-    for (const w of c.workflows || []) if (w.live && w.running) bits.push(`workflow ${w.finished} of ${w.agents}`);
-    return el('tr', {},
-      el('td', {}, c.source || 'Claude Code'),
-      el('td', {title: c.project}, c.project),
-      el('td', {title: c.title}, c.title, bits.length ? el('div', {class: 'muted'}, bits.join(' · ')) : ''),
-      el('td', {}, c.working ? el('span', {class: 'badge live'}, 'working') : el('span', {class: 'muted'}, `idle ${ago(c.last)}`)));
-  })];
-  keepButtons($('sessions'), () => tableIn(box, head, rows));
+  const rows = [...clients.map(clientRow), ...cs.filter(c => c.working || c.paused).map(sessionRow), ...peers, ...cs.filter(c => !(c.working || c.paused)).map(sessionRow)];
+  keepButtons($('sessions'), () => tableIn(box, head, rows));   // the idle sessions last: the first cut when the card is full
 }
 
 function renderRecent() {
@@ -1942,13 +1980,14 @@ $('peer-power').addEventListener('click', ev => {          // a peer's local mod
     {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(Object.assign({peer: name}, body))}));
 });
 $('alerts-more').addEventListener('click', () => { $('alerts').classList.toggle('open'); guard('alerts', renderAlerts); });
-async function pauseClick(ev) {                             // pause or resume a run, or a whole project (runs.py)
+async function pauseClick(ev) {                             // pause or resume a run, a whole project, or a coding session (runs.py)
   const b = ev.target.closest('button[data-pause]'); if (!b || b.disabled) return;
   const key = b.dataset.pause, want = b.dataset.want;
   pend['pause:' + key] = {want, at: Date.now()}; b.disabled = true; b.classList.add('busy'); b.textContent = want === 'pause' ? 'pausing' : 'resuming';
   say('pause:' + key, `${want === 'pause' ? 'pausing' : 'resuming'}: sending`, 'busy');
   let r = null;
-  try { r = await fetch('/hub/' + want, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({key})}); } catch (e) { r = null; }
+  const body = key.startsWith('s:') ? {session: key.slice(2)} : {key};
+  try { r = await fetch('/hub/' + want, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); } catch (e) { r = null; }
   const j = r ? await r.json().catch(() => ({})) : {};
   if (r && r.ok) say('pause:' + key, want === 'pause' ? `paused: ${j.words || 'request accepted'}` : (j.note || 'resumed: its requests go back into the queue'), j.note ? 'fail' : 'done', 8000);
   else { delete pend['pause:' + key]; say('pause:' + key, `nothing ${want === 'pause' ? 'paused' : 'resumed'}: ` + (j.error || (r ? 'HTTP ' + r.status : 'the gateway did not answer')), 'fail', 20000); }

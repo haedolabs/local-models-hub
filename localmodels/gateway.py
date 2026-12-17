@@ -45,7 +45,7 @@ only requests with the shared token, and only a model's work, the model listing 
 """
 import fcntl, http.client, http.server, itertools, json, os, re, resource, select, socket, subprocess, sys, threading, time, traceback, urllib.parse, urllib.request
 
-from . import HOME, VERSION, admission, affinity, batches, crashes, dash, errors, icon, llmshare, maint, names, ownership, peers, recycle, routing, runs, web, whois
+from . import HOME, VERSION, admission, affinity, batches, claims, crashes, dash, errors, icon, llmshare, maint, names, ownership, peers, recycle, routing, runs, web, whois
 
 llmshare.REMOTE = peers.LINK                            # slots on peers' copies are counted by this process's link
 PORT = llmshare.HUB_PORT
@@ -95,7 +95,7 @@ BODY_LIMIT = 64_000_000      # decoded bytes, for both fixed-length and chunked 
 MAX_CONNECTIONS = 256        # accepted connections per worker, not merely its listen backlog
 OPERATOR_CONNECTIONS = 8
 OPERATOR_BODY_BYTES = 65536  # room for pause and resume while inference holds the rest of the body budget
-OPERATOR_READS = frozenset(('/', '/dash', '/dash/', '/hub/health', '/hub/status', '/hub/snapshot', '/hub/runs', *FILES, *ICONS))
+OPERATOR_READS = frozenset(('/', '/dash', '/dash/', '/hub/health', '/hub/status', '/hub/snapshot', '/hub/runs', '/hub/claims', *FILES, *ICONS))
 BODY_BUDGET = 512_000_000    # decoded request bytes retained by all connections in this worker, queued ones included
 RESPONSE_BUFFER = 20_000_000 # larger non-SSE responses stream instead of being buffered, unless metadata must be rewritten
 RESPONSE_JSON_MAX = 256_000_000  # an unavoidable model/catalog rewrite gets a hard allocation bound
@@ -176,7 +176,7 @@ def begin_lease(pid, project, kind, model, who, front=None):
         e['n'] += 1
         rec = e['rec']
         if model and model not in rec['models']: rec['models'].append(model)
-        for k in ('session', 'host_session'):
+        for k in ('session', 'host_session', 'harness'):
             if who.get(k): rec[k] = who[k]
         if kind != 'other': rec['kind'] = kind
         rec['beat'] = time.time()
@@ -632,6 +632,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     _store_response, _owner, _answer_host = False, None, None
     _legacy_peers = False
     _unsafe, _dispatched, _until = False, False, None
+    _sessions = ()                                       # the coding session IDs a session pause matches (runs.session_paused)
 
     def log_message(self, *a): pass
 
@@ -766,7 +767,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self): self._send(403, dict(error='forbidden: local clients only (Host must be localhost; cross-origin browser requests are rejected)'))
 
     def any(self, method):
-        self._run_id = None
+        self._run_id, self._sessions = None, ()
         route = self.path.split('?', 1)[0]
         if route.startswith('/hub/'): route = route.rstrip('/')
         self._operator = not self.server.link and ((method == 'GET' and route in OPERATOR_READS)
@@ -1004,11 +1005,30 @@ class Door(http.server.BaseHTTPRequestHandler):
         if self._batch_pin: return self._send(409, dict(error=str(error)), batch_hold='Ended')
         return self._send(400, dict(error=str(error)))
 
+    def _session_pause(self, pause, j):
+        """POST /hub/pause or /hub/resume with {"session", "harness"?, "why"?}: one coding session's requests (runs.pause_session).
+        With X-Project, only a session this Mac has seen in that project (dash.session_facts): a request of it now, a live
+        claim, or its record."""
+        sid, harness = j.get('session'), j.get('harness')
+        if not isinstance(sid, str) or not sid.strip() or len(sid) > 200 or any(k in j for k in ('project', 'run', 'run_id', 'key')):
+            return self._send(400, dict(error='a session pause takes {"session", "harness"?, "why"?} and no project, run or key'))
+        if harness is not None and harness not in llmshare.HARNESS_NAMES:
+            return self._send(400, dict(error=f"harness must be one of {', '.join(llmshare.HARNESS_NAMES)}"))
+        known, projects = dash.session_facts(sid)
+        scope = self.headers.get('X-Project')
+        if scope and scope not in projects: return self._send(403, dict(error='that session has no request, claim or record in this project'))
+        if not pause:
+            gone = runs.resume_session(sid)
+            return self._send(200, dict(ok=True, resumed=[names.pause(r) for r in gone], still=None, note=None if gone else 'that session was not paused'))
+        try: rec, new = runs.pause_session(sid, harness or known, j.get('why') or '', projects)
+        except ValueError as e: return self._send(400, dict(error=str(e)))
+        return self._send(200, dict(ok=True, paused=names.pause(rec), new=new, words=names.pause_words(rec)))
+
     def _pause_hold(self, project, run, rec, mark, until=None):
         """Wait while this request's run (or its project) is paused (runs.pause): out of the queue, its mark 'paused', so no
         request waits behind it; requests already answering are not touched. -> seconds held. PausedOut when the program's own
         budget runs out first; ConnectionAbortedError when the program hangs up."""
-        p = runs.paused_for(project, run, rec.get('run_id'))
+        p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
         if not p: return 0.0
         if self._batch_pin: raise BatchPaused
         h0 = time.time()
@@ -1018,7 +1038,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             if client_gone(self.connection): raise ConnectionAbortedError('client closed the connection while its run was paused')
             if until and time.monotonic() >= until: raise PausedOut(p, time.time() - h0)
             time.sleep(min(runs.PAUSE_LOOK, max(0, until - time.monotonic())) if until else runs.PAUSE_LOOK)
-            p = runs.paused_for(project, run, rec.get('run_id'))
+            p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
         resumed = time.time()
         rec.pop('paused_at', None)
         rec.update(state='queued', t0=resumed, paused=rec.get('paused', 0) + resumed - h0)
@@ -1032,7 +1052,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         until = min(t0 + crashes.HOLD, until) if until else t0 + crashes.HOLD
         while not self._candidates(model) and time.monotonic() < until:
             self._check_run(rec['project'], rec.get('run'))
-            if runs.paused_for(rec['project'], rec.get('run'), self._run_id): break
+            if runs.paused_for(rec['project'], rec.get('run'), self._run_id, self._sessions): break
             if self._owner or self._legacy_peers: break
             if maint.peers_only(): break                  # nothing comes back here: a request no peer takes is answered at once
             if crashes.reloading(model): state = 'held: reloading after a crash'
@@ -1063,7 +1083,10 @@ class Door(http.server.BaseHTTPRequestHandler):
             pid = whois.peer_pid(self.client_address[1], PORT, '[::1]' if ':' in host else '127.0.0.1') or 0
             who = whois.identity(pid) if pid else {}
         project = llmshare.clean(project or who.get('project') or 'unknown', 80) or 'unknown'
-        who = dict(who, session=llmshare.clean(self.headers.get('X-Session') or who.get('session'), 120) or None)
+        sid = llmshare.clean(self.headers.get('X-Session') or who.get('session'), 120) or None
+        harness = self.headers.get('X-Hub-Harness') if front else who.get('harness') if sid == who.get('session') else None   # an X-Session tag is not the harness's session
+        who = dict(who, session=sid, harness=harness if harness in llmshare.HARNESS_NAMES else None)
+        self._sessions = () if self._batch_pin else tuple(s for s in (who.get('session'), who.get('host_session')) if s)
         kind = 'batch' if self._batch_pin else llmshare.clean(self.headers.get('X-Kind'), 20).lower()
         if kind not in llmshare.KINDS: kind = (own_kind(pid) if pid else None) or 'other'
         step = llmshare.clean(self.headers.get('X-Step'), 120) or None
@@ -1105,7 +1128,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             n = next(_n)
             mark = os.path.join(llmshare.INFLIGHT, f'{os.getpid()}-{n}.json')
             rec = dict(hub_pid=os.getpid(), pid=pid, project=project, session=who.get('session'), host_session=who.get('host_session'),
-                       kind=kind, model=model, app=who.get('app'), since=t0, t0=t0, n=n, prio=0 if kind in llmshare.PEOPLE else 1,
+                       **({'harness': who['harness']} if who.get('harness') else {}), kind=kind, model=model, app=who.get('app'), since=t0, t0=t0, n=n, prio=0 if kind in llmshare.PEOPLE else 1,
                        state='queued', cands=[], until=None, **({'gen': GENERATION} if GENERATION else {}), **({'step': step} if step else {}), **run,
                        **({'via': 'link', 'from': front} if front else {}))
             try: os.makedirs(llmshare.INFLIGHT, exist_ok=True)
@@ -1115,7 +1138,8 @@ class Door(http.server.BaseHTTPRequestHandler):
             def publish(cands, u):                         # the queued mark: this request's place in every gateway's queue
                 rec.update(state='queued', copy=None, cands=list(cands), until=round(u, 1)); mark_write(mark, rec)
             sent_along = {k: llmshare.clean(v, 120) for k, v in ((k, self.headers.get(k)) for k in LINK_PASS) if v}
-            sent_along.update({'X-Project': project, 'X-Kind': kind, **({'X-Session': who['session']} if who.get('session') else {})})
+            sent_along.update({'X-Project': project, 'X-Kind': kind, **({'X-Session': who['session']} if who.get('session') else {}),
+                               **({'X-Hub-Harness': who['harness']} if who.get('session') and who.get('harness') else {})})
             if tags: sent_along.update({'X-Hub-' + k.title(): v for k, v in tags.items()})
             if runname: sent_along['X-Run'] = runname
             if self._run_id: sent_along['X-Run-ID'] = self._run_id
@@ -1137,7 +1161,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     mark_write(mark, rec)
 
             def check_pause():
-                if runs.paused_for(project, runname, self._run_id):
+                if runs.paused_for(project, runname, self._run_id, self._sessions):
                     if self._batch_pin: raise BatchPaused
                     raise Paused
 
@@ -1184,7 +1208,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     if client_gone(self.connection):
                         code, note = 499, ('client closed the connection while queued' if tries == 1 else f'client closed the connection while held for a resend (after: {note})'); break
                     if not self._candidates(model, skip):  # the hold ran out, or no copy is loaded and none is on the way
-                        if runs.paused_for(project, runname, self._run_id):
+                        if runs.paused_for(project, runname, self._run_id, self._sessions):
                             tries -= 1
                             continue
                         if self._batch_pin: raise NoBatchReplica
@@ -1285,7 +1309,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             paused += e.args[1]
             waited = max(0.0, time.time() - t0 - held - paused)
             note = runs.PAUSED
-            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {runs.pause_words(e.args[0])} (localmodels resume); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
+            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {runs.pause_words(e.args[0])} ({runs.resume_words(e.args[0])}); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
                                  retry_after=runs.PAUSE_RETRY)
         except NoPeer:
             waited = max(0.0, time.time() - t0 - held - paused)
@@ -1308,7 +1332,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             cpu = routing.since(cpu0)
             ended = time.time()
             log(dict(at=ended, since=t0, project=project, session=who.get('session'), host_session=who.get('host_session'),
-                     kind=kind, model=model, copy=chosen, endpoint=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1], status=code, stream=bool(j.get('stream')),
+                     **({'harness': who['harness']} if who.get('harness') else {}), kind=kind, model=model, copy=chosen, endpoint=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1], status=code, stream=bool(j.get('stream')),
                      seconds=round(ended - t0, 2), waited=round(held + (waited or 0), 2), prompt_tokens=p, completion_tokens=c,
                      bytes=admission.prompt_bytes(body), ctx=need, **({'wait_for': room[0]} if room[0] else {}),   # sizes only, never content
                      **({'held': round(held, 2)} if held else {}), **({'paused': round(paused, 1)} if paused else {}), **({'note': note} if note else {}), **({'step': step} if step else {}),
@@ -1554,6 +1578,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             if route == '/hub/snapshot': return self._send(200, web.snapshot())
             if route == '/hub/history': return self._send(200, web.history((q.get('minutes') or [60])[0]))
             if route == '/hub/recent': return self._send(200, web.recent((q.get('n') or [25])[0]))
+            if route == '/hub/claims' and method == 'GET': return self._send(200, claims.view())   # which session holds which checkout, here and on each peer
             if route == '/hub/accent': return self._send(200, web.accent())        # the Mac's accent, for the page's color setting
             if route == '/hub/peer': return self._send(200, peers.report())          # what this Mac would tell a front
             if route == '/hub/link':                                                # this Mac's look at its peers (POST: look now)
@@ -1601,6 +1626,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 try: j = json.loads(self._body() or b'{}')
                 except ValueError: j = None
                 if not isinstance(j, dict): return self._send(400, dict(error='pause and resume require a JSON object'))
+                if 'session' in j: return self._session_pause(route == '/hub/pause', j)
                 project, run = j.get('project'), j.get('run')
                 scope = self.headers.get('X-Project')
                 if 'key' in j and (not isinstance(j['key'], str) or not re.fullmatch(r'[0-9a-f]{16}|[0-9a-f]{32}', j['key'])):
@@ -1710,7 +1736,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 history = grouped
             return self._send(200, dict(inflight=flying, leases=leases, loaded=llmshare.loaded(), batches=batches.overview(),
                                         last_hour=history, waiting=llmshare.waiting()))
-        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/efficiency, POST /hub/profile, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/extensions, /hub/models, POST /hub/runs, POST /hub/use, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
+        return self._send(404, dict(error='not found; hub endpoints: /hub/health, /hub/status, /hub/snapshot, /hub/history, /hub/recent, /hub/efficiency, POST /hub/profile, /hub/peer, /hub/link, /hub/errors, /hub/runs, /hub/claims, /hub/extensions, /hub/models, POST /hub/runs, POST /hub/use, POST /hub/pause, POST /hub/resume, POST /hub/recycle, POST /hub/off, POST /hub/on, POST /hub/link/off, POST /hub/link/on, POST /hub/extensions/run, POST /hub/client-error'))
 
 
 class Server(http.server.ThreadingHTTPServer):

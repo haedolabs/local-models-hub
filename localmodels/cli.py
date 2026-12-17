@@ -31,6 +31,12 @@
                                  No arguments: the pauses in force. The dashboard's Runs panel has the same buttons
   localmodels resume <project> [<run>]   resume it; a project resumes every run of it
   localmodels inspect|pause|resume --run-id ID   inspect progress and blockers or control one generation
+  localmodels pause --session ID [--why reason] | resume --session ID   pause or resume one coding session's requests
+                                 (the ID its harness sets, as the dashboard's Sessions card shows it), whatever project
+                                 they name; a durable batch it submitted keeps its own control (--run-id)
+  localmodels claims             which coding session holds which checkout, from the claim files models.json "claims"
+                                 names: this Mac's live claims with the command that releases each (never run here), the
+                                 claims refused in the last hour, and each peer's claims, each Mac apart
   localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy job at a time on
                                  this Mac (a test suite, an app build, a run of checks), first come, first served; COMMAND
                                  runs in its turn at nice 10 or more (--nice 0 keeps its priority), with HEAVY_HELD=1 (a
@@ -161,7 +167,7 @@ _HOME_SHOWN = '~' + HOME[len(os.path.expanduser('~')):] if HOME.startswith(os.pa
 SIGNPOST = (f"Local models on this Mac (LM Studio) are shared through the local-models hub: its rules live in {_HOME_SHOWN}/GUIDE.md "
             f"(or the local-models tools' guide). Send requests to {llmshare.HUB}/v1, never directly to LM Studio's port 1234. "
             "<!-- local-models hub signpost -->")
-TESTS = ('test_crashes.py', 'test_rules.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py',
+TESTS = ('test_crashes.py', 'test_rules.py', 'test_claims.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py',
          'test_hardware.py', 'test_efficiency.py', 'test_routing5.py', 'test_retrieval.py', 'test_workflows.py', 'test_integration5.py',
          'test_code.py', 'test_handoff.py', 'test_supervisor.py')
 
@@ -227,7 +233,7 @@ def opt(a, name, default=None):
 
 # ---------------------------------------------------------------- reading
 def status():
-    from . import batches, dash, recycle, sessions
+    from . import batches, claims, dash, names, recycle, runs, sessions
     d, lm, users, cs = dash.door(), dash.lmstudio(), dash.users(), dash.recent_sessions()
     from . import maint
     mt = maint.view()
@@ -282,19 +288,25 @@ def status():
         client = r.get('session_source') or r.get('app')
         who = f" · {client}" if client else ''
         if r.get('title'): who += f": {r['title']}"
+        if r.get('claim'): who += f" · in {claims.place(r['claim'])}"
+        if r.get('session_paused'): who += f" · session paused ({runs.resume_words(r['session_paused'])})"
         print(f"  {r['project']}: {dash.kind_words(r)} on {', '.join(dash.short(m) for m in r['models']) or '?'} · {state} · {'started' if (r.get('batch') or r.get('job') or {}).get('started') else 'since'} {ago(r['since'])}"
               + (track_words('run', b) if b.get('phases') else (track_words('run', b) if b.get('total') else '') + track_words('phase', r.get('job'))) + (f" · {r['step']}" if r.get('step') and not b.get('total') and not r.get('job') else '') + dash.pause_note(r) + who)
-    from . import names, runs
-    shown = {(r.get('paused') or {}).get('key') for r in users}
-    for p in runs.pauses():                                  # a pause whose run is not using the models now still holds its next request
+    shown = {(r.get(k) or {}).get('key') for r in users for k in ('paused', 'session_paused')}
+    for p in runs.pauses() + runs.session_pauses():          # a pause whose run is not using the models now still holds its next request
         if names.pause(p)['key'] not in shown:
-            print(f"paused: {names.pause_words(p)} · no request of it now")
+            print(f"paused: {names.pause_words(p)} · no request of it now ({runs.resume_words(p)})")
     for b in batches.overview():
         print(f"batch: {b['project']} · {b['state']} · {b['done']} of {b['total']} done, {b['failed']} failed" + (f" · {b['reason']}" if b['reason'] else ''))
     for source, group in sessions.by_source(cs).items():
         work = [c for c in group if c['working']]
         print(f"{source} sessions: {len(work)} active" + (f" ({', '.join(sorted({c['project'] for c in work}))})" if work else '')
               + f", {len(group) - len(work)} idle in the last 3 hours")
+    try:
+        if claims.settings()[0]:
+            held = claims.current()
+            print(f"claims: {len(held)} live" + (f" ({', '.join(sorted({names.project(c['project'] or '?') for c in held}))})" if held else '') + ' (localmodels claims)')
+    except Exception as e: print(f'  (could not read the claims: {e})')   # not recorded: shown to the person running the command
     lh = dash.last_hour()
     if lh: print('last hour via the gateway: ' + '; '.join(f"{p} {v['requests']} requests, {v['tokens']:,} tokens" for p, v in lh.items()))
     n, secs, refused = llmshare.waits(7)
@@ -1474,9 +1486,23 @@ def off_cmd(a):
 
 
 def pause_cmd(verb, a):
-    """localmodels pause [<project> [<run>]] [--why reason] | resume <project> [<run>]: the record the gateway reads (runs.py),
-    written here, so it works with the gateway down too."""
-    from . import names, runs
+    """localmodels pause [<project> [<run>]] [--why reason] | resume <project> [<run>], or either with --session ID: the
+    record the gateway reads (runs.py), written here, so it works with the gateway down too."""
+    from . import dash, names, runs
+    why = a[a.index('--why') + 1] if '--why' in a and a.index('--why') + 1 < len(a) else ''
+    if '--session' in a:
+        sid = a[a.index('--session') + 1]
+        if '--run-id' in a or positional(verb, a): print(f'localmodels {verb} --session ID takes no project, run or --run-id'); return 2
+        if verb == 'resume':
+            gone = runs.resume_session(sid)
+            if not gone: print(f'not paused: session {sid}'); return 1
+            print('resumed: ' + '; '.join(names.pause_words(p) for p in gone)); return 0
+        harness, seen = dash.session_facts(sid)
+        try: rec, new = runs.pause_session(sid, harness, why, seen)
+        except ValueError as e: print(e); return 2
+        print(('paused: ' if new else 'already paused: ') + names.pause_words(rec)
+              + '. Requests answering now finish; the rest wait at the gateway until: ' + runs.resume_words(rec))
+        return 0
     if '--run-id' in a or verb == 'inspect':
         import argparse
         parser = argparse.ArgumentParser(prog='localmodels ' + verb)
@@ -1489,13 +1515,15 @@ def pause_cmd(verb, a):
             print(json.dumps(runs.inspect(args.run_id), indent=2))
             return 0
         except ValueError as e: print(e); return 2
-    why = a[a.index('--why') + 1] if '--why' in a and a.index('--why') + 1 < len(a) else ''
     words = [x for i, x in enumerate(a) if not x.startswith('--') and not (i and a[i - 1] == '--why')]
     if not words:
-        if verb == 'resume': print('localmodels resume <project> [<run>]  (localmodels pause lists the pauses)'); return 2
-        ps = runs.pauses()
-        if not ps: print('no run is paused'); return 0
-        for p in ps: print(f"paused: {names.pause_words(p)}" + (f" ({p['why']})" if p.get('why') else ''))
+        if verb == 'resume': print('localmodels resume <project> [<run>] | --session ID  (localmodels pause lists the pauses)'); return 2
+        ps = runs.pauses() + runs.session_pauses()
+        if not ps: print('nothing is paused'); return 0
+        quiet = names.private_sessions(llmshare.inflight())
+        for p in ps:
+            why = names.pause(p, hide=p.get('session') in quiet)['why']
+            print(f"paused: {names.pause_words(p)}" + (f" ({why})" if why else '') + f" · {runs.resume_words(p)}")
         return 0
     if len(words) > 2: print(f'localmodels {verb} <project> [<run>]: a run name with spaces goes in quotes'); return 2
     project, run = words[0], words[1] if len(words) > 1 else None
@@ -1510,6 +1538,33 @@ def pause_cmd(verb, a):
     if gone: print('resumed: ' + '; '.join(names.pause_words(p) for p in gone))
     if still: print(f'still paused: {names.pause_words(still)} (localmodels resume {project})'); return 1
     if not gone: print(f"not paused: {project}{' · ' + run if run else ''}"); return 1
+    return 0
+
+
+def claims_cmd():
+    """localmodels claims: which coding session holds which checkout (claims.view, the same as GET /hub/claims), read here,
+    so it works with the gateway down too."""
+    from . import claims
+    v = claims.view()
+    if not v['configured']: print('claims: no claims folder is set (models.json "claims": {"dir": <folder>}; GUIDE.md, "Claims")')
+    else:
+        print(f"claims here: {len(v['here'])} live" if v['here'] else 'claims here: none live')
+        for c in v['here']:
+            print('  ' + claims.words(c))
+            if c.get('release'): print(f"    release: {c['release']}")
+        if v['left']: print(f"no longer live, still on file: {len(v['left'])} (each holds nothing; its release command tidies it up)")
+        for c in v['left']:
+            print('  ' + claims.words(c, verb='held'))
+            if c.get('release'): print(f"    release: {c['release']}")
+        if v['refusals']: print(f"refused in the last hour: {len(v['refusals'])}")
+        for r in v['refusals']: print('  ' + claims.refusal_words(r))
+    for p in v['peers']:
+        cs = p.get('claims')
+        if cs is None: print(f"peer {p['name']}: {'no claims reported (a hub from before claims, or none set up there)' if p.get('state') in ('up', 'maintenance') else 'state ' + str(p.get('state'))}"); continue
+        print(f"peer {p['name']}: {len(cs)} live" if cs else f"peer {p['name']}: none live")
+        for c in cs:
+            print('  ' + claims.words(c))
+            if c.get('release'): print(f"    release there: {c['release']}")
     return 0
 
 
@@ -2409,7 +2464,7 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ('--opportunistic',)), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
     'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')),
-    'pause': (('--why', '--run-id'), ()), 'resume': (('--run-id',), ()), 'inspect': (('--run-id',), ()),
+    'pause': (('--why', '--run-id', '--session'), ()), 'resume': (('--run-id', '--session'), ()), 'inspect': (('--run-id',), ()), 'claims': ((), ()),
     'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
     'commit': (('--version',), ('--dry', '--offline')), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
 }
@@ -2531,6 +2586,7 @@ def main(argv):
     if verb == 'ext': return ext_cmd(a)
     if verb == 'on': return on_cmd()
     if verb in ('pause', 'resume', 'inspect'): return pause_cmd(verb, a)
+    if verb == 'claims': return claims_cmd()
     if verb == 'present': return present_cmd(a)
     if verb == 'demo': return demo_cmd(a)
     if verb == 'pictures':

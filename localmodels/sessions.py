@@ -1,33 +1,43 @@
-"""sessions - recent Claude Code and OpenCode sessions on this Mac, by project.
+"""sessions - recent coding sessions on this Mac, by project: Claude Code's and OpenCode's from their own records.
 
 From Claude Code's own records: the desktop app's session files (title, folder) and each session's transcript file
 (when it last wrote; a session that wrote in the last minute is working). Reads names, times and labels only, never
 what was said. OpenCode's local SQLite database supplies the session title, directory, busy and idle times, and
-subagent count. Only session and project metadata are queried.
+subagent count. Only session and project metadata are queried. The other harnesses (Codex, Kimi, Antigravity) keep no
+record the hub reads: their sessions are known from their requests and, where claims are set up, from their claims
+(claims.py).
 """
 import glob, json, os, sqlite3, time
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 
-from . import names, whois
+from . import llmshare, names, whois
 
 CLAUDE = os.path.expanduser('~/.claude/projects')
 DESKTOP = os.path.expanduser('~/Library/Application Support/Claude/claude-code-sessions')
-SOURCES = {'Claude Code': 'claude', 'OpenCode': 'opencode'}
+SOURCES = {'Claude Code': 'claude', 'OpenCode': 'opencode', 'Codex': 'codex', 'Kimi': 'kimi', 'Antigravity': 'antigravity', 'shell': 'shell'}
+LISTED = ('Claude Code', 'OpenCode')                      # the clients whose own records list their sessions
 WORKING = 60                                              # seconds: a transcript written this recently is a working session
 _files = {}                                               # path -> (mtime, parsed), so a refresh rereads only what changed
 _index = {'at': 0.0, 'by_cli': {}, 'by_host': {}}
 
 
-def source_of(session=None, host_session=None):
+def source_of(session=None, host_session=None, harness=None):
+    """The client a session belongs to: its harness, read from the process (llmshare.me); else, for a record kept before
+    the harness was, by the ID's form: OpenCode's IDs start with ses_, the rest are Claude Code's."""
+    if harness == 'shell': return 'shell'
+    if harness in llmshare.HARNESS_NAMES: return llmshare.HARNESS_NAMES[harness]
     if session and session.startswith('ses_'): return 'OpenCode'
     return 'Claude Code' if session or host_session else None
 
 
 def by_source(rows):
-    """Keep both clients in summaries, including one with no recent sessions. Older rows are Claude Code's."""
-    return {source: [r for r in rows if r.get('source', 'Claude Code') == source] for source in SOURCES}
+    """Each client's sessions: Claude Code and OpenCode always (an empty list when none is recent), then any other client
+    with a session. Older rows are Claude Code's."""
+    out = {source: [] for source in LISTED}
+    for r in rows: out.setdefault(r.get('source') or 'Claude Code', []).append(r)
+    return out
 
 
 def _cached(path, parse):
@@ -164,10 +174,13 @@ def recent(hours=3.0):
     return sorted(out, key=lambda s: -s['last'])
 
 
-def root_title(session=None, host=None):
-    """The session row a request belongs to, and its title when that session's project allows it."""
+def root_title(session=None, host=None, harness=None):
+    """The session row a request belongs to, and its title when that session's project allows it (only Claude Code's and
+    OpenCode's records hold titles)."""
     if not (session or host): return None, None
-    if source_of(session, host) == 'OpenCode':
+    source = source_of(session, host, harness)
+    if source not in LISTED: return session or host, None
+    if source == 'OpenCode':
         row = _opencode_root(_opencode_uri(), session, int(time.monotonic() // 3))
         if not row: return session, None
         sid, root, folder, title = row
@@ -181,5 +194,5 @@ def root_title(session=None, host=None):
     return sid, title or None
 
 
-def title_of(session=None, host=None):
-    return root_title(session, host)[1]
+def title_of(session=None, host=None, harness=None):
+    return root_title(session, host, harness)[1]

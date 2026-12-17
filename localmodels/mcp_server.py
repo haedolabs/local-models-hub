@@ -5,7 +5,7 @@ per line; tool calls run in threads, so a long `ask` never blocks a session's ot
 
   localmodels mcp              # started by Claude Code, which talks to it over stdin/stdout
 
-Tools: status, guide, ask, batch, workflow, search_project, verify_citation, job_status, run_control, name, swap_check. ask runs a detached local agent.
+Tools: status, guide, ask, batch, workflow, search_project, verify_citation, job_status, run_control, claims, name, swap_check. ask runs a detached local agent.
 batch submits agent jobs or inference requests to the serving gateway's recoverable queue. File tools
 can only read the session's own project folder.
 """
@@ -60,12 +60,18 @@ TOOLS = [
                         'submission_key': {'type': 'string'}, 'read_files': {'type': 'boolean'}, 'folder': FOLDER,
                         'parallel': {'type': 'integer', 'minimum': 1, 'maximum': batches.MAX_PARALLEL},
                         'run': {'type': 'string'}, 'run_id': {'type': 'string'}, 'phase': {'type': 'string'}}, ['stages'])},
-    {'name': 'run_control', 'description': "Inspect progress and blockers, pause, or resume one generation in this project.",
-     'inputSchema': _o({'run_id': {'type': 'string'}, 'action': {'enum': ['inspect', 'pause', 'resume']},
-                        'why': {'type': 'string'}}, ['run_id'])},
+    {'name': 'run_control', 'description': "Inspect progress and blockers, pause, or resume one generation in this project (run_id), "
+     "or one coding session's requests (session: this session's own ID, or the ID of a session holding a live claim in this project; "
+     "its requests answering now finish, the rest wait at the gateway until resumed; a durable batch keeps its own run_id control).",
+     'inputSchema': _o({'run_id': {'type': 'string'}, 'session': {'type': 'string'}, 'action': {'enum': ['inspect', 'pause', 'resume']},
+                        'why': {'type': 'string'}})},
+    {'name': 'claims', 'description': "Which coding session (Claude Code, Codex, OpenCode, Kimi, Antigravity, or a terminal) holds which checkout, "
+     "from the claim files the hub is set to read: this Mac's live claims (task, branch, last activity, and the command that releases each, "
+     "shown and never run), the claims refused in the last hour, and each peer's claims, each Mac apart.",
+     'inputSchema': _o({})},
     {'name': 'status', 'description': 'What is using the local models now: LM Studio and its loaded models (each instance\'s tokens since load against its '
      'recycle threshold), the gateway, its peers (replicas on other hosts that take requests when local slots are full) and link state (RTT, interface), every client using a model by '
-     'project and session (Claude Code or OpenCode), batch progress, crashes, stalled instances and recycles, the switched-off state (peers only: requests go to the peers), load-aware routing (peers first while this Mac\'s CPU is saturated, and why), and the last hour by project.',
+     'project and session (Claude Code, Codex, OpenCode, Kimi, or Antigravity) with the checkout its session holds, batch progress, crashes, stalled instances and recycles, the switched-off state (peers only: requests go to the peers), load-aware routing (peers first while this Mac\'s CPU is saturated, and why), and the last hour by project.',
      'inputSchema': _o({})},
     {'name': 'guide', 'description': "The hub's rules for any project that uses the local models (endpoints, "
      "leases, swaps, local agents, logs). section=... reads one part; no section: the Now section and the section list.",
@@ -128,7 +134,7 @@ def status():
                last_hour={p: f"{v['requests']} requests, {v['tokens']:,} tokens" for p, v in s['last_hour'].items()})
     for source, group in sessions.by_source(dash.recent_sessions()).items():
         working = sum(c['working'] for c in group)
-        out[sessions.SOURCES[source] + '_sessions'] = dict(working=working, idle=len(group) - working)
+        out[sessions.SOURCES.get(source, 'other') + '_sessions'] = dict(working=working, idle=len(group) - working)
     try:
         v = recycle.view(lm['models'])
         out['copies'] = {i: (f"{c['tokens']:,} tokens processed since {time.strftime('%H:%M', time.localtime(c['since']))}"
@@ -147,9 +153,13 @@ def status():
         if st_: out['stalled'] = [s['words'] for s in st_]
     except Exception as e:
         from . import errors; errors.record('mcp status: stalled instances', e, source='mcp')
-    from . import names, runs
-    ps = runs.pauses()
-    if ps: out['paused'] = [f"{names.pause_words(p)}: its requests wait at the gateway until resumed (localmodels resume); the hub's agents wait it out" for p in ps]
+    from . import claims, names, runs
+    ps = runs.pauses() + runs.session_pauses()
+    if ps: out['paused'] = [f"{names.pause_words(p)}: its requests wait at the gateway until resumed ({runs.resume_words(p)}); the hub's agents wait it out" for p in ps]
+    try:
+        if claims.settings()[0]: out['claims'] = f"{len(claims.current())} live (the claims tool lists them)"
+    except Exception as e:
+        from . import errors; errors.record('mcp status: claims', e, source='mcp')
     try:
         from . import heavy
         hw = heavy.words()
@@ -172,10 +182,45 @@ def status():
                                      state=dash.client_state(r), blockers=r.get('blockers', []),
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,
+                                     claim=claims.words(r['claim'], session=r.get('claim_match') != 'session') if r.get('claim') else None,
+                                     session_paused=names.pause_words(r['session_paused']) if r.get('session_paused') else None,
                                      step=r.get('step'), progress=f"{b['done']} of {b['total']}" if b.get('total') else None,
                                      batch_done_about=time.strftime('%H:%M', time.localtime(b['finish'])) if b.get('finish') else None,
                                      job=(f"{(r.get('job') or {}).get('name')}: {r['job']['done']} of {r['job']['total']}" if (r.get('job') or {}).get('total') else None)))
     return out
+
+
+def session_control(sid, action, why, project):
+    """run_control for a session: inspect, pause or resume its requests (runs.pause_session). Only this session itself or
+    one holding a live claim in this session's project; any other is paused from the dashboard or `localmodels pause
+    --session`."""
+    from . import claims, names
+    if not isinstance(sid, str) or not sid.strip(): return dict(ok=False, error='session must be a session ID')
+    if action not in ('inspect', 'pause', 'resume'): return dict(ok=False, error='unknown action')
+    mine = llmshare.me()
+    own = sid in (mine.get('session'), mine.get('host_session'))
+    held = [c for c in claims.of_session(sid) if c.get('project') == project]
+    if not own and not held:
+        return dict(ok=False, error="run_control controls this session or one holding a live claim in this project; for any other, "
+                                    "the dashboard's Sessions card or localmodels pause --session ID")
+    try:
+        if action == 'pause': runs.pause_session(sid, mine.get('harness') if own else held[0]['harness'], why or '', dash.session_facts(sid)[1] | {project})
+        elif action == 'resume': runs.resume_session(sid)
+    except ValueError as e: return dict(ok=False, error=str(e))
+    p = runs.session_paused(sid)
+    return dict(ok=True, session=sid, paused=names.pause(p) if p else None,
+                words=f"paused: {names.pause_words(p)} ({runs.resume_words(p)})" if p else 'not paused',
+                claims=[claims.words(names.claim(c)) for c in claims.of_session(sid)])
+
+
+def claims_view():
+    """The claims tool: claims.view() with a line of words for each claim and refusal."""
+    from . import claims
+    v = claims.view()
+    for c in v['here'] + [c for p in v['peers'] for c in p.get('claims') or []]: c['words'] = claims.words(c)
+    for c in v['left']: c['words'] = claims.words(c, verb='held')
+    for r in v['refusals']: r['words'] = claims.refusal_words(r)
+    return dict(ok=True, **v, **({} if v['configured'] else {'note': 'no claims folder is set on this Mac (models.json "claims": {"dir": <folder>})'}))
 
 
 def guide(section=None):
@@ -374,6 +419,9 @@ def call(name, a):
         scope = _session_folder()
         project = whois.project_of(scope.main) or os.path.basename(scope.main)
         rid, action = a.get('run_id'), a.get('action', 'inspect')
+        if a.get('session') is not None:
+            if rid is not None: return dict(ok=False, error='run_id or session, not both')
+            return session_control(a.get('session'), action, a.get('why'), project)
         try:
             runs.resolve(rid, project, namespace=scope.namespace)
             if action == 'pause': runs.pause(project, why=a.get('why'), run_id=rid)
@@ -382,6 +430,7 @@ def call(name, a):
             return dict(ok=True, **runs.inspect(rid, project))
         except ValueError as e: return dict(ok=False, error=str(e))
     if name == 'status': return status()
+    if name == 'claims': return claims_view()
     if name == 'guide': return guide(a.get('section'))
     if name == 'swap_check':
         models = a.get('models') or [r['id'] for r in llmshare.loaded(fresh=True)]

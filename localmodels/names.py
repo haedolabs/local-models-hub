@@ -113,6 +113,13 @@ def private(raw):
     return _resolve(raw)[1]
 
 
+def private_sessions(marks):
+    """The session IDs with a request now (llmshare.inflight marks) in a private project: a session pause drawn beside them
+    keeps its reason hidden (pause(hide=))."""
+    return {s for f in marks if isinstance(f, dict) and private(f.get('project') or '?')
+            for s in (f.get('session'), f.get('host_session')) if isinstance(s, str) and s}
+
+
 def label(raw_project, as_seen):
     """A batch, job or script name as the screens show it: its label, else as seen, else None when the project is private."""
     if not as_seen: return as_seen
@@ -140,12 +147,32 @@ def request(rec):
     return out
 
 
+def generic_session(source):
+    """What a screen calls a session whose title it hides: 'a Claude Code session', 'an OpenCode session'."""
+    source = source or 'Claude Code'
+    return f"{'an' if source[0] in 'AEIOU' else 'a'} {source} session"
+
+
 def session(c):
     """A coding session for a screen: the project as shown; its title only while the project is not private and
-    screenshot mode is off (titles are free text), else the same plain words, so every screen has a string to print."""
+    screenshot mode is off (titles are free text), else the same plain words, so every screen has a string to print.
+    Its claims (claims.attach), as claim() shows them."""
     raw = c.get('project') or '?'
-    generic = 'an OpenCode session' if c.get('source') == 'OpenCode' else 'a Claude Code session'
-    return dict(c, project=project(raw), title=generic if presenting() or private(raw) else c.get('title'))
+    out = dict(c, project=project(raw), title=generic_session(c.get('source')) if presenting() or private(raw) else c.get('title'))
+    if c.get('claims'): out['claims'] = [claim(x, hide=private(raw)) for x in c['claims']]
+    return out
+
+
+def claim(c, hide=False):
+    """A claim or a refused claim (claims.py) for a screen: the project as shown; its checkout, branch, task, reason and
+    release command only while its project is not private and screenshot mode is off (free text, as titles are). hide:
+    shown beside something of a private project, so those stay hidden too."""
+    raw = c.get('project') or '?'
+    out = dict(c, project=project(raw))
+    if hide or presenting() or private(raw):
+        out.update({k: None for k in ('task', 'checkout', 'worktree', 'branch', 'repo', 'top', 'release', 'why') if k in out})
+        if out.get('superseded'): out['superseded'] = dict(out['superseded'], reason=None)
+    return out
 
 
 def user(r):
@@ -157,6 +184,7 @@ def user(r):
         out['title'] = None
     if r.get('blockers'): out['blockers'] = blockers(raw, r['blockers'])
     if isinstance(r.get('pid'), tuple): out['pid'] = None
+    if r.get('claim'): out['claim'] = claim(r['claim'], hide=private(raw))
     if isinstance(r.get('batch'), dict):
         b = dict(r['batch'], name=label(raw, r['batch'].get('name')), phase=label(raw, r['batch'].get('phase')))
         if isinstance(b.get('job'), dict): b['job'] = dict(b['job'], name=label(raw, b['job'].get('name')))
@@ -183,19 +211,32 @@ def phases(raw_project, ps):
     return [dict(p, name=label(raw_project, p.get('name'))) for p in ps if isinstance(p, dict)]
 
 
-def pause(rec):
-    """A pause (runs.pause) for a screen: the project and run as shown, when, why, and the key that resumes it."""
+def pause(rec, hide=False):
+    """A pause (runs.pause, runs.pause_session) for a screen: the project and run as shown, or the session, when, why, and
+    the key that resumes it ('s:' and the session ID for a session). hide: shown beside something of a private project,
+    so its reason stays hidden too."""
     from . import runs
+    if rec.get('session') and not rec.get('project'):
+        from . import claims
+        h = rec.get('harness') if isinstance(rec.get('harness'), str) else None
+        ps = rec.get('projects')
+        odd = ps is not None and not (isinstance(ps, list) and all(isinstance(p, str) for p in ps))
+        seen = ([] if odd else list(ps or [])) + [c.get('project') or '?' for c in claims.of_session(rec['session'])]   # at the pause, and its claims since
+        hide = hide or presenting() or odd or rec.get('projects_more') or any(private(p) for p in seen)
+        return dict(key='s:' + rec['session'], run_id=None, project=None, run=None, scope='session', session=rec['session'], harness=h,
+                    client=llmshare.HARNESS_NAMES.get(h) or ('shell' if h == 'shell' else None), at=rec.get('at'), why=None if hide else rec.get('why') or None)
     raw = rec.get('project') or '?'
     return dict(key=rec.get('run_id') or runs.pause_key(raw, rec.get('run')), run_id=rec.get('run_id'), project=project(raw), run=label(raw, rec.get('run')) if rec.get('run') else None,
-                scope='run' if rec.get('run') else 'project', at=rec.get('at'), why=None if private(raw) or presenting() else rec.get('why') or None)
+                scope='run' if rec.get('run') else 'project', at=rec.get('at'), why=None if hide or private(raw) or presenting() else rec.get('why') or None)
 
 
 def pause_words(rec):
     """runs.pause_words with the names as every screen shows them."""
     import time
     p = pause(rec)
-    return f"{p['project']}{' · ' + p['run'] if p['run'] else ' (every request)'}, since {time.strftime('%H:%M', time.localtime(p['at'] or 0))}"
+    since = f", since {time.strftime('%H:%M', time.localtime(p['at'] or 0))}"
+    if p['scope'] == 'session': return f"{p['client'] or 'coding'} session {p['session'][:8]}{since}"
+    return f"{p['project']}{' · ' + p['run'] if p['run'] else ' (every request)'}{since}"
 
 
 def run(g):

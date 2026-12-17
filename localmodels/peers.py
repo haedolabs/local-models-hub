@@ -557,9 +557,9 @@ def capacity_for(fam, front):
 def report(front=None):
     """This Mac as a peer sees itself (GET /hub/peer): {name, version, time, maintenance, listing_ok, families: {id:
     {copies, slots, busy, answering: {front: n}, holders: {project: n}, fingerprint, in_settings, ctx: {budget, load, by:
-    {front: tokens}}}}, keeper, memory, soc, cpu: {at, busy, saturated, since} (routing.py)}: ctx is the context its usable copies may hold in flight (admission.budget), what they hold,
+    {front: tokens}}}}, keeper, memory, soc, cpu: {at, busy, saturated, since} (routing.py), claims (claims.for_peer)}: ctx is the context its usable copies may hold in flight (admission.budget), what they hold,
     and how much of it each front sent, so a front sends only what fits. Never content."""
-    from . import admission, crashes, models, recycle
+    from . import admission, claims, crashes, models, recycle
     rows, busy, fams = llmshare.loaded(), llmshare.busy_slots(), {}
     draining, stalled, conf = recycle.draining(), crashes.stalled_copies(), llmshare.settings().get('families') or {}
     marks = llmshare.inflight()
@@ -615,7 +615,7 @@ def report(front=None):
     except Exception as e: chip = None; errors.record('peer report: soc', e)
     return dict(hub='local-models', version=VERSION, batch_inference=1, batch_context=1, ensure_embeddings=1, name=me(), time=round(time.time(), 1), maintenance=maint.view(), switching=maint.switching(),
                 listing_ok=llmshare.read_ok(), families={b: dict(f, answering=dict(f['answering']), holders=dict(f['holders'])) for b, f in fams.items()},
-                conversation_host=ownership.host(), keeper=keeper, memory=mem, soc=chip, cpu=cpu)
+                conversation_host=ownership.host(), keeper=keeper, memory=mem, soc=chip, cpu=cpu, claims=claims.for_peer())
 
 
 # ---------------------------------------------------------------- the front's side: the link
@@ -974,7 +974,8 @@ class Link:
                            conversation_host=rep.get('conversation_host'), embedding_note=p.embedding_note,
                          memory=rep.get('memory') if p.state in ('up', 'maintenance') else None,
                          cpu=rep.get('cpu') if p.state in ('up', 'maintenance') and isinstance(rep.get('cpu'), dict) else None,
-                         soc=rep.get('soc') if p.state in ('up', 'maintenance') else None)
+                         soc=rep.get('soc') if p.state in ('up', 'maintenance') else None,
+                         claims=rep.get('claims') if p.state in ('up', 'maintenance') and isinstance(rep.get('claims'), list) else None)
                 d['words'] = words(d)
                 out.append(d)
         return out

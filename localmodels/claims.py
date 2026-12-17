@@ -1,0 +1,341 @@
+"""claims - which coding session holds which checkout, read from the claim files another tool keeps. Read only.
+
+Where several coding sessions (Claude Code, Codex, OpenCode, Kimi, Antigravity) work in the same repositories, a tool can
+give each session a claim on the checkout it writes in, so that two sessions never edit one checkout at once. The hub
+shows those claims beside the sessions and the requests they send. It never writes, releases or overrides a claim: a
+claim may name the command that releases it, which the screens show and never run.
+
+The setting, in models.json: "claims": {"dir": "<folder>"}, unset by default (then no claim is read); optional
+"ttl_hours" (4) and "refusals" (a JSON-lines file of the claims the tool refused).
+
+A claim is a JSON object in <folder>/*.json, one per session and checkout (schema 1):
+  schema        1; a file without it is read as 1, a later schema as far as these fields go
+  harness       claude-code, codex, opencode, kimi, antigravity, or shell (a claim taken from a terminal)
+  session       the session's ID: the variable its harness sets for the tools it starts (llmshare.HARNESSES)
+  repo, top     the repository's main checkout (its project: whois.project_of), and the checkout held: the same, or a
+                linked worktree
+  branch        the checkout's branch
+  since         when the session took the claim (Unix time)
+  task, model   what the session said it is doing (free text, shown where a session title is), the model it runs on
+  pid           the harness's process; pid_started, its start time as `ps -o lstart=` prints it
+  superseded    {by, reason, at}: another session took the checkout over; the claim stays live without holding it
+  release       a command that releases the claim
+The file's modification time is the session's last activity. A claim is live while its file was modified within
+ttl_hours and its process runs, started at pid_started (a pid the system reused does not keep a claim live).
+
+A refusal is one line of the refusals file: {at, harness, session, repo, top, why, held_by: [{harness, session}]}.
+"""
+import json, os, subprocess, threading, time
+
+from . import llmshare, names, whois
+
+SCHEMA = 1
+TTL_HOURS = 4
+LIVE_FOR = 5            # seconds a reading of the claims' processes (ps) is reused
+CURRENT_FOR = 2         # seconds the live claims are reused across one screen's readings
+REFUSALS_TAIL = 65536   # bytes read from the end of the refusals file
+REFUSALS_WITHIN = 3600  # the refusals a screen shows: the last hour's
+LEFT_SHOWN = 20         # the claims no longer live that a screen lists, the most recently active first
+_files = {}             # path -> ((mtime_ns, size), claim): a file is parsed again only when it changed
+_ps = {'at': 0.0, 'pids': None, 'found': {}}
+_now = {'at': 0.0, 'key': None, 'claims': []}
+_ref = {'key': None, 'rows': []}
+_lock = threading.Lock()
+
+
+def settings():
+    """-> (folder, ttl in seconds, refusals file) from models.json; folder None when claims are not set up."""
+    c = llmshare.settings().get('claims')
+    if not isinstance(c, dict) or not isinstance(c.get('dir'), str) or not c['dir'].strip(): return None, TTL_HOURS * 3600, None
+    ttl = c.get('ttl_hours', TTL_HOURS)
+    ref = c.get('refusals')
+    return (os.path.expanduser(c['dir'].strip()), float(ttl) * 3600,
+            os.path.expanduser(ref.strip()) if isinstance(ref, str) and ref.strip() else None)
+
+
+def client(harness):
+    """A harness as the screens name it: Claude Code, Codex, OpenCode, Kimi, Antigravity, shell."""
+    return 'shell' if harness == 'shell' else llmshare.HARNESS_NAMES.get(harness) or (llmshare.clean(harness, 40) or 'unknown')
+
+
+def _text(v, n): return llmshare.clean(v, n) or None if isinstance(v, str) else None
+
+
+def _num(v):
+    """A time in Unix seconds, or None: NaN, infinities, and times the clock functions cannot show are dropped."""
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 2 ** 34 else None
+
+
+def _path(v):
+    v = _text(v, 1024)
+    return os.path.realpath(v) if v and v.startswith('/') else None
+
+
+def repo_name(repo):
+    """A repository as the screens name it: its folder below ~/Projects (or another projects folder), else its own name."""
+    if not repo: return None
+    for r in whois.ROOTS:
+        if repo.startswith(r + '/'): return repo[len(r) + 1:]
+    return os.path.basename(repo.rstrip('/')) or repo
+
+
+def _who(d):
+    """{harness, client, session} from a record's own fields."""
+    h = _text(d.get('harness'), 40) if isinstance(d, dict) else None
+    return dict(harness=h, client=client(h), session=_text(d.get('session'), 200) if isinstance(d, dict) else None)
+
+
+def _claim(d, path, mtime):
+    """A claim file's record as the hub keeps it: the schema's fields, checked one by one, so an odd field drops alone."""
+    repo, top = _path(d.get('repo')), _path(d.get('top'))
+    repo, top = repo or top, top or repo
+    pid = d.get('pid')
+    sup = d.get('superseded') if isinstance(d.get('superseded'), dict) else None
+    schema = d.get('schema', SCHEMA)
+    return dict(_who(d), id=os.path.basename(path)[:-5], schema=schema if isinstance(schema, int) and not isinstance(schema, bool) else SCHEMA,
+                project=whois.project_of(repo), repo=repo, top=top, checkout=repo_name(repo),
+                worktree=os.path.basename(top) if top and repo and top != repo else None, branch=_text(d.get('branch'), 200),
+                since=_num(d.get('since')), last=mtime, task=_text(d.get('task'), 200), model=_text(d.get('model'), 80),
+                pid=pid if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31 else None,
+                pid_started=d.get('pid_started') if isinstance(d.get('pid_started'), str) else '',
+                superseded=dict(by=_text(sup.get('by'), 120), reason=_text(sup.get('reason'), 200), at=_num(sup.get('at'))) if sup else None,
+                release=_text(d.get('release'), 400))
+
+
+def _read(path):
+    """One claim file, parsed again only when it changed. A file caught mid-write (a writer that does not replace it
+    whole) keeps its last good reading until it parses again; one that never parsed is left out."""
+    try: st = os.stat(path)
+    except OSError: return None
+    key, hit = (st.st_mtime_ns, st.st_size), _files.get(path)
+    if hit and hit[0] == key: return hit[1]
+    try:
+        with open(path, encoding='utf-8') as f: d = json.load(f)
+        if not isinstance(d, dict): raise ValueError('a claim is a JSON object')
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        return dict(hit[1], last=st.st_mtime) if hit else None
+    rec = _claim(d, path, st.st_mtime)
+    _files[path] = (key, rec)
+    return rec
+
+
+def load():
+    """Every claim file in the folder, live or not: [claim], the most recently active first; [] when none is set up."""
+    folder = settings()[0]
+    if not folder: return []
+    try: paths = {os.path.join(folder, n) for n in os.listdir(folder) if n.endswith('.json') and not n.startswith('.')}
+    except OSError: paths = set()
+    with _lock:
+        for p in [p for p in _files if p not in paths]: _files.pop(p, None)
+        out = [c for c in map(_read, sorted(paths)) if c]
+    return sorted(out, key=lambda c: -c['last'])
+
+
+def started(pids):
+    """Each running pid's start time as `ps -o lstart=` prints it, the reading the claim tool takes; '' for a process ps
+    did not list that still answers signal 0 (a sandbox may deny ps). Reused for LIVE_FOR seconds."""
+    pids = sorted({p for p in pids if p})
+    if not pids: return {}
+    with _lock:
+        if _ps['pids'] == pids and time.time() - _ps['at'] < LIVE_FOR: return dict(_ps['found'])
+    found = {}
+    try:
+        out = subprocess.run(['/bin/ps', '-o', 'pid=,lstart=', '-p', ','.join(map(str, pids))], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit(): found[int(parts[0])] = parts[1].strip()
+    except (OSError, subprocess.SubprocessError): pass
+    for pid in pids:
+        if pid in found: continue
+        try: os.kill(pid, 0)
+        except PermissionError: pass
+        except OSError: continue
+        found[pid] = ''
+    with _lock: _ps.update(at=time.time(), pids=pids, found=found)
+    return dict(found)
+
+
+def live(claims, now=None):
+    """The claims still live: modified within the TTL, their process running and started when the claim says."""
+    now, ttl = now or time.time(), settings()[1]
+    fresh = [c for c in claims if now - c['last'] <= ttl]
+    running = started(c['pid'] for c in fresh)
+    return [c for c in fresh if c['pid'] in running
+            and (not c['pid_started'] or not running[c['pid']] or c['pid_started'] == running[c['pid']])]
+
+
+def current(fresh=False):
+    """This Mac's live claims, as recorded (no names applied), reused for CURRENT_FOR seconds."""
+    key = settings()
+    with _lock:
+        if not fresh and _now['key'] == key and time.time() - _now['at'] < CURRENT_FOR: return list(_now['claims'])
+    cs = live(load()) if key[0] else []
+    with _lock: _now.update(at=time.time(), key=key, claims=cs)
+    return list(cs)
+
+
+def _within(folder, top):
+    return bool(folder and top) and (folder == top or folder.startswith(top.rstrip('/') + '/'))
+
+
+def of_session(session, harness=None, claims=None):
+    """The live claims a session holds, one per checkout, the most recently active first."""
+    if not session: return []
+    cs = current() if claims is None else claims
+    return [c for c in cs if c['session'] == session and (not harness or not c['harness'] or c['harness'] == harness)]
+
+
+def holding(folder, claims=None):
+    """The live claim on the checkout this folder is in (the innermost: a worktree's over its repository's), the claim
+    that took a checkout over before the one it superseded; None when no claim holds it."""
+    if not folder: return None
+    folder = os.path.realpath(folder)
+    cs = [c for c in (current() if claims is None else claims) if _within(folder, c['top'])]
+    return max(cs, key=lambda c: (len(c['top']), not c['superseded'], c['last'])) if cs else None
+
+
+def match(harness=None, session=None, folder=None, claims=None):
+    """The claim behind a request or a program: (claim, 'session') when its session holds one (the one whose checkout
+    holds its folder, else its latest), (claim, 'checkout') when it only runs in a claimed checkout, else (None, None)."""
+    cs = current() if claims is None else claims
+    mine = of_session(session, harness, cs)
+    if mine:
+        inside = [c for c in mine if _within(os.path.realpath(folder) if folder else None, c['top'])]
+        return (max(inside, key=lambda c: len(c['top'])) if inside else mine[0]), 'session'
+    held = holding(folder, cs)
+    return (held, 'checkout') if held else (None, None)
+
+
+def attach(rows, claims=None, now=None):
+    """Session rows (sessions.recent) with the live claims of each session (claims: [], so every screen can read them),
+    and a row for each session that holds a claim and is not listed: one whose harness keeps no record the hub reads
+    (Codex, Kimi, Antigravity, a terminal) or one quieter than the listing's window."""
+    from . import sessions
+    cs = current() if claims is None else claims
+    now = now or time.time()
+    out, seen = [], set()
+    for r in rows:
+        mine = [c for c in cs if c['session'] and c['session'] in (r.get('id'), r.get('host'))]
+        seen.update(c['id'] for c in mine)
+        out.append(dict(r, claims=mine))
+    by = {}
+    for c in cs:
+        if c['id'] not in seen and c['session']: by.setdefault((c['harness'], c['session']), []).append(c)
+    for (harness, sid), mine in by.items():
+        last = max(c['last'] for c in mine)
+        out.append(dict(id=sid, host=None, source=mine[0]['client'], project=mine[0]['project'] or '?', title='',
+                        working=now - last < sessions.WORKING, last=last, model=mine[0]['model'], subagents=0, workflows=[], claims=mine,
+                        from_claims=True))
+    return sorted(out, key=lambda s: -s['last'])
+
+
+def _ago(seconds):
+    m = int(max(0, seconds) // 60)
+    return 'just now' if m < 1 else f'{m} min ago' if m < 90 else f'{m // 60} h ago'
+
+
+def place(c):
+    """'haedolabs/local-models (worktree claims-link), branch claims-link'; for a claim shown without its checkout (a private
+    project, screenshot mode), its project alone."""
+    if not c.get('checkout'): return c.get('project') or '?'
+    return (f"{c['checkout']} ({'worktree ' + c['worktree'] if c.get('worktree') else 'main checkout'})"
+            + (f", branch {c['branch']}" if c.get('branch') else ''))
+
+
+def words(c, now=None, session=True, verb='holds'):
+    """One line for a terminal: 'Codex session 0199c3a1 (gpt-5.5) holds haedolabs/local-models (main checkout), branch
+    main, since 19:31, active 2 min ago; task: ...'. session=False leaves out who holds it (a session's own row); verb
+    'held' for a claim no longer live."""
+    now = now or time.time()
+    who = f"{c.get('client') or client(c.get('harness'))} session {(c.get('session') or '')[:8]}" + (f" ({c['model']})" if c.get('model') else '')
+    since = time.strftime('%H:%M', time.localtime(c['since'])) if c.get('since') else '?'
+    sup = c.get('superseded')
+    return ((f'{who} {verb} ' if session else f'{verb} ') + place(c) + f", since {since}, active {_ago(now - (c.get('last') or now))}"
+            + (f"; task: {c['task']}" if c.get('task') else '')
+            + (f"; taken over by {sup.get('by') or 'another session'}" + (f" ({sup['reason']})" if sup.get('reason') else '') if sup else ''))
+
+
+PEER_FIELDS = ('harness', 'client', 'session', 'project', 'checkout', 'worktree', 'branch', 'since', 'last', 'task', 'model', 'superseded', 'release')
+
+
+def for_peer():
+    """This Mac's live claims for a front's poll (GET /hub/peer): as recorded, without what means nothing on another Mac
+    (process ids). A private project's claims, and every claim while this Mac is in screenshot mode, go without their
+    free text and under the names this Mac shows (names.claim); the front applies its own names to the rest."""
+    try:
+        hide = names.presenting()
+        return [names.claim(d, hide=True) if hide or names.private(d.get('project') or '?') else d
+                for d in ({k: c.get(k) for k in PEER_FIELDS} for c in current())]
+    except Exception as e:
+        from . import errors
+        errors.record('peer report: claims', e)
+        return []
+
+
+def _peer_claim(d):
+    """A claim from a peer's report, each field checked as a claim file's are: the peer may run another version."""
+    sup = d.get('superseded') if isinstance(d.get('superseded'), dict) else None
+    return dict(_who(d), project=_text(d.get('project'), 200), checkout=_text(d.get('checkout'), 300), worktree=_text(d.get('worktree'), 200),
+                branch=_text(d.get('branch'), 200), since=_num(d.get('since')), last=_num(d.get('last')), task=_text(d.get('task'), 200),
+                model=_text(d.get('model'), 80), release=_text(d.get('release'), 400),
+                superseded=dict(by=_text(sup.get('by'), 120), reason=_text(sup.get('reason'), 200), at=_num(sup.get('at'))) if sup else None)
+
+
+def _refusal(r):
+    repo, top = _path(r.get('repo')), _path(r.get('top'))
+    repo, top = repo or top, top or repo
+    held = r.get('held_by') if isinstance(r.get('held_by'), list) else []
+    return dict(_who(r), at=_num(r.get('at')), project=whois.project_of(repo), checkout=repo_name(repo), repo=repo, top=top,
+                worktree=os.path.basename(top) if top and repo and top != repo else None, why=_text(r.get('why'), 200),
+                held_by=[_who(h) for h in held[:8] if isinstance(h, dict)])
+
+
+def refusals(within=REFUSALS_WITHIN, now=None):
+    """The claims refused within the last hour, from the refusals file's end: [refusal], newest first; [] when none is set."""
+    path = settings()[2]
+    if not path: return []
+    try: st = os.stat(path)
+    except OSError: return []
+    key = (path, st.st_mtime_ns, st.st_size)
+    with _lock:
+        if _ref['key'] != key:
+            rows = []
+            try:
+                with open(path, 'rb') as f:
+                    f.seek(max(0, st.st_size - REFUSALS_TAIL))
+                    lines = f.read().decode('utf-8', 'replace').splitlines()
+                for line in lines[1:] if st.st_size > REFUSALS_TAIL else lines:   # the first line of a tail may be cut
+                    try: r = json.loads(line)
+                    except ValueError: continue
+                    if isinstance(r, dict) and _num(r.get('at')): rows.append(_refusal(r))
+            except OSError: pass
+            _ref.update(key=key, rows=rows)
+        rows = list(_ref['rows'])
+    now = now or time.time()
+    return sorted((r for r in rows if now - r['at'] <= within), key=lambda r: -r['at'])
+
+
+def refusal_words(r):
+    """'19:42 Codex session 0199c3a1 refused in haedolabs/local-models (main checkout): held by Claude Code session 78397f7f'."""
+    held = ', '.join(f"{h['client']} session {(h.get('session') or '')[:8]}" for h in r.get('held_by') or [])
+    return (f"{time.strftime('%H:%M', time.localtime(r['at']))} {r.get('client')} session {(r.get('session') or '')[:8]} refused in {place(r)}"
+            + (f": held by {held}" if held else '') + (f" ({r['why']})" if r.get('why') else ''))
+
+
+def view():
+    """GET /hub/claims, `localmodels claims` and the claims tool: this Mac's live claims, the claims left on file that are
+    no longer live (their session ended or went quiet past the TTL: they hold nothing, and their release commands tidy
+    them up), the refusals of the last hour, and each peer's live claims as its last poll reported them (each Mac apart:
+    a pid or a checkout means nothing across Macs). Names applied as every screen applies them (names.claim)."""
+    from . import peers
+    folder = settings()[0]
+    here = current()
+    ids = {c['id'] for c in here}
+    left = [c for c in (load() if folder else []) if c['id'] not in ids][:LEFT_SHOWN]
+    out = dict(configured=bool(folder), here=[names.claim(c) for c in here], left=[names.claim(c) for c in left],
+               refusals=[names.claim(r) for r in refusals()], peers=[])
+    for p in peers.view():
+        cs = p.get('claims')
+        out['peers'].append(dict(name=p.get('name'), state=p.get('state'),
+                                 claims=[names.claim(_peer_claim(c)) for c in cs if isinstance(c, dict)] if isinstance(cs, list) else None))
+    return out

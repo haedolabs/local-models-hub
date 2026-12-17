@@ -368,6 +368,12 @@ def validate(d):
         workflows.validate_roles(d['roles'])
     if not isinstance(d.get('performance_routing', False), bool):
         raise ValueError('"performance_routing" must be true or false')
+    c = d.get('claims')
+    if 'claims' in d:
+        if not isinstance(c, dict): raise ValueError('"claims" must be an object: {"dir": <folder>, "ttl_hours"?, "refusals"?}')
+        for k in ('dir', 'refusals'):
+            if k in c and not (isinstance(c[k], str) and c[k].strip()): raise ValueError(f'"claims": "{k}" must be a path, not {c[k]!r}')
+        if 'ttl_hours' in c and not _number(c['ttl_hours'], positive=True): raise ValueError(f'"claims": "ttl_hours" must be a number above 0, not {c["ttl_hours"]!r}')
 
 
 def settings():
@@ -1163,12 +1169,24 @@ class Held(dict):
         self['done'], self['total'] = int(done), int(total); self.save()
 
 
+# The coding harnesses the hub recognizes, each by the variables it sets for the tools it starts (the first one set wins).
+# A harness started inside another inherits the outer one's variables, so Claude Code's, the usual outer one, come last.
+HARNESSES = (('codex', ('CODEX_THREAD_ID',)),
+             ('opencode', ('OPENCODE_SESSION_ID',)),
+             ('kimi', ('KIMI_CODE_SESSION_ID', 'KIMI_SESSION_ID')),
+             ('antigravity', ('ANTIGRAVITY_ROOT_CONVERSATION_ID', 'ANTIGRAVITY_CONVERSATION_ID')),
+             ('claude-code', ('CLAUDE_CODE_SESSION_ID',)))
+HARNESS_NAMES = {'claude-code': 'Claude Code', 'codex': 'Codex', 'opencode': 'OpenCode', 'kimi': 'Kimi', 'antigravity': 'Antigravity'}
+
+
 def me(env=None):
-    """Session IDs inherited by a tool or script started by Claude Code or OpenCode."""
+    """The coding session a tool or script runs in, from the variables its harness set: {harness, session, host_session},
+    or {} outside one. host_session is the Claude Code desktop app's own ID, kept only for a Claude Code session."""
     env = os.environ if env is None else env
-    sid, host = env.get('CLAUDE_CODE_SESSION_ID'), env.get('CLAUDE_CODE_HOST_SESSION_ID')
-    if not (sid or host): sid = env.get('OPENCODE_SESSION_ID')
-    return {k: v for k, v in (('session', sid), ('host_session', host)) if v}
+    harness, sid = next(((h, env[v]) for h, names in HARNESSES for v in names if env.get(v)), (None, None))
+    host = env.get('CLAUDE_CODE_HOST_SESSION_ID') if harness in (None, 'claude-code') else None
+    if host: harness = 'claude-code'
+    return {k: v for k, v in (('harness', harness), ('session', sid), ('host_session', host)) if v}
 
 
 @contextlib.contextmanager

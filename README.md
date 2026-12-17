@@ -2,7 +2,7 @@
 
 [By Haedo Labs™.](https://haedolabs.com)
 
-A gateway in front of LM Studio for programs, Claude Code sessions, and OpenCode sessions that share local models on a Mac.
+A gateway in front of LM Studio for programs and coding sessions (Claude Code, Codex, OpenCode, Kimi, Antigravity) that share local models on a Mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
@@ -29,10 +29,11 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 - **Replicas.** A model can be kept loaded as several instances. The gateway tries free slots in routing order. Optional [measured routing](docs/reference.md#scheduling-and-measurement) uses recent service times for similar requests.
 - **Crashes.** The hub reloads a crashed or stalled instance with its settings. It retries replayable requests and reports an unknown outcome if the backend may already have executed a tool.
 - **Recycling.** Each instance is drained and reloaded before the token counts at which the engine has been measured to crash.
-- **Attribution.** Each request is logged with its project and, when available, its Claude Code or OpenCode session ID. The dashboard lists recent sessions from both clients. Prompts and completions are never logged.
+- **Attribution.** Each request is logged with its project and, when available, its coding session and harness (Claude Code, Codex, OpenCode, Kimi, or Antigravity). The dashboard lists recent Claude Code and OpenCode sessions from their own records. Prompts and completions are never logged.
+- **Claims.** Where a tool gives each coding session a claim on the checkout it writes in, the hub reads those claim files and shows which session holds which checkout, beside the sessions and their requests (`localmodels claims`, `GET /hub/claims`). It never writes or releases a claim. [GUIDE.md](GUIDE.md#claims-which-coding-session-holds-which-checkout) has the setting and the schema.
 - **Other Macs.** A second Mac's hub can serve replicas over Thunderbolt Bridge. While this Mac's CPU is saturated, requests go to the peer's free slots first. In peers-only mode, the gateway also asks peers to load matching embedding models they have on disk.
 - **Maintenance and off.** A window or a switch refuses new requests with `Retry-After`, lets the ones in flight finish, and loads nothing until it ends.
-- **Run control.** `localmodels inspect --run-id ID` shows progress and blockers for one execution. Pause or resume that ID even when the project reuses a run name. Requests already answering finish; paused durable batches release their runners.
+- **Run control.** `localmodels inspect --run-id ID` shows progress and blockers for one execution. Pause or resume that ID even when the project reuses a run name, or every request of one coding session (`localmodels pause --session ID`). Requests already answering finish; paused durable batches release their runners.
 - **Heavy runs.** `localmodels heavy run -- COMMAND` queues CPU-heavy jobs (test suites, builds, checks) from every project so they run one at a time, at a lower priority than the models.
 - **Step timings.** `localmodels step NAME -- COMMAND` says how long a step took the last times on this Mac before it runs, then keeps its time. Heavy runs are timed the same way.
 - **Local agents.** `ask` and `batch` run the loaded model with read-only file tools, confined to the calling project's folder.
@@ -70,7 +71,7 @@ Point clients at `http://localhost:1235/v1` (any API key), or at `http://localho
 
 Optional headers name the work: `X-Project`, `X-Kind` (`batch`, `chat`, `ask`, `eval`, or `test`), `X-Step`, and `X-Run`, `X-Run-Total`, and `X-Run-Done` for a progress bar and finish time.
 
-In Claude Code, the plugin adds the MCP tools `status`, `guide`, `ask`, `batch`, `workflow`, `search_project`, `verify_citation`, `job_status`, `run_control`, `name`, and `swap_check`, and a hook that announces maintenance.
+In Claude Code, the plugin adds the MCP tools `status`, `guide`, `ask`, `batch`, `workflow`, `search_project`, `verify_citation`, `job_status`, `run_control`, `claims`, `name`, and `swap_check`, and a hook that announces maintenance.
 
 From a project folder, `localmodels batch requests.jsonl` returns a job ID. Use `localmodels jobs ID` for status and `localmodels jobs ID --results` for finished results. Status also identifies the `run_id`: use it to control the run or send it as `X-Run-ID` on related inference. See the [batch format and keyed receipt replay](GUIDE.md#durable-batches).
 

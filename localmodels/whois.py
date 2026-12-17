@@ -1,10 +1,10 @@
 """whois - which project, coding session, and program is behind a connection to the hub or to LM Studio.
 
 Nobody has to report: the hub looks at the program on the other end of each connection. Its folder names the project
-(the first folder under ~/Documents, ~/Projects or ~/Developer, or the folder itself), and a tool started by Claude
-Code or OpenCode inherits the session ID. Reads only process facts (folder,
-program name, those two ids), never what a program sends. macOS has the calls for all of it; elsewhere the hub still
-runs, naming programs only by what they say in their headers.
+(the first folder under ~/Documents, ~/Projects or ~/Developer, or the folder itself), and a tool started by a coding
+harness (Claude Code, Codex, OpenCode, Kimi, Antigravity) inherits its session ID (llmshare.me). Reads only process
+facts (folder, program name, the harness and its session ids), never what a program sends. macOS has the calls for all
+of it; elsewhere the hub still runs, naming programs only by what they say in their headers.
 """
 import ctypes, os, re, subprocess, threading, time
 from . import llmshare
@@ -102,15 +102,15 @@ def _app(argv, exe=''):
 
 
 def identity(pid):
-    """{pid, project, folder, app, session, host_session, claude} for a process; cached ten minutes."""
+    """{pid, project, folder, app, harness, session, host_session, claude} for a process; cached ten minutes."""
     pid = int(pid or 0)
     hit = _cache.get(pid)
     if hit and time.time() - hit[0] < KEEP: return hit[1]
     argv, env = args_env(pid) if pid else ([], {})
     folder = cwd_of(pid) if pid else None
     ids = llmshare.me(env)
-    me = dict(pid=pid, folder=folder, project=project_of(folder), app=_app(argv), session=ids.get('session'), host_session=ids.get('host_session'),
-              claude=env.get('CLAUDECODE') == '1' or bool(env.get('CLAUDE_CODE_HOST_SESSION_ID')))
+    me = dict(pid=pid, folder=folder, project=project_of(folder), app=_app(argv), harness=ids.get('harness'), session=ids.get('session'),
+              host_session=ids.get('host_session'), claude=env.get('CLAUDECODE') == '1' or bool(env.get('CLAUDE_CODE_HOST_SESSION_ID')))
     up = pid
     for _ in range(12):                                   # Apple's own programs (curl, zsh) hide their environment from
         if (me['session'] or me['host_session']) and me['project']: break     # others: ask their parents instead
