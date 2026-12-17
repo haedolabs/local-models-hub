@@ -1071,6 +1071,41 @@ def run(box, transport_only=False):
                 views[name] = got
         t('cached views follow screenshot mode at once, each on its own, also when another process turns it on or changes the projects it names',
           all(v == [None, ['music'], []] for v in views.values()) and len(views) == 3, views)
+        def names_as_another_process(projects, at):
+            """The display settings as `localmodels name` writes them from another process: this one's last look at them stands."""
+            with open(_names.FILE, 'w') as f: json.dump({'projects': projects}, f)
+            os.utime(_names.FILE, (at, at))
+        hidden, private_views = lambda *a: dict(private=_names.private('alpha')), {}
+        with patch.object(web, '_snapshot', side_effect=hidden), patch.object(web, '_history', side_effect=hidden), \
+             patch('localmodels.llmshare.requests_log', side_effect=lambda hours: hidden()['private']), \
+             patch('localmodels.hardware.view', return_value=dict(profile='balanced', effective='balanced')), \
+             patch('localmodels.hardware.plan', return_value=dict(families=[])), patch('localmodels.efficiency.summary', side_effect=lambda rows: dict(private=rows)):
+            for name, view in (('snapshot', web.snapshot), ('history', web.history), ('efficiency', web.efficiency)):
+                names_as_another_process({}, time.time() + 1); web._cache.clear()
+                got = [view()['private']]
+                for n, projects in enumerate(({'alpha': {'name': 'Alpha', 'private': True}}, {})):
+                    names_as_another_process(projects, time.time() + n + 2)
+                    got.append(view()['private'])
+                private_views[name] = got
+        web._cache.clear()
+        t('cached views follow the display settings at once, each on its own: a project another process makes private is hidden in the next view, and shown once it is not',
+          all(v == [False, True, False] for v in private_views.values()) and len(private_views) == 3, private_views)
+        with patch.object(web, '_snapshot', return_value={}):
+            for n in range(3):
+                as_another_process(['music'], time.time() + 10 + n); web.snapshot()
+                _names.present_off(); web.snapshot()
+                names_as_another_process({'alpha': {'private': bool(n % 2)}}, time.time() + 20 + n); web.snapshot()
+            held = [k for k in web._cache if 'snapshot' in str(k)]
+        web._cache.clear()
+        t('a cached view keeps one value, however often what the screens show changes', len(held) == 1, held)
+        with patch('localmodels.errors.recent', return_value=[dict(at=time.time(), where='gateway: GET /hub/x', error='OSError: /Users/someone/private/x')]):
+            try:
+                shown_before = json.loads(urllib.request.urlopen(url + '/hub/errors', timeout=10).read())
+                as_another_process([], time.time() + 30)
+                shown_after = json.loads(urllib.request.urlopen(url + '/hub/errors', timeout=10).read())
+            finally: _names.present_off()
+        t('a response read straight from the record follows screenshot mode at once when another process turns it on: no error details',
+          shown_before.get('errors') and shown_after == dict(errors=[], presenting=True), (shown_before, shown_after))
 
         class Waited:
             """A lock that tells when a caller waits for it."""
@@ -1081,31 +1116,45 @@ def run(box, transport_only=False):
             def release(self): self.lock.release()
             def __enter__(self): self.acquire(); return self
             def __exit__(self, *a): self.release()
-        inside, go, slow, lock, done, held = threading.Event(), threading.Event(), threading.Event(), Waited(), {}, {}
-        class SlowJson:
-            """names' json, whose first load returns what it read only once another look had its chance."""
-            def __getattr__(self, name): return getattr(json, name)
-            def load(self, f):
-                d = json.load(f)
-                if not slow.is_set(): slow.set(); inside.set(); held['released'] = go.wait(5)   # False: it ran on alone, the looks never overlapped
-                return d
-        try:
-            as_another_process(['music'], time.time() + 3)
-            _names._present.update(checked=0.0, mtime=None, data=None)
-            with patch.object(_names, 'json', SlowJson()), patch.object(_names, '_present_lock', lock, create=True):
-                older = threading.Thread(target=lambda: done.update(older=_names.presenting(fresh=True))); older.start()
+        def slow_look(write_old, write_new, read, state):
+            """A look at a settings file whose read is slow, overlapped by a newer look after a newer write. -> what the overlap
+            showed, and the state the looks left (state(): as they left it, no later look can mend it first)."""
+            inside, go, slow, lock, done, held = threading.Event(), threading.Event(), threading.Event(), Waited(), {}, {}
+            class SlowJson:
+                """names' json, whose first load returns what it read only once another look had its chance."""
+                def __getattr__(self, name): return getattr(json, name)
+                def load(self, f):
+                    d = json.load(f)
+                    if not slow.is_set(): slow.set(); inside.set(); held['released'] = go.wait(5)   # False: it ran on alone, the looks never overlapped
+                    return d
+            write_old()
+            with patch.object(_names, 'json', SlowJson()), patch.object(_names, '_look_lock', lock, create=True):
+                older = threading.Thread(target=lambda: done.update(older=read())); older.start()
                 went_in = inside.wait(5)
-                as_another_process([], time.time() + 4)
-                newer = threading.Thread(target=lambda: done.update(newer=_names.presenting(fresh=True))); newer.start()
+                write_new()
+                newer = threading.Thread(target=lambda: done.update(newer=read())); newer.start()
                 end = time.time() + 5
                 while time.time() < end and 'newer' not in done and not lock.waiting.is_set(): time.sleep(0.01)
                 met = 'newer' in done or lock.waiting.is_set()
                 go.set(); older.join(5); newer.join(5)
-                ended = not older.is_alive() and not newer.is_alive()
-                last = ((_names._present.get('data') or {}).get('keep'))   # as the looks left it: no later look can mend it first
+                return dict(overlapped=went_in and met and bool(held.get('released')), ended=not older.is_alive() and not newer.is_alive(),
+                            newer=done.get('newer'), last=state())
+        try:
+            _names._present.update(mtime=None, data=None)
+            screen = slow_look(lambda: as_another_process(['music'], time.time() + 3), lambda: as_another_process([], time.time() + 4),
+                               lambda: (_names.presenting() or {}).get('keep'), lambda: (_names._present.get('data') or {}).get('keep'))
         finally: _names.present_off(); web._cache.clear()
         t('a slow look at screenshot mode never puts back what it read over a newer look: the projects named are the newest',
-          went_in and met and ended and held.get('released') and last == [] and (done.get('newer') or {}).get('keep') == [], (went_in, met, ended, held, last, done))
+          screen['overlapped'] and screen['ended'] and screen['last'] == [] and screen['newer'] == [], screen)
+        try:
+            _names._cache.update(mtime=None, data={})
+            marked = lambda: bool((((_names._cache.get('data') or {}).get('projects') or {}).get('alpha') or {}).get('private'))
+            shown = slow_look(lambda: names_as_another_process({}, time.time() + 5),
+                              lambda: names_as_another_process({'alpha': {'private': True}}, time.time() + 6),
+                              lambda: _names.private('alpha'), marked)
+        finally: web._cache.clear()
+        t('...nor one at the display settings: a project another process makes private stays private',
+          shown['overlapped'] and shown['ended'] and shown['last'] is True and shown['newer'] is True, shown)
         if kept_on is None: os.remove(maint.SWITCHING)
         else:
             with open(maint.SWITCHING, 'w') as f: f.write(kept_on)

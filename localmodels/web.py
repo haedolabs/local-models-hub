@@ -82,15 +82,18 @@ def colors(names=()):
         return {n: slots.get(n, 0) for n in names if n}               # only the names on screen, never the whole history
 
 
-def _cached(key, seconds, fn):
-    """fn()'s value for `seconds`; while one thread computes it, the others wait for that value instead of computing too."""
+def _cached(key, seconds, fn, screens=False):
+    """fn()'s value for `seconds`; while one thread computes it, the others wait for that value instead of computing too.
+    screens: the value shows what the screens show (names.screen_key, looked at before fn runs), so it is used only while
+    that is as it was, and a newer one takes its place."""
+    tag = names.screen_key() if screens else None
     hit = _cache.get(key)
-    if hit and time.time() - hit[0] < seconds: return hit[1]
+    if hit and time.time() - hit[0] < seconds and hit[2] == tag: return hit[1]
     with _locks[key]:
         hit = _cache.get(key)
-        if hit and time.time() - hit[0] < seconds: return hit[1]
+        if hit and time.time() - hit[0] < seconds and hit[2] == tag: return hit[1]
         val = fn()
-        _cache[key] = (time.time(), val)
+        _cache[key] = (time.time(), val, tag)
         return val
 
 
@@ -124,7 +127,7 @@ def about(home=None):
 
 
 def snapshot():
-    return _cached(f'snapshot-{names.screen_key()}', 2, _snapshot)
+    return _cached('snapshot', 2, _snapshot, screens=True)
 
 
 def pauses_view(marks=None):
@@ -270,7 +273,7 @@ def history(minutes=60):
     try: minutes = int(float(minutes or 60))
     except (TypeError, ValueError): minutes = 60
     minutes = max(5, min(minutes, 24 * 60))
-    return _cached(f'history-{minutes}-{names.screen_key()}', 5, lambda: _history(minutes))
+    return _cached(f'history-{minutes}', 5, lambda: _history(minutes), screens=True)
 
 
 def _history(minutes):
@@ -352,8 +355,8 @@ def efficiency(hours=24):
         plan = hardware.plan(hours=hours, rows=rows)
         return dict(metrics.summary(rows), hours=hours, recommendations=plan['families'])
 
-    key = ('efficiency', hours, active['profile'], active['effective'], names.screen_key())
-    return dict(_cached(key, 10, measure), operating=active)
+    key = ('efficiency', hours, active['profile'], active['effective'])
+    return dict(_cached(key, 10, measure, screens=True), operating=active)
 
 
 def recent(n=25):

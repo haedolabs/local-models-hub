@@ -34,42 +34,43 @@ def _state_paths(root):
     FILE = os.path.join(root, 'names.json')
 
 
-_cache = {'mtime': None, 'data': {}}
-_present = {'checked': 0.0, 'mtime': None, 'data': None}
-_present_lock = threading.Lock()                         # one look at a time: a slower one never puts back what it read over a newer one
+_cache = {'mtime': None, 'data': {}}                      # names.json as last looked at
+_present = {'mtime': None, 'data': None}                  # present.json likewise
+_look_lock = threading.Lock()                            # one look at a time: a slower one never puts back what it read over a newer one
 OTHER = 'other'                                          # what a project not kept is called in screenshot mode
 
 
 def _present_file(): return os.path.join(os.path.dirname(FILE), 'present.json')
 
 
-def _look():
-    """Look at the screenshot-mode file now. -> {mtime, data}, as this one look saw them."""
-    with _present_lock:
-        _present['checked'] = time.time()
-        try: m = os.path.getmtime(_present_file())
+def _look(path, seen, empty):
+    """Look at a settings file now; its JSON object is read again only when its modification time changed (seen: the state
+    of the last look). -> {mtime, data}, as this one look saw them; data is `empty` when the file is missing or holds none."""
+    with _look_lock:
+        try: m = os.path.getmtime(path)
         except OSError: m = None
-        if m != _present['mtime']:
-            try: d = json.load(open(_present_file())) if m else None
+        if m is None: seen.update(mtime=None, data=empty)
+        elif m != seen['mtime']:
+            try: d = json.load(open(path))
             except (OSError, ValueError): d = None
-            _present.update(mtime=m, data=d if isinstance(d, dict) else None)
-        return dict(mtime=_present['mtime'], data=_present['data'])
+            seen.update(mtime=m, data=d if isinstance(d, dict) else empty)
+        return dict(mtime=seen['mtime'], data=seen['data'])
 
 
-def presenting(fresh=False):
-    """Screenshot mode while it is on: {until, keep: [project names shown as they are]}, else None (looked at once a second;
-    fresh=True: now)."""
-    now = time.time()
-    d = (_look() if fresh or now - _present['checked'] >= 1 else _present)['data']
-    return d if d and float(d.get('until') or 0) > now else None
+def presenting():
+    """Screenshot mode while it is on: {until, keep: [project names shown as they are]}, else None. Looked at on every call
+    (a stat), since another process can turn it on at any moment."""
+    d = _look(_present_file(), _present, None)['data']
+    return d if d and float(d.get('until') or 0) > time.time() else None
 
 
 def screen_key():
-    """Screenshot mode as the screens show it, looked at now, as a key for the views cached for them: it changes with every
-    write of the file, since another process can turn the mode on, or change the projects it names, at any moment."""
-    seen = _look()
-    d = seen['data']
-    return json.dumps([seen['mtime'], d], sort_keys=True) if d and float(d.get('until') or 0) > time.time() else 'off'
+    """What the screens show, looked at now, as a key for the views cached for them: the display settings as last written
+    (names.json) and screenshot mode while it is on. It changes with every write of either, since another process can make
+    a project private, or turn the mode on, at any moment."""
+    shown, shot = _look(FILE, _cache, {}), _look(_present_file(), _present, None)
+    on = shot['data'] and float(shot['data'].get('until') or 0) > time.time()
+    return json.dumps([shown['mtime'], [shot['mtime'], shot['data']] if on else 'off'], sort_keys=True)
 
 
 def set_present(minutes, keep):
@@ -79,24 +80,15 @@ def set_present(minutes, keep):
     tmp = f'{_present_file()}.{os.getpid()}.tmp'
     with open(tmp, 'w') as f: json.dump(d, f); f.write('\n')
     os.replace(tmp, _present_file())
-    _present['checked'] = 0.0
     return d
 
 
 def present_off():
     try: os.remove(_present_file())
     except OSError: pass
-    _present['checked'] = 0.0
 
 
-def _load():
-    try: m = os.path.getmtime(FILE)
-    except OSError: return {}
-    if m != _cache['mtime']:
-        try: d = json.load(open(FILE))
-        except (OSError, ValueError): d = None
-        _cache.update(mtime=m, data=d if isinstance(d, dict) else {})
-    return _cache['data']
+def _load(): return _look(FILE, _cache, {})['data']
 
 
 def _entry(key):
