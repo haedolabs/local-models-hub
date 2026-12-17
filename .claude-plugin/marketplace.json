@@ -1,6 +1,6 @@
 {
   "name": "local-models-hub",
-  "description": "Local Models Hub: a gateway in front of LM Studio, for a Mac where several programs and Claude Code sessions share the same local models.",
+  "description": "Local Models Hub: a gateway in front of LM Studio, for a Mac where several programs and coding sessions share the same local models.",
   "owner": {
     "name": "Haedo Labs™"
   },
