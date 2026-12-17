@@ -7,7 +7,7 @@ A gateway in front of LM Studio for programs and coding sessions (Claude Code, C
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/dashboard-light.png">
-  <img alt="Three example projects use six of eight model slots. Charts show concurrency, throughput, requests, and memory over an hour." src="docs/dashboard-light.png">
+  <img alt="Three example projects use all 18 model slots, 16 on this Mac and 2 on a peer, each run about 92% done with its finish time. Charts show memory, concurrency, throughput, and requests over an hour." src="docs/dashboard-light.png">
 </picture>
 
 The dashboard with simulated requests from three projects.
