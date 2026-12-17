@@ -2,7 +2,8 @@
 """Claims (localmodels/claims.py), the harness of a coding session (llmshare.me), and session pauses (runs.py), tested in a
 sandbox with fake claim files: nothing read while no folder is set; liveness by the TTL, the process and its start time;
 torn and odd files; the parse cache; matching a request to a claim; names and screenshot mode; refusals; each peer's
-claims kept apart; and pausing one session's requests from the CLI, the MCP tool, and the records the gateway reads.
+claims kept apart; each session by its title where the hub knows it; and pausing one session's requests from the CLI,
+the MCP tool, and the records the gateway reads.
 It never reads a claim file of this Mac. `localmodels check` runs it; so can you: python3 tests/test_claims.py
 """
 import contextlib, io, json, os, subprocess, sys, time
@@ -381,6 +382,93 @@ def main():
     t("the status tool: a client's request with its session's claim, and the claims counted",
       using and using[0]['claim'].startswith('holds acme/app') and status.get('claims') == '3 live (the claims tool lists them)',
       (status.get('using_now'), status.get('claims')))
+    print("claims: each session by its title, where the hub knows it")
+    def record(session, title, cwd):                        # the desktop app's record of a Claude Code session
+        os.makedirs(os.path.join(sessions.DESKTOP, 'a', 'o'), exist_ok=True)
+        with open(os.path.join(sessions.DESKTOP, 'a', 'o', f'local_{session}.json'), 'w') as f:
+            json.dump(dict(sessionId='local_' + session, cliSessionId=session, title=title, cwd=cwd), f)
+        sessions._index['at'] = 0.0
+    t('the desktop records read here are the sandbox\'s', sessions.DESKTOP.startswith(BOX), sessions.DESKTOP)
+    record('claude-1', 'Fix the rounding', APP)
+    record('in-secret', 'Read the letters', SECRET)         # its own folder is in a private project
+    record('both-ways', 'Move the letters', APP)            # claims a private project too
+    added = dict(release=dict(harness='claude-code', session='claude-1', repo=APP, top=APP, release='tool end --session claude-1'),
+                 inside=dict(harness='claude-code', session='in-secret', repo=APP, top=APP),
+                 public=dict(harness='claude-code', session='both-ways', repo=APP, top=APP),
+                 private=dict(harness='claude-code', session='both-ways', repo=SECRET, top=SECRET),
+                 taken=dict(harness='codex', session='thread-2', repo=APP, top=APP, superseded=dict(by='Claude Code session claude-1', reason='done')))
+    for name, rec in added.items(): put(name, dict(rec, pid=me), age=1)
+    with open(REFUSALS, 'w') as f:
+        f.write(json.dumps(dict(at=NOW - 30, harness='claude-code', session='claude-1', repo=APP, top=APP, why='held',
+                                held_by=[dict(harness='claude-code', session='both-ways')])) + '\n')
+    claims.current(fresh=True)
+    v = claims.view()
+    by = {c['id']: c for c in v['here']}
+    t('a claim carries its session\'s title, its ID kept; a harness with no record has none',
+      by['release']['title'] == 'Fix the rounding' and by['release']['session'] == 'claude-1' and by['codex-live']['title'] is None,
+      (by['release'], by['codex-live']['title']))
+    t('none in a private project, and none for a session whose own folder is in one', by['shell-secret']['title'] is None and by['inside']['title'] is None
+      and by['private']['title'] is None, (by['inside']['title'], by['private']['title']))
+    t('nor on the public claim of a session that claims a private project', by['public']['title'] is None, by['public'])
+    said = claims.words(by['release'])
+    t('in words, the title in place of the ID; no title, the start of the ID', said.startswith('Claude Code session "Fix the rounding" holds acme/app')
+      and 'claude-1' not in said and claims.words(by['inside']).startswith('Claude Code session in-secre holds'), (said, claims.words(by['inside'])))
+    t('a takeover names the session that took over by its title', 'taken over by Claude Code session "Fix the rounding" (done)' in claims.words(by['taken']),
+      claims.words(by['taken']))
+    line = claims.refusal_words(v['refusals'][0])
+    t('a refusal names each session by its title where it has one', 'Claude Code session "Fix the rounding" refused' in line
+      and 'held by Claude Code session both-way' in line, line)
+    hushed = names.claim(claims.titled([by['taken']])[0], hide=True)
+    t('beside a private project: no title, on a claim, a takeover or a refusal\'s holders', hushed['title'] is None and hushed['superseded']['title'] is None
+      and names.claim(claims.titled(claims.refusals())[0], hide=True)['held_by'][0]['title'] is None and '"' not in claims.words(hushed), hushed)
+    names.set_present(5, ['acme'])
+    shot, rep = claims.view(), claims.for_peer()
+    names.present_off()
+    t('screenshot mode: no title anywhere, the peer report included', not any(c['title'] for c in shot['here'] + shot['left'] + rep)
+      and not any(h['title'] for r in shot['refusals'] for h in r['held_by']) and '"' not in ''.join(map(claims.words, shot['here'] + rep)), (shot, rep))
+    rep = claims.for_peer()
+    sent = {(c['session'], c['project']): c['title'] for c in rep}
+    t("the peer report carries a public claim's title, never a private one's", sent[('claude-1', 'acme')] == 'Fix the rounding'
+      and sent[('both-ways', 'acme')] is None and sent[('both-ways', 'secret')] is None and sent[(f'pid{me}', 'secret')] is None, sent)
+    far = [dict(harness='claude-code', session='far-9', project='acme', title='Over there', superseded=dict(by='Claude Code session abc', title='Its taker')),
+           dict(harness='claude-code', session='far-8', project='acme', title=['x']),
+           dict(harness='claude-code', session='far-7', project='secret', title='Private there'),
+           dict(harness='claude-code', session='far-6', project='acme', title='Spans two'),
+           dict(harness='claude-code', session='far-6', project='secret', title='Spans two')]
+    with patch.object(peers, 'view', return_value=[dict(name='studio', state='up', claims=far)]):
+        there = claims.view()['peers'][0]['claims']
+    t("a peer's titles show as sent; an odd one drops, and a project private here hides one", claims.words(there[0]).startswith('Claude Code session "Over there" holds')
+      and 'taken over by Claude Code session "Its taker"' in claims.words(there[0]) and there[1]['title'] is None and there[2]['title'] is None, there)
+    t('and a peer session that claims one has no title on its other claims', there[3]['title'] is None and there[4]['title'] is None, there[3:])
+    kept = {}
+    for harness in ('codex', None):                          # the same ID under another harness is another session
+        path = put('other', dict(harness=harness, session='claude-1', repo=SECRET, top=SECRET, pid=me), age=1)
+        claims.current(fresh=True)
+        kept[harness] = claims.titled([by['release']])[0]['title']
+        os.remove(path)
+    claims.current(fresh=True)
+    t("a private claim under another harness keeps a session's title; one with no harness hides it", kept == {'codex': 'Fix the rounding', None: None}, kept)
+    code, out = capture(cli.claims_cmd)
+    t('localmodels claims: by title, the release command still by ID', code == 0 and 'Claude Code session "Fix the rounding" holds' in out
+      and 'release: tool end --session claude-1' in out and 'Read the letters' not in out and 'Move the letters' not in out, out)
+    got = mcp_server.call('claims', {})
+    mine = next(c for c in got['here'] if c['id'] == 'release')
+    t('the claims tool: the ID and the title in the data, the title in the words', (mine['session'], mine['title']) == ('claude-1', 'Fix the rounding')
+      and mine['words'].startswith('Claude Code session "Fix the rounding"'), mine)
+    with quiet_mac(), patch.object(mcp_server, '_session_folder', return_value=scope), patch.object(llmshare, 'me', return_value=dict(harness='claude-code', session='claude-1')):
+        looked = mcp_server.call('run_control', dict(session='claude-1'))
+    t("run_control names this session's claims by title", looked['claims'] and all('"Fix the rounding"' in w for w in looked['claims']), looked)
+    with quiet_mac(), patch.object(sessions, 'recent', return_value=[]):
+        rows_ = {r['id']: r for r in dash.recent_sessions()}
+    t('a session listed only by its claims is listed under its title, its claims titled', rows_['claude-1']['title'] == 'Fix the rounding'
+      and rows_['claude-1']['claims'][0]['title'] == 'Fix the rounding', rows_['claude-1'])
+    asks = dict(pid=me, session='claude-1', harness='claude-code', state='answering', model='m', since=NOW)
+    seen = {}
+    for project in ('acme', 'secret'):
+        with quiet_mac([dict(asks, project=project)]): seen[project] = next(u for u in dash.users() if u['session'] == 'claude-1')['claim']
+    t("a request's claim by title, hidden beside a private project's request", seen['acme']['title'] == 'Fix the rounding' and seen['secret']['title'] is None, seen)
+    for name in added: os.remove(os.path.join(FOLDER, name + '.json'))
+    claims.current(fresh=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')
     return 0 if all(ok) else 1

@@ -351,7 +351,7 @@ def users(shown=True):
         r['direct'] = n
         for x in ('session', 'host_session', 'harness', 'app'): r[x] = r[x] or who.get(x)
         r['project'] = r['project'] or who.get('project') or who.get('app')
-    out, held = [], claims.current()
+    out, held = [], claims.titled(claims.current())
     for r in rows.values():
         if not r['project']: r['project'] = '?'
         r['session_source'] = sessions.source_of(r['session'], r['host_session'], r['harness'])

@@ -1396,11 +1396,16 @@ function claimPlace(c) {            // the checkout a claim (claims.py) holds an
   return c.checkout ? `${c.checkout} (${c.worktree ? 'worktree ' + c.worktree : 'main checkout'})${c.branch ? ', branch ' + c.branch : ''}` : (c.project || 'a checkout');
 }
 
+function claimWho(client, c) {      // a claim's session: its title where the hub knows it (claims.titled), else the start of its ID
+  return `${client} session ${c.title ? `"${c.title}"` : (c.session || '').slice(0, 8)}`;
+}
+
 function claimTip(c) {              // a claim in full for a tooltip: since when, its last activity, its task, and the command that releases it (never run here)
   const sup = c.superseded;
-  return [`${c.client || 'A'} session ${(c.session || '').slice(0, 8)} holds ${claimPlace(c)}, since ${c.since ? clock(c.since) : '?'}, active ${c.last ? ago(c.last) + ' ago' : '?'}`,
+  const by = sup && (sup.title && sup.by ? claimWho(sup.by.split(' session ')[0], sup) : sup.by || 'another session');
+  return [`${claimWho(c.client || 'A', c)} holds ${claimPlace(c)}, since ${c.since ? clock(c.since) : '?'}, active ${c.last ? ago(c.last) + ' ago' : '?'}`,
     c.model ? 'model: ' + c.model : '', c.task ? 'task: ' + c.task : '',
-    sup ? `taken over by ${sup.by || 'another session'}${sup.reason ? ' (' + sup.reason + ')' : ''}` : '',
+    sup ? `taken over by ${by}${sup.reason ? ' (' + sup.reason + ')' : ''}` : '',
     c.release ? 'release, run by hand: ' + c.release : ''].filter(Boolean).join('\n');
 }
 
@@ -1443,7 +1448,7 @@ function peerRows() {              // each peer's claims as its last poll report
   return ((S.claims || {}).peers || []).filter(p => p.claims && p.claims.length).map(p => el('tr', {title: p.claims.map(claimTip).join('\n\n')},
     el('td', {}, `on ${p.name}`),
     el('td', {}, [...new Set(p.claims.map(c => c.project || '?'))].join(', ')),
-    el('td', {}, p.claims.map(c => `${c.client || 'a'} session ${(c.session || '').slice(0, 8)} holds ${claimPlace(c)}`).join(' · ')),
+    el('td', {}, p.claims.map(c => `${claimWho(c.client || 'a', c)} holds ${claimPlace(c)}`).join(' · ')),
     el('td', {}, el('span', {class: 'muted'}, `${p.claims.length} claim${p.claims.length === 1 ? '' : 's'}`))));
 }
 

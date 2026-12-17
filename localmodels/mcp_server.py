@@ -66,8 +66,8 @@ TOOLS = [
      'inputSchema': _o({'run_id': {'type': 'string'}, 'session': {'type': 'string'}, 'action': {'enum': ['inspect', 'pause', 'resume']},
                         'why': {'type': 'string'}})},
     {'name': 'claims', 'description': "Which coding session (Claude Code, Codex, OpenCode, Kimi, Antigravity, or a terminal) holds which checkout, "
-     "from the claim files the hub is set to read: this Mac's live claims (task, branch, last activity, and the command that releases each, "
-     "shown and never run), the claims refused in the last hour, and each peer's claims, each Mac apart.",
+     "from the claim files the hub is set to read: this Mac's live claims (the session's title where known, task, branch, last activity, "
+     "and the command that releases each, shown and never run), the claims refused in the last hour, and each peer's claims, each Mac apart.",
      'inputSchema': _o({})},
     {'name': 'status', 'description': 'What is using the local models now: LM Studio and its loaded models (each instance\'s tokens since load against its '
      'recycle threshold), the gateway, its peers (replicas on other hosts that take requests when local slots are full) and link state (RTT, interface), every client using a model by '
@@ -210,7 +210,7 @@ def session_control(sid, action, why, project):
     p = runs.session_paused(sid)
     return dict(ok=True, session=sid, paused=names.pause(p) if p else None,
                 words=f"paused: {names.pause_words(p)} ({runs.resume_words(p)})" if p else 'not paused',
-                claims=[claims.words(names.claim(c)) for c in claims.of_session(sid)])
+                claims=[claims.words(names.claim(c)) for c in claims.titled(claims.of_session(sid))])
 
 
 def claims_view():

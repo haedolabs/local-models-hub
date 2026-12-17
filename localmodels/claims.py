@@ -2,8 +2,9 @@
 
 Where several coding sessions (Claude Code, Codex, OpenCode, Kimi, Antigravity) work in the same repositories, a tool can
 give each session a claim on the checkout it writes in, so that two sessions never edit one checkout at once. The hub
-shows those claims beside the sessions and the requests they send. It never writes, releases or overrides a claim: a
-claim may name the command that releases it, which the screens show and never run.
+shows those claims beside the sessions and the requests they send, each session by its title where the hub knows it
+(titled). It never writes, releases or overrides a claim: a claim may name the command that releases it, which the
+screens show and never run.
 
 The setting, in models.json: "claims": {"dir": "<folder>"}, unset by default (then no claim is read); optional
 "ttl_hours" (4) and "refusals" (a JSON-lines file of the claims the tool refused).
@@ -209,9 +210,9 @@ def match(harness=None, session=None, folder=None, claims=None):
 def attach(rows, claims=None, now=None):
     """Session rows (sessions.recent) with the live claims of each session (claims: [], so every screen can read them),
     and a row for each session that holds a claim and is not listed: one whose harness keeps no record the hub reads
-    (Codex, Kimi, Antigravity, a terminal) or one quieter than the listing's window."""
+    (Codex, Kimi, Antigravity, a terminal) or one quieter than the listing's window, under its title where known."""
     from . import sessions
-    cs = current() if claims is None else claims
+    cs = titled(current() if claims is None else claims)
     now = now or time.time()
     out, seen = [], set()
     for r in rows:
@@ -223,15 +224,55 @@ def attach(rows, claims=None, now=None):
         if c['id'] not in seen and c['session']: by.setdefault((c['harness'], c['session']), []).append(c)
     for (harness, sid), mine in by.items():
         last = max(c['last'] for c in mine)
-        out.append(dict(id=sid, host=None, source=mine[0]['client'], project=mine[0]['project'] or '?', title='',
+        out.append(dict(id=sid, host=None, source=mine[0]['client'], project=mine[0]['project'] or '?', title=mine[0]['title'] or '',
                         working=now - last < sessions.WORKING, last=last, model=mine[0]['model'], subagents=0, workflows=[], claims=mine,
                         from_claims=True))
     return sorted(out, key=lambda s: -s['last'])
 
 
+def _quiet(claims):
+    """-> (harness, session) -> whether one of these claims puts that session in a private project, where its title stays
+    hidden. A harness left out on either side counts as the same."""
+    held = {(c['harness'], c['session']) for c in claims if names.private(c['project'] or '?')}
+    return lambda harness, session: any(s == session and (h == harness or not h or not harness) for h, s in held)
+
+
+def titled(records):
+    """Claims or refused claims with 'title' on each session they name where the hub knows it (sessions.title_of: Claude
+    Code's and OpenCode's records hold titles), else None: on the record, on a takeover ('Codex session 0199c3a1', matched
+    to the claim file of that session) and on each holder of a refusal. A title is free text, so a session with a claim
+    on file in a private project has none here (title_of leaves out a session whose own folder is in one); names.claim
+    hides the rest beside a private project and in screenshot mode."""
+    from . import sessions
+    if not records: return []
+    on_file = load()
+    quiet = _quiet(on_file)
+
+    def title(harness, session):
+        return None if not session or quiet(harness, session) else _text(sessions.title_of(session, harness=harness), 200)
+
+    def taker(by):
+        name, _, start = (by or '').partition(' session ')
+        found = {(c['harness'], c['session']) for c in on_file if start and c['client'] == name and (c['session'] or '').startswith(start)}
+        return title(*found.pop()) if len(found) == 1 else None
+
+    out = []
+    for r in records:
+        d = dict(r, title=title(r.get('harness'), r.get('session')))
+        if d.get('superseded'): d['superseded'] = dict(d['superseded'], title=taker(d['superseded'].get('by')))
+        if d.get('held_by'): d['held_by'] = [dict(h, title=title(h.get('harness'), h.get('session'))) for h in d['held_by']]
+        out.append(d)
+    return out
+
+
 def _ago(seconds):
     m = int(max(0, seconds) // 60)
     return 'just now' if m < 1 else f'{m} min ago' if m < 90 else f'{m // 60} h ago'
+
+
+def _named(name, session, title):
+    """'Claude Code session "Fix the rounding"'; by the start of its ID where no title is known or shown."""
+    return f'{name} session "{title}"' if title else f"{name} session {(session or '')[:8]}"
 
 
 def place(c):
@@ -244,28 +285,30 @@ def place(c):
 
 def words(c, now=None, session=True, verb='holds'):
     """One line for a terminal: 'Codex session 0199c3a1 (gpt-5.5) holds haedolabs/local-models (main checkout), branch
-    main, since 19:31, active 2 min ago; task: ...'. session=False leaves out who holds it (a session's own row); verb
-    'held' for a claim no longer live."""
+    main, since 19:31, active 2 min ago; task: ...', with a session's title in place of its ID where the screen has one
+    (titled). session=False leaves out who holds it (a session's own row); verb 'held' for a claim no longer live."""
     now = now or time.time()
-    who = f"{c.get('client') or client(c.get('harness'))} session {(c.get('session') or '')[:8]}" + (f" ({c['model']})" if c.get('model') else '')
+    who = _named(c.get('client') or client(c.get('harness')), c.get('session'), c.get('title')) + (f" ({c['model']})" if c.get('model') else '')
     since = time.strftime('%H:%M', time.localtime(c['since'])) if c.get('since') else '?'
     sup = c.get('superseded')
+    by = (_named(sup['by'].partition(' session ')[0], None, sup['title']) if sup.get('title') and sup.get('by') else sup.get('by')) if sup else None
     return ((f'{who} {verb} ' if session else f'{verb} ') + place(c) + f", since {since}, active {_ago(now - (c.get('last') or now))}"
             + (f"; task: {c['task']}" if c.get('task') else '')
-            + (f"; taken over by {sup.get('by') or 'another session'}" + (f" ({sup['reason']})" if sup.get('reason') else '') if sup else ''))
+            + (f"; taken over by {by or 'another session'}" + (f" ({sup['reason']})" if sup.get('reason') else '') if sup else ''))
 
 
-PEER_FIELDS = ('harness', 'client', 'session', 'project', 'checkout', 'worktree', 'branch', 'since', 'last', 'task', 'model', 'superseded', 'release')
+PEER_FIELDS = ('harness', 'client', 'session', 'title', 'project', 'checkout', 'worktree', 'branch', 'since', 'last', 'task', 'model', 'superseded', 'release')
 
 
 def for_peer():
-    """This Mac's live claims for a front's poll (GET /hub/peer): as recorded, without what means nothing on another Mac
-    (process ids). A private project's claims, and every claim while this Mac is in screenshot mode, go without their
-    free text and under the names this Mac shows (names.claim); the front applies its own names to the rest."""
+    """This Mac's live claims for a front's poll (GET /hub/peer): as recorded, with each session's title (only this Mac
+    can look it up: titled), without what means nothing on another Mac (process ids). A private project's claims, and
+    every claim while this Mac is in screenshot mode, go without their free text, the title included, and under the
+    names this Mac shows (names.claim); the front applies its own names to the rest."""
     try:
         hide = names.presenting()
         return [names.claim(d, hide=True) if hide or names.private(d.get('project') or '?') else d
-                for d in ({k: c.get(k) for k in PEER_FIELDS} for c in current())]
+                for d in ({k: c.get(k) for k in PEER_FIELDS} for c in titled(current()))]
     except Exception as e:
         from . import errors
         errors.record('peer report: claims', e)
@@ -275,10 +318,11 @@ def for_peer():
 def _peer_claim(d):
     """A claim from a peer's report, each field checked as a claim file's are: the peer may run another version."""
     sup = d.get('superseded') if isinstance(d.get('superseded'), dict) else None
-    return dict(_who(d), project=_text(d.get('project'), 200), checkout=_text(d.get('checkout'), 300), worktree=_text(d.get('worktree'), 200),
-                branch=_text(d.get('branch'), 200), since=_num(d.get('since')), last=_num(d.get('last')), task=_text(d.get('task'), 200),
-                model=_text(d.get('model'), 80), release=_text(d.get('release'), 400),
-                superseded=dict(by=_text(sup.get('by'), 120), reason=_text(sup.get('reason'), 200), at=_num(sup.get('at'))) if sup else None)
+    return dict(_who(d), title=_text(d.get('title'), 200), project=_text(d.get('project'), 200), checkout=_text(d.get('checkout'), 300),
+                worktree=_text(d.get('worktree'), 200), branch=_text(d.get('branch'), 200), since=_num(d.get('since')), last=_num(d.get('last')),
+                task=_text(d.get('task'), 200), model=_text(d.get('model'), 80), release=_text(d.get('release'), 400),
+                superseded=dict(by=_text(sup.get('by'), 120), reason=_text(sup.get('reason'), 200), at=_num(sup.get('at')),
+                                title=_text(sup.get('title'), 200)) if sup else None)
 
 
 def _refusal(r):
@@ -316,9 +360,10 @@ def refusals(within=REFUSALS_WITHIN, now=None):
 
 
 def refusal_words(r):
-    """'19:42 Codex session 0199c3a1 refused in haedolabs/local-models (main checkout): held by Claude Code session 78397f7f'."""
-    held = ', '.join(f"{h['client']} session {(h.get('session') or '')[:8]}" for h in r.get('held_by') or [])
-    return (f"{time.strftime('%H:%M', time.localtime(r['at']))} {r.get('client')} session {(r.get('session') or '')[:8]} refused in {place(r)}"
+    """'19:42 Codex session 0199c3a1 refused in haedolabs/local-models (main checkout): held by Claude Code session
+    "Fix the rounding"': each session by its title where the screen has one (titled), else the start of its ID."""
+    held = ', '.join(_named(h['client'], h.get('session'), h.get('title')) for h in r.get('held_by') or [])
+    return (f"{time.strftime('%H:%M', time.localtime(r['at']))} {_named(r.get('client'), r.get('session'), r.get('title'))} refused in {place(r)}"
             + (f": held by {held}" if held else '') + (f" ({r['why']})" if r.get('why') else ''))
 
 
@@ -332,10 +377,14 @@ def view():
     here = current()
     ids = {c['id'] for c in here}
     left = [c for c in (load() if folder else []) if c['id'] not in ids][:LEFT_SHOWN]
-    out = dict(configured=bool(folder), here=[names.claim(c) for c in here], left=[names.claim(c) for c in left],
-               refusals=[names.claim(r) for r in refusals()], peers=[])
+    out = dict(configured=bool(folder), here=[names.claim(c) for c in titled(here)], left=[names.claim(c) for c in titled(left)],
+               refusals=[names.claim(r) for r in titled(refusals())], peers=[])
     for p in peers.view():
         cs = p.get('claims')
-        out['peers'].append(dict(name=p.get('name'), state=p.get('state'),
-                                 claims=[names.claim(_peer_claim(c)) for c in cs if isinstance(c, dict)] if isinstance(cs, list) else None))
+        if isinstance(cs, list):
+            got = [_peer_claim(c) for c in cs if isinstance(c, dict)]
+            quiet = _quiet(got)                      # a project private only here hides that session's titles too
+            cs = [names.claim(dict(c, title=None) if quiet(c['harness'], c['session']) else c) for c in got]
+        else: cs = None
+        out['peers'].append(dict(name=p.get('name'), state=p.get('state'), claims=cs))
     return out
