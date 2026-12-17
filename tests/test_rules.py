@@ -2513,6 +2513,10 @@ def test_pictures(box):
       any('preferredColorScheme=1' in a for a in args) and '--force-dark-mode' in pictures.chrome_args('/x', '/p', 1, 1, 'dark', shot='/a.png'))
     t('every picture the README shows is made', {s[0] for s in pictures.SHOTS} | {c[0] for c in pictures.CROPS}
       == {'dashboard-dark', 'dashboard-light', 'dashboard-large-dark', 'dashboard-large-light', 'tiles-1-dark', 'tiles-2-dark', 'models-dark', 'concurrency-dark', 'clients-dark'})
+    with open(os.path.join(os.path.dirname(pictures.__file__), 'dash.html'), encoding='utf-8') as f: page = f.read()
+    tiles = page.split('<section class="kpis">', 1)[1].split('</section>', 1)[0].count('class="card ')
+    wanted = sorted({k for c in pictures.CROPS for k in c[2] if k.startswith('tile')})
+    t('every tile a close-up is cut around is on the page', set(wanted) <= {f'tile{i}' for i in range(tiles)}, (wanted, tiles))
     real = names.presenting
     out = os.path.join(box, 'pics'); said = []
     try:

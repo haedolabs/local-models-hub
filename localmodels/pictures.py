@@ -19,7 +19,7 @@ SCALE, MARGIN = 2, 6           # device pixels per CSS pixel; CSS pixels around 
 BUDGET = 8000                  # ms of virtual time Chrome gives the page (fonts, first snapshot, history, a redraw)
 SHOTS = (('dashboard-dark', 1512, 900, 'dark'), ('dashboard-light', 1512, 900, 'light'),
          ('dashboard-large-dark', 1728, 1117, 'dark'), ('dashboard-large-light', 1728, 1117, 'light'))
-CROPS = (('tiles-1-dark', 'dashboard-dark', ('tile0', 'tile3')), ('tiles-2-dark', 'dashboard-dark', ('tile4', 'tile6')),
+CROPS = (('tiles-1-dark', 'dashboard-dark', ('tile0', 'tile3')), ('tiles-2-dark', 'dashboard-dark', ('tile4', 'tile5')),
          ('models-dark', 'dashboard-large-dark', ('models',)), ('concurrency-dark', 'dashboard-large-dark', ('ans',)),
          ('clients-dark', 'dashboard-large-dark', ('users',)))
 CHROMES = ('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium',
