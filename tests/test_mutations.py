@@ -1570,6 +1570,61 @@ def switch_request_fences(box):
           still.get('unsure') is True and still.get('fails') == demand.BACK_TRIES and settled.get('unsure') is False and settled.get('fails') == 1
           and small in ids(), (still, settled, out, here))
 
+        as_loading = lambda: here.__setitem__(slice(None), [dict(x, state='LOADING') if x['id'] == B else x for x in here])
+        as_loaded = lambda: here.__setitem__(slice(None), [dict(x, state='IDLE') if x['id'] == B else x for x in here])
+        back_due([B, small], demand.BACK_TRIES - 1)
+        h.load.side_effect = second_fails_then_blind
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here), lambda **k: not late.get('blind'))):
+            demand.step(now=now0)
+        h.load.side_effect = h.loading; late['blind'] = False
+        as_loading()                                     # no request for the family: the load-back decides on its own
+        out1 = demand.step(now=now0 + 30)
+        mid = dict(demand._read()['switched'] or {})
+        as_loaded()
+        demand.step(now=now0 + 60)
+        t("a load-back whose last try LM Studio's listing could not tell, while it lists the family as loading, is not given up: once the family is loaded the rest loads back",
+          mid.get('unsure') is True and mid.get('fails') == demand.BACK_TRIES and 'loading' in (mid.get('words') or '')
+          and not any('not loaded back' in w for w in out1) and small in ids() and not demand._read()['switched'], (mid, out1, here))
+
+        back_due([B, small], 2)
+        h.load.side_effect = second_fails_then_blind
+        with patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: list(here), lambda **k: not late.get('blind'))):
+            demand.step(now=now0)
+        h.load.side_effect = h.loading; late['blind'] = False; h.load.reset_mock(); h.unload.reset_mock()
+        as_loading()
+        demand.step(now=now0 + demand.FAILED_WAIT + 30)  # past the ten-minute wait of the family's failed try
+        mid = dict(demand._read()['switched'] or {})
+        t("...nor tried again once its ten-minute wait is over while LM Studio still lists the family as loading",
+          not h.load.called and not h.unload.called and mid.get('unsure') is True and 'loading' in (mid.get('words') or ''),
+          (h.load.call_args_list, h.unload.call_args_list, mid, here))
+
+        back_due([B, small], demand.BACK_TRIES - 1)
+        def fails_while_loading(k, i, c, p):
+            here.append(h.as_loaded(i, c, p, k, state='LOADING')); return False, 'timed out waiting for the load'
+        h.load.side_effect = fails_while_loading
+        demand.step(now=now0)
+        sw = dict(demand._read()['switched'] or {})
+        h.load.side_effect = h.loading
+        as_loaded()
+        demand.step(now=now0 + 30)
+        t("a load-back try whose load failed while LM Studio's listing, read right after, shows the family still loading counts until a listing tells: once it is loaded the rest loads back",
+          sw.get('unsure') is True and sw.get('fails') == demand.BACK_TRIES and small in ids() and not demand._read()['switched'], (sw, here))
+
+        back_due([B, small, h.big], demand.BACK_TRIES - 1)
+        here[:] = [h.as_loaded(B), h.as_loaded(B + ':2')]                          # the family is back: the others load beside it
+        def said_failed_but_loaded(k, i, c, p):
+            if i == small: h.loading(k, i, c, p); return False, 'timed out waiting for the load'
+            return False, 'engine refused'
+        h.load.side_effect = said_failed_but_loaded
+        demand.step(now=now0)
+        sw, failed = dict(demand._read()['switched'] or {}), dict(demand._read()['failed'])
+        h.load.side_effect = h.loading
+        demand.step(now=now0 + 30)
+        t("a load-back try that LM Studio's listing shows loaded one model, though its load said it failed, and failed another starts the count again: "
+          "the other waits for its next try, and the loaded one is not recorded as a failure",
+          sw.get('fails') == 1 and sw.get('left') == [h.big] and small not in failed and h.big in failed
+          and (demand._read()['switched'] or {}).get('left') == [h.big], (sw, failed, demand._read()['switched'], here))
+
 
 def switch_request_client(box):
     """The client (llmshare.SwitchRequest) against a gateway that takes a connection and never answers, or answers in part."""
