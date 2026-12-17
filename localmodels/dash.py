@@ -372,13 +372,13 @@ def users(shown=True):
     else: _cache.pop('own', None)
     attach_runs(out)                                            # matched on the names as seen; then shown as the person named them
     for r in out:                                               # its pause control: the key names the run (or the project) without the names
-        observed, batch = r.get('runs') or [], r.get('batch') or {}
+        observed, progress = r.get('runs') or [], r.get('batch') or {}
         rn = observed[0] if len(observed) == 1 else None
-        if not observed and batch.get('kind') == 'run': rn = batch['name']
+        if not observed and progress.get('kind') == 'run': rn = progress['name']
         ids = r.get('run_ids') or []
         rid = ids[0] if len(ids) == 1 else None
         scope = 'run' if rn else 'project'
-        if len(observed) > 1 or len(ids) > 1 or (batch and not rn): scope = None
+        if len(observed) > 1 or len(ids) > 1 or (progress and not rn): scope = None
         if scope == 'run':
             plan = runs.current(r['project'], rn)
             if plan and (plan.get('ended') or plan.get('run_id') != rid): scope = None

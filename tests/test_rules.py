@@ -1171,6 +1171,15 @@ def test_runs():
       (one['blocked'], one['waiting'], one['pause_key'], one['pause_scope']) == (1, 0, runs.pause_key('lab', 'second'), 'run')
       and 'instance being recycled' in dash.client_state(one) and 'queued' not in dash.client_state(one))
     t('one pid can submit for separate projects', clients['other', 4]['pause_key'] == runs.pause_key('other', 'other'))
+    with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+        with open(os.path.join(folder, 'plan.json'), 'w') as f: json.dump(dict(jobs=['a', 'b']), f)
+        with open(os.path.join(folder, 'a.json'), 'w') as f: json.dump(dict(seconds=5), f)
+        lease = dict(project='lab', pid=9, kind='ask', models=[], since=1.0, log_dir=folder)
+        for owner, name, value in [(dash, 'live_runs', {}), (dash, 'lmstudio', dict(models=[])), (dash, 'every', {}), (dash, 'gateway_pids', set()),
+                                   (dash.sessions, 'root_title', (None, None)), (llmshare, 'inflight', []), (llmshare, 'leases', [lease])]:
+            stack.enter_context(patch.object(owner, name, return_value=value))
+        told = next(c for c in dash.users(shown=False) if c['pid'] == 9)['batch'] or {}
+    t("a client's log folder shows its progress on its row", (told.get('done'), told.get('total')) == (1, 2), told)
     b, j = rows[0]['batch'], rows[0]['job']
     t("a step's own lease counts never hide the named run: the run (X-Run) is the batch, the step's phase the job",
       b['name'] == 'survey' and (b['done'], b['total']) == (153, 842) and (j['name'], j['total']) == ('extract files', 360) and rows[0]['since'] == 100.0, rows[0])
