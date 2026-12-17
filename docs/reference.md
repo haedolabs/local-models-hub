@@ -4,6 +4,8 @@ The full reference. The overview is [README.md](../README.md); the rules for cli
 
 ## Dashboard
 
+**What is listed:** the screens show what is active. A run is listed while it has a request now or had one in the last 15 minutes, or its plan was just declared or updated. A coding session is listed while it is working, using the models, paused, or holding a claim, or was written in the last 15 minutes. A pause is listed while it holds or finishes requests, or was set in the last 15 minutes. The charts and recent requests leave out projects with nothing in the last 15 minutes, their earlier work included; the totals (requests, throughput, queued, memory) still cover everything. `localmodels pause` and the MCP `status` tool list every pause in force, and `localmodels log` every request. In screenshot mode the dashboard's lists and charts also leave out every project it does not keep; slots in use and totals still count them.
+
 Close-ups from an earlier hour-long demo with 12 slots.
 
 <img src="models-dark.png" alt="Loaded models card: qwen/qwen3.6-35b-a3b, two replicas with 4 slots each and 4 slots on the peer m4pro, every slot a memory module in its project's color; replica 1 at 24% and replica 2 at 16% of 150K tokens written; the peer at 41 ms round-trip time via Thunderbolt Bridge">
@@ -135,7 +137,7 @@ A front switches a peer's local models off and on the same way: `localmodels pee
 - **Dashboard** at `http://localhost:1235` ([pictures](#dashboard)): one page, no build step, fits one screen. It shows:
   - per-instance slot occupancy by project (one module per slot), and tokens processed against the recycle threshold; the card's layout scales to its space for any number of models, folding detail as models are added;
   - active clients with batch and job progress;
-  - Claude Code and OpenCode sessions active in the last three hours, newest first, with the client, project, title, and working or idle state. Claude Code activity follows transcript modification times; OpenCode reports busy and idle times in its local V2 session table. The hub opens that database read-only (`~/.local/share/opencode/opencode.db` by default, or `OPENCODE_DB`); it counts working child agents under their parent and reads no messages;
+  - the active Claude Code and OpenCode sessions (working, using the models, paused, holding a checkout, or written in the last 15 minutes), newest first, with the client, project, title, and working or idle state. Claude Code activity follows transcript modification times; OpenCode reports busy and idle times in its local V2 session table. The hub opens that database read-only (`~/.local/share/opencode/opencode.db` by default, or `OPENCODE_DB`); it counts working child agents under their parent and reads no messages;
   - memory as one pool across this Mac and its peers, with a per-host breakdown;
   - GPU and CPU load for this Mac and each peer (the SoC tile);
   - 15-minute to 24-hour series of concurrency, throughput, requests, and memory (stacked by host);
@@ -159,8 +161,8 @@ clients:
   docs: batch on qwen3.6-35b-a3b · 2 active, 1 queued · started 12:36 · batch summaries: 1256 of 1304, 2 min left, done about 13:36 · job notes: 1256 of 1304, 2 min left, done about 13:36 · Claude Code
   research: batch on qwen3.6-35b-a3b · 5 active, 1 queued · started 12:36 · batch consistency check: 782 of 812, 2 min left, done about 13:36 · job records: 782 of 812, 2 min left, done about 13:36 · Claude Code
   evals: batch on qwen3.6-35b-a3b · 5 active · started 12:36 · batch answer grading: 960 of 997, 2 min left, done about 13:36 · job answers: 960 of 997, 2 min left, done about 13:36 · Claude Code
-Claude Code sessions: 1 active (local-models), 2 idle in the last 3 hours
-OpenCode sessions: 0 active, 0 idle in the last 3 hours
+Claude Code sessions: 1 working (local-models), 2 idle but active (in the last 15 minutes, paused or holding a claim)
+OpenCode sessions: 0 working
 last hour via the gateway: evals 960 requests, 585,280 tokens; docs 1256 requests, 393,769 tokens; research 782 requests, 720,990 tokens
 last 7 days: 2123 queue waits > 2 s (302.3 min total), 1 swap refused
 ```

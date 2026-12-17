@@ -132,7 +132,7 @@ def status():
                at_once=llmshare.at_once() if lm['families'] or _peers_up() else 0, using_now=[],
                batches=batches.overview(),
                last_hour={p: f"{v['requests']} requests, {v['tokens']:,} tokens" for p, v in s['last_hour'].items()})
-    for source, group in sessions.by_source(dash.recent_sessions()).items():
+    for source, group in sessions.by_source(dash.recent_sessions(users=s['users'])).items():
         working = sum(c['working'] for c in group)
         out[sessions.SOURCES.get(source, 'other') + '_sessions'] = dict(working=working, idle=len(group) - working)
     try:

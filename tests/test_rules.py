@@ -2002,6 +2002,23 @@ def test_run_plans(box):
       and all(x['left'] is None and x['state'] == 'waiting' for x in r4.get('phases') or [None]), r4)
     runs.declare('proj', 'fresh', end=True, now=now - 20)
     t('a run its client ended is no longer shown once idle', ('proj', 'fresh') not in runs.progress([], now=now + runs.ACTIVE + 60, plans=runs.plans(now=now + runs.ACTIVE + 60), costs={}))
+    from unittest.mock import patch
+    from localmodels import web
+    runs.declare('proj', 'left open', [dict(name='one', items=3)], now=time.time() - runs.ACTIVE - 60)
+    runs.declare('proj', 'just declared', [dict(name='one', items=3)])
+    with patch.dict(dash._cache, clear=True), patch.object(llmshare, 'requests_log', return_value=[]), patch.object(llmshare, 'inflight', return_value=[]):
+        going = {p['run'] for p in dash.going_plans()}
+    t('a screen lists the plans whose run is going on: one left without an end for 15 minutes drops out',
+      'just declared' in going and 'left open' not in going, going)
+    words = [dict(at=time.time() - 5, project='proj', kind='batch', status=200, seconds=3, waited=0, step='left open 1 of 10')]
+    with patch.dict(dash._cache, clear=True), patch.object(llmshare, 'requests_log', return_value=words), patch.object(llmshare, 'inflight', return_value=[]):
+        phase, going = dash.live_runs().get(('proj', 'left open'), {}).get('kind'), {p['run'] for p in dash.going_plans()}
+    t("step words that match a left-over plan's name do not bring the plan back", phase == 'phase' and 'left open' not in going, (phase, going))
+    rows = [dict(key=key, held=held, finishing=finishing, at=time.time() - age)
+            for key, held, finishing, age in (('old', 0, 0, 3600), ('holding', 2, 0, 3600), ('ending', 0, 1, 3600), ('new', 0, 0, 30))]
+    with patch.object(web, 'pauses_view', return_value=rows):
+        kept = [p['key'] for p in web.screen_pauses()]
+    t('a screen lists a pause while it holds or finishes requests, or was just set', kept == ['holding', 'ending', 'new'], kept)
     open(os.path.join(runs.PLANS, 'junk.json'), 'w').write('[1, 2]')
     try: n, err = len(runs.plans(now=now)), None
     except Exception as e: n, err = 0, e
@@ -2147,7 +2164,10 @@ def test_names(box):
     now_ = time.time()
     with open(L.REQUESTS, 'a') as f:
         for k in range(3): f.write(json.dumps(dict(at=now_ - 60 * k - 5, project='folder-123', kind='batch', status=200, seconds=4, waited=0, completion_tokens=10)) + '\n')
+        f.write(json.dumps(dict(at=now_ - 1200, project='quiet-one', kind='batch', status=200, seconds=4, waited=0, completion_tokens=10)) + '\n')
     h = web._history(60)
+    t('the charts count as active a project with a request in the last 15 minutes, not one from 20 minutes ago',
+      'casework' in h['active'] and 'quiet-one' in h['answering'] and 'quiet-one' not in h['active'], h['active'])
     rec = web.recent(5)
     t('the charts and the last requests show the name set, never the folder name',
       'folder-123' not in h['answering'] and 'casework' in h['answering'] and 'folder-123' not in h['requests']['by']
@@ -2209,6 +2229,7 @@ def test_names(box):
     web.errors.summary = real
     t('the error banner keeps its count, never the details', snap.get('errors') == dict(count=2, minutes=10), snap.get('errors'))
     t("the dashboard's data carries no list of this Mac's busiest programs (the page never drew it)", 'top' not in snap, sorted(snap))
+    t('the data says screenshot mode is on, so the page lists only the kept projects', snap.get('presenting') is True, snap.get('presenting'))
     with open(names._present_file(), 'w') as f: json.dump(dict(until=time.time() - 1, keep=['research']), f)
     names._present['checked'] = 0.0
     t('at its end it is off by itself: names as set again', names.project('folder-123') == 'folder-123' and names.presenting() is None)

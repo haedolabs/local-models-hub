@@ -272,6 +272,14 @@ def main():
     t('the recent sessions: claims attached, claim-only rows added', next(c for c in cs_ if c['id'] == 'claude-1')['claims'][0]['session'] == 'claude-1'
       and any(c['id'] == 'thread-1' and c['source'] == 'Codex' for c in cs_), [(c['id'], c['source']) for c in cs_])
     t('what this Mac knows of a session: its harness and projects', facts == ('claude-code', {'acme'}), facts)
+    aged = [dict(listed[0], id=name, host=name, last=NOW - age, working=working) for name, age, working in
+            (('stopped', 3600, False), ('lately', 300, False), ('busy', 0, True))]
+    with quiet_mac(), patch.object(sessions, 'recent', return_value=aged), patch.dict(dash._cache, clear=True):
+        ids = {c['id'] for c in dash.recent_sessions() if not c['claims']}
+    t('a screen lists the sessions that are active: one quiet for an hour with no claim is left out', ids == {'lately', 'busy'}, ids)
+    with quiet_mac(), patch.object(sessions, 'recent', return_value=aged), patch.dict(dash._cache, clear=True):
+        ids = {c['id'] for c in dash.recent_sessions(users=[dict(session='stopped')]) if not c['claims']}
+    t('a quiet session with a request on the models is listed', ids == {'stopped', 'lately', 'busy'}, ids)
     with quiet_mac(marks):
         tagged, linked = dash.session_facts('nobody'), dash.session_facts('far-1')
     t("a session's projects come only from requests the gateway attributed itself: not an X-Session tag, not a front's word",

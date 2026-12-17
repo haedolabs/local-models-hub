@@ -147,6 +147,14 @@ def pauses_view(marks=None):
     return [dict(p, held=held[p['key']], finishing=finishing[p['key']]) for p in (names.pause(x, quiet=quiet) for x in ps + ss)]
 
 
+def screen_pauses(marks=None):
+    """pauses_view() as the dashboard lists it: pauses holding or finishing requests, or set within runs.ACTIVE. An older
+    one with nothing waiting stays in force and in `localmodels pause`, and shows again once a request meets it."""
+    from . import runs
+    since = time.time() - runs.ACTIVE
+    return [p for p in pauses_view(marks) if p['held'] or p['finishing'] or (p['at'] or 0) >= since]
+
+
 def _embeddings(rows):
     """The embedding families in the settings, loaded or not (models.embeddings_view); [] when it cannot be read."""
     from . import models
@@ -189,16 +197,15 @@ def _snapshot():
                recycle=dict(job=job, words=recycle.words(job) if job else None, recent=_cached('recycles', 15, lambda: recycle.recent(7)[:10]), held=recycle.held_back()),
                users=[{k: v for k, v in u.items() if k not in ('host_session',)} for u in users],
                sessions=cs, claude=sessions.by_source(cs)['Claude Code'],
-               mac=dash.mac(), waits7=dict(waits=n, minutes=round(secs / 60, 1), refused=refused))
+               mac=dash.mac(), waits7=dict(waits=n, minutes=round(secs / 60, 1), refused=refused), presenting=bool(names.presenting()))
     out['about'] = _cached('about', 3600, about)
-    try: out['paused'] = pauses_view(marks)      # pauses in force (runs.pause), each with its requests held and those still finishing
+    try: out['paused'] = screen_pauses(marks)
     except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
     try: out['claims'] = claims.view()           # which session holds which checkout: here, and each peer's apart
     except Exception as e: out['claims'] = None; errors.record('snapshot: claims', e)
     from . import runs
     out['declared'] = []
-    for plan in dash.every('runplans', 5, runs.plans):
-        if plan.get('ended'): continue
+    for plan in dash.going_plans():
         project, run, rid = plan['project'], plan['run'], plan['run_id']
         p = runs.paused_for(project, run, rid)
         out['declared'].append(dict(project=names.project(project), name=names.label(project, run), run_id=rid,
@@ -253,7 +260,7 @@ def history(minutes=60):
     try: minutes = int(float(minutes or 60))
     except (TypeError, ValueError): minutes = 60
     minutes = max(5, min(minutes, 24 * 60))
-    return _cached(f'history-{minutes}', 5, lambda: _history(minutes))
+    return _cached(f'history-{minutes}-{bool(names.presenting())}', 5, lambda: _history(minutes))     # names change with screenshot mode
 
 
 def _history(minutes):
@@ -282,7 +289,8 @@ def _history(minutes):
         toks = r.get('completion_tokens') or 0
         if toks and work: spread(began, end, lambda i, s, k=toks / work: tokens.__setitem__(i, tokens[i] + s * k))
     live, rate, estimated, unmeasured = 0, rates(rows, now), 0, 0
-    for f in llmshare.inflight():                       # the requests in flight now: the chart's right edge is the present, not the last finished request
+    marks = llmshare.inflight()
+    for f in marks:                                     # the requests in flight now: the chart's right edge is the present, not the last finished request
         p, since = names.project(f.get('project')), (f.get('since') or now) + (f.get('paused') or 0)
         if f.get('state') == 'answering':
             a0 = f.get('answering_since') or since
@@ -311,7 +319,9 @@ def _history(minutes):
     local = round(dash.memory()[1])
     rnd = lambda xs: [round(x, 2) for x in xs]
     shown = sorted(set(answering) | set(req))
-    return dict(start=t0, step=step, n=n, now=now, answering={p: rnd(v) for p, v in answering.items()}, waiting=rnd(waiting),
+    from . import runs
+    active = {names.project(r.get('project')) for r in rows if r.get('at', 0) >= now - runs.ACTIVE} | {names.project(f.get('project')) for f in marks}
+    return dict(start=t0, step=step, n=n, now=now, active=sorted(p for p in active if p), answering={p: rnd(v) for p, v in answering.items()}, waiting=rnd(waiting),
                 tokens=rnd(tokens), inflight=rnd(inflight), estimated=estimated, unmeasured=unmeasured, at_once=llmshare.at_once(), live=live,
                 requests=dict(start=b0, step=bar, n=nb, by=dict(req)),
                 memory=dict(t=[round(x[0]) for x in mem], used=[round(x[1], 1) for x in mem], total=local, name=peers.me(),

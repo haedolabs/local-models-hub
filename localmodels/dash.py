@@ -10,7 +10,7 @@ LM STUDIO      server state, gateway state, each loaded instance: generating or 
                since load against the recycle threshold, instances down or being recycled, peer replicas
 CLIENTS        every process with a request in flight or a lease held, by project: via the gateway or direct to LM
                Studio, its coding session, current step, batch and job progress, local agent jobs
-SESSIONS       coding sessions of the last three hours, by project: working or idle, subagents, workflows, the checkout
+SESSIONS       the active coding sessions, by project: working or idle, subagents, workflows, the checkout
                each holds (claims.py)
 LAST HOUR      requests through the gateway by project: count, tokens, time queued
 THE MAC        the programs using the most processor and memory; the bar: time, memory, load, free disk
@@ -248,6 +248,14 @@ def live_runs():
     return out
 
 
+def going_plans():
+    """The declared run plans (POST /hub/runs) whose run is going on now. A plan never ended stays on disk for days; screens
+    list only the runs live_runs() counts as going."""
+    live, since = every('going', 5, live_runs), time.time() - runs.ACTIVE
+    return [p for p in every('runplans', 5, runs.plans) if not p.get('ended')
+            and ((p.get('updated') or 0) >= since or live.get((p['project'], p['run']), {}).get('kind') == 'run')]
+
+
 def attach_runs(out):
     """Give each program its batch and its job: a run it named (X-Run) is the batch, and the phase it is on now (its step
     words, "check 10 of 50") the job; a phase read from step words alone is a job with no batch size known. The row's
@@ -433,7 +441,8 @@ def _hub_pid():
 
 
 def recent_sessions(hours=3, users=None):
-    """The coding sessions of the last hours (sessions.recent), each with its live claims and its session pause, and a row
+    """The coding sessions that are active: working, using the models, paused, holding a live claim, or written within
+    runs.ACTIVE. Read from the last hours' records (sessions.recent), each with its claims and its session pause, plus a row
     for each session that holds a claim without being listed (claims.attach)."""
     raw = claims.attach(every(('sessions', hours), 3, lambda: sessions.recent(hours)))
     quiet = None
@@ -445,7 +454,8 @@ def recent_sessions(hours=3, users=None):
     if users is not None:
         using = {u[k] for u in users for k in ('session', 'host_session', 'session_root') if u.get(k)}
         for c in cs: c['uses'] = c['id'] in using or c.get('host') in using
-    return cs
+    since = time.time() - runs.ACTIVE
+    return [c for c in cs if c.get('working') or c.get('uses') or c.get('paused') or c.get('claims') or c['last'] >= since]
 
 
 def session_facts(session):
@@ -641,7 +651,7 @@ def running(s=None):
         rows.append(dict(kind=sessions.SOURCES.get(source, 'session'), what=f"{c['project']} · {(c['title'] or names.generic_session(source))[:40]}{extra}", since=c['last'], pct=None, left=None))
     for source, group in sessions.by_source(cs).items():
         if any(c['working'] for c in group): continue
-        rows.append(dict(kind=sessions.SOURCES.get(source, 'session'), what=f"{source}: idle ({len(group)} session{'s' if len(group) != 1 else ''} in the last 3 hours)",
+        rows.append(dict(kind=sessions.SOURCES.get(source, 'session'), what=f"{source}: idle ({len(group)} session{'s' if len(group) != 1 else ''})",
                          since=time.time(), pct=None, left=None, idle=True))
     for r in s['users']:
         b = r.get('batch') or {}
@@ -743,7 +753,7 @@ def show(s, w=80, h=24):
     uses = {r.get('session') for r in s['users'] if r.get('session')}
     L = [f"  {k(str(len(work)) + ' working', 'm', 'B') if work else k('none working', 'd')}"
          f" in {len({c['project'] for c in work})} project{'s' if len({c['project'] for c in work}) != 1 else ''}"
-         f" · {len(cs) - len(work)} idle · last 3 hours"]
+         f" · {len(cs) - len(work)} idle · active only"]
     for c in cs[:8]:
         st = k('working'.ljust(9), 'm', 'B') if c['working'] else k(f"idle {ago(c['last'])}".ljust(9), 'd')
         bits = (f" · {c['subagents']} subagent{'s' if c['subagents'] != 1 else ''}" if c['subagents'] else '') + \

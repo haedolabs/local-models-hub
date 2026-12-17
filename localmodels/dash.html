@@ -469,17 +469,17 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <article class="card" id="models"><div class="card-head"><div><h2>Loaded models</h2><div class="hint">one module per slot, in its project's color when in use; bar: tokens since load vs. the recycle threshold</div></div><button class="btn act" id="use-open" title="Load another downloaded model on this Mac, to serve projects or for manual use">switch model</button></div><div class="body" id="models-body"></div><div class="legend" id="models-legend" style="margin-top:6px"></div></article>
     <article class="card"><div class="card-head"><div><h2>Memory used</h2><div class="hint" id="mem-hint">sampled every 15 s</div></div><button class="btn" data-table="mem">table</button></div>
       <div class="legend" id="mem-legend"></div><div class="chart" id="mem"></div></article>
-    <article class="card"><h2>Recent requests</h2><div class="hint">through the gateway; metadata only</div><div class="body" id="recent"></div></article>
+    <article class="card"><h2>Recent requests</h2><div class="hint">the last 15 minutes, through the gateway; metadata only</div><div class="body" id="recent"></div></article>
   </section>
 
   <section class="row b">
-    <article class="card"><div class="card-head"><div><h2>Concurrent requests</h2><div class="hint" id="ans-hint">by project; dashed line: slots across loaded instances; right edge: now</div></div><button class="btn" data-table="ans">table</button></div>
+    <article class="card"><div class="card-head"><div><h2>Concurrent requests</h2><div class="hint" id="ans-hint">by active project; dashed line: slots across loaded instances; right edge: now</div></div><button class="btn" data-table="ans">table</button></div>
       <div class="legend" id="ans-legend"></div><div class="chart" id="ans"></div></article>
     <article class="card"><div class="card-head"><div><h2>Throughput</h2><div class="hint">completion tokens/s, all projects; dashed: with requests still answering (estimated)</div></div><button class="btn" data-table="tok">table</button></div>
       <div class="legend" id="tok-legend"></div><div class="chart" id="tok"></div></article>
     <article class="card"><div class="card-head"><div><h2>Requests by project</h2><div class="hint" id="req-hint"></div></div><button class="btn" data-table="req">table</button></div>
       <div class="legend" id="req-legend"></div><div class="chart" id="req"></div></article>
-    <article class="card"><h2>Sessions and clients</h2><div class="hint" id="session-counts">programs using the models with no run, then the coding sessions and the checkouts they hold · last 3 h</div><div class="body" id="sessions"></div></article>
+    <article class="card"><h2>Sessions and clients</h2><div class="hint" id="session-counts">programs using the models with no run, then the coding sessions and the checkouts they hold · active in the last 15 minutes</div><div class="body" id="sessions"></div></article>
   </section>
 
   <footer><span id="foot-left"><span id="clock" class="muted"></span><button class="btn" id="theme" title="Light, dark or the Mac's setting">theme: auto</button><select id="accent" title="The dashboard's color: Haedo Labs™ Sapphire, the Mac's system accent (System Settings > Appearance), or a color of your own" aria-label="Color"><option value="sapphire">color: Haedo Labs™ Sapphire</option><option value="system">color: system accent</option><option value="own">color: your own</option></select><input type="color" id="accent-own" value="#0f52ba" title="Your own color" aria-label="Your own color" hidden></span><span id="about"></span></footer>
@@ -644,6 +644,11 @@ function tableView(box, head, rows) {
   box.replaceChildren(el('div', {class: 'tablebox'}, t));
 }
 function projectsIn(obj) { return Object.keys(obj || {}).sort((a, b) => (COLORS[a] || 99) - (COLORS[b] || 99) || a.localeCompare(b)); }
+const ACTIVE_S = 900;                    // the screen shows what is active: a request now, or one in the last 15 minutes (runs.ACTIVE)
+const unlisted = project => !!(S && S.presenting) && project === 'other';   // screenshot mode lists only the projects it keeps
+function activeProjects() {              // the project charts leave out the rest, their earlier work included (H.active: web.history)
+  return new Set(((H && H.active) || []).filter(p => !unlisted(p)));
+}
 function short(model) { return String(model || '?').replace(/^[^/]+\//, ''); }
 function crashList() { return (S && S.crashes && S.crashes.recent) || []; }
 function recycleList() { return (S && S.recycle && S.recycle.recent) || []; }
@@ -683,7 +688,7 @@ function capLine(f, yy, label) {   // a reference line (capacity): dashed and mu
 // ---------------------------------------------------------------- charts
 function renderAnswering() {
   const box = $('ans'); if (!H) return;
-  const names = projectsIn(H.answering).filter(p => H.answering[p].some(v => v > 0.001));
+  const on = activeProjects(), names = projectsIn(H.answering).filter(p => on.has(p) && H.answering[p].some(v => v > 0.001));
   const t = i => H.start + (i + 0.5) * H.step, n = H.n;
   legend($('ans-legend'), names.slice().reverse().map(p => ({name: p, color: color(p)})).concat([{name: 'queued', color: 'var(--ink-2)', line: true}], eventKeys(H.start, H.start + n * H.step)));
   if (tables.ans) {
@@ -712,12 +717,12 @@ function renderAnswering() {
   let w = ''; xs.forEach((x, i) => w += (i ? 'L' : 'M') + x.toFixed(1) + ',' + f.y(H.waiting[i]).toFixed(1));
   f.svg.append(sv('path', {d: w, fill: 'none', stroke: 'var(--ink-2)', 'stroke-width': 2, 'stroke-linejoin': 'round'}));
   if (H.at_once) capLine(f, f.y(H.at_once), `${H.at_once} slots`);
-  if (!tot.some(v => v > 0.001) && !H.waiting.some(v => v > 0.001)) emptyNote(f, `No requests in the ${rangeWords()}`);
+  if (!names.length) emptyNote(f, 'No project active in the last 15 minutes');
   markEvents(f, H.start, H.start + n * H.step);
   crosshair(f, xs, (i, cx, cy) => {
     showTip(cx, cy, clockS(H.start + i * H.step) + ' – ' + clockS(H.start + (i + 1) * H.step),
       names.slice().reverse().map(p => ({name: p, color: color(p), value: H.answering[p][i].toFixed(1)})).concat(
-        [{name: 'all projects', color: 'var(--ink-2)', value: tot[i].toFixed(1)}, {name: 'queued', color: 'var(--ink-2)', line: true, value: H.waiting[i].toFixed(1)},
+        [{name: 'active projects', color: 'var(--ink-2)', value: tot[i].toFixed(1)}, {name: 'queued', color: 'var(--ink-2)', line: true, value: H.waiting[i].toFixed(1)},
          {name: 'slots', color: 'var(--muted)', line: true, value: String(H.at_once || 0)}],
         eventRows(H.start + i * H.step - H.step, H.start + (i + 1) * H.step)));
   });
@@ -763,8 +768,8 @@ function renderTokens() {
 
 function renderRequests() {
   const box = $('req'); if (!H) return;
-  const Q = H.requests, names = projectsIn(Q.by);
-  $('req-hint').textContent = `each column is ${Q.step >= 3600 ? Q.step / 3600 + ' hours' : Q.step >= 60 ? Q.step / 60 + ' minute' + (Q.step > 60 ? 's' : '') : Q.step + ' seconds'}`;
+  const on = activeProjects(), Q = H.requests, names = projectsIn(Q.by).filter(p => on.has(p));
+  $('req-hint').textContent = `active projects; each column is ${Q.step >= 3600 ? Q.step / 3600 + ' hours' : Q.step >= 60 ? Q.step / 60 + ' minute' + (Q.step > 60 ? 's' : '') : Q.step + ' seconds'}`;
   legend($('req-legend'), names.slice().reverse().map(p => ({name: p, color: color(p)})));   // top of each column first
   if (tables.req) {
     const rows = [];
@@ -774,7 +779,7 @@ function renderRequests() {
   const tot = Array.from({length: Q.n}, (_, i) => names.reduce((s, p) => s + Q.by[p][i], 0));
   const ymax = axisMax(Math.max(...tot, 4) * 1.05);
   const f = frame(box, Q.start, Q.start + Q.n * Q.step, ymax, v => full(v));
-  if (!tot.some(v => v > 0)) emptyNote(f, `No requests in the ${rangeWords()}`);
+  if (!names.length) emptyNote(f, 'No project active in the last 15 minutes');
   const band = (f.W - f.P.l - f.P.r) / Q.n, bw = Math.max(2, Math.min(24, band - 2));
   for (let i = 0; i < Q.n; i++) {
     let acc = 0;
@@ -788,7 +793,7 @@ function renderRequests() {
       const seg = sv('path', {d, fill: color(p), tabindex: 0});
       const tipIt = ev => { seg.setAttribute('fill-opacity', 0.75); const r2 = seg.getBoundingClientRect();
         showTip(ev.clientX || r2.right, ev.clientY || r2.top, `${clock(Q.start + i * Q.step)} – ${clock(Q.start + (i + 1) * Q.step)}`,
-          [{name: p, color: color(p), value: full(v) + ' request' + (v === 1 ? '' : 's')}, {name: 'all projects', color: 'var(--s1)', value: full(tot[i])}]); };
+          [{name: p, color: color(p), value: full(v) + ' request' + (v === 1 ? '' : 's')}, {name: 'active projects', color: 'var(--s1)', value: full(tot[i])}]); };
       seg.addEventListener('pointermove', tipIt); seg.addEventListener('focus', tipIt);
       const off = () => { seg.removeAttribute('fill-opacity'); hideTip(); };
       seg.addEventListener('pointerleave', off); seg.addEventListener('blur', off);
@@ -847,8 +852,7 @@ function renderCharts() {
     : H.unmeasured ? `${H.unmeasured} answering on an instance with no answer measured yet, not counted until they finish` : '';
   const Q = H.requests, reqTot = Array.from({length: Q.n}, (_, i) => Object.values(Q.by).reduce((s, v) => s + v[i], 0));
   $('k-req').textContent = full(reqTot.reduce((a, b) => a + b, 0));
-  const np = Object.keys(Q.by).length;
-  $('k-req-f').textContent = `${rangeWords()} · ${np} project${np === 1 ? '' : 's'}`;
+  $('k-req-f').textContent = `${rangeWords()}, all projects`;
   const MM = H.memory, capNow = MM.cap && MM.cap.length ? MM.cap[MM.cap.length - 1] : MM.total;
   $('mem-hint').textContent = Object.keys(MM.hosts || {}).length ? `GB, every 15 s, stacked by host; dashed line: total memory, ${capNow} GB`
     : `GB, every 15 s; dashed line: this Mac's ${MM.total} GB`;
@@ -878,7 +882,7 @@ function renderNow() {
     chip('chip-peers', up.length === ps.length && (!serve || /^listening/.test(serve)), said, said);
     $('chip-peers').title = ps.map(p => p.words).filter(Boolean).join('\n');
     if (up.length < ps.length && ps.every(p => p.state === 'up' || p.state === 'maintenance')) $('chip-peers').querySelector('i').style.background = 'var(--warning)';
-    $('ans-hint').textContent = 'by project; dashed line: slots on this Mac and its peers; right edge: now';
+    $('ans-hint').textContent = 'by active project; dashed line: slots on this Mac and its peers; right edge: now';
   }
   renderUse();
   const mt = S.maintenance, mc = $('chip-maint');
@@ -1341,36 +1345,37 @@ function keepButtons(box, draw) {  // redraw a box, keeping each pause button th
 function heavyLines(q) {           // the heavy-run queue (heavy.queue): the run that holds the turn, then each waiter in order with when its turn comes
   if (!q) return null;
   const now = Date.now() / 1000, lines = [], who = r => [el('b', {}, r.project || 'a project'), ` · ${r.what}`];
-  if (q.pid != null) {
+  if (q.pid != null && !unlisted(q.project)) {
     const est = q.expect ? (q.left >= 0 ? ` · ~${span(q.expect)} expected, ~${span(q.left)} left` : ` · ${span(-q.left)} over its ~${span(q.expect)}`) : ' · no earlier run on this Mac';
     lines.push(el('div', {class: 'oth', title: `holds the heavy-run turn (localmodels heavy): process ${q.pid}` + (q.expect ? `; estimate: the median of its last good runs on this Mac` : '')},
       el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · started ${dayClock(q.since || now - q.seconds)} · running ${span(q.seconds)}`, est));
-  } else lines.push(el('div', {class: 'oth'}, el('span', {class: 'ptag q'}, 'heavy runs'), 'the turn is free; the first waiter takes it now'));
+  } else if (q.pid == null) lines.push(el('div', {class: 'oth'}, el('span', {class: 'ptag q'}, 'heavy runs'), 'the turn is free; the first waiter takes it now'));
   q.waiting.forEach((w, i) => {
+    if (unlisted(w.project)) return;
     const turn = w.turn_in == null ? 'turn: no estimate (a run ahead has no earlier run on this Mac)'
       : w.turn_in < 60 ? (i === 0 && q.pid != null ? 'turn: next, when the run ahead ends' : 'turn: now')
       : `turn ~${finishAt(now + w.turn_in)} (in ~${span(w.turn_in)})`;
     lines.push(el('div', {class: 'oth', title: `waiting for the heavy-run turn since ${dayClock(w.came || now - w.seconds)}` + (w.expect ? `; its own estimate ~${span(w.expect)}` : '')},
       el('span', {class: 'ptag q'}, `waiting ${i + 1}`), ...who(w), ` · waiting ${span(w.seconds)} · ${turn}`));
   });
-  return el('div', {class: 'heavyq'}, ...lines);
+  return lines.length ? el('div', {class: 'heavyq'}, ...lines) : null;
 }
 
 function renderRuns() {            // the runs: a block each, then submitted batches and pauses with no request now, a line each
-  const box = $('runs'), us = S.users || [], subs = S.batches || [];
+  const box = $('runs'), us = (S.users || []).filter(u => !unlisted(u.project)), subs = S.batches || [];
   const end = u => (u.batch.finish || (u.batch.left != null ? Date.now() / 1000 + u.batch.left : Infinity));
   const runs = us.filter(u => u.batch && u.batch.total).sort((a, b) => end(b) - end(a)), rest = us.filter(u => !(u.batch && u.batch.total));
   const jobs = id => id ? subs.filter(b => b.run_id === id) : [];
   const out = runs.map(u => runBlock(u, jobs(u.batch.run_id)));
   const visible = new Set(runs.map(u => u.batch.run_id));
-  const remaining = (S.declared || []).filter(p => !visible.has(p.run_id));
+  const remaining = (S.declared || []).filter(p => !visible.has(p.run_id) && !unlisted(p.project));
   for (const p of remaining)
     out.push(el('div', {class: 'oth'}, pauseButton(p.run_id, p.paused, 'run'), ' ', el('b', {}, p.project),
       p.name ? ` · ${p.name}` : ' · run', inspectRun(p.run_id), ...jobs(p.run_id).map(batchStatus)));
   const keys = new Set(us.map(u => u.pause_key).filter(Boolean));
   for (const p of remaining) { keys.add(p.run_id); visible.add(p.run_id); }
   for (const c of S.sessions || []) if (c.paused) keys.add(c.paused.key);   // a session's pause: on its row in Sessions and clients
-  const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
+  const idle = (S.paused || []).filter(p => !keys.has(p.key) && !unlisted(p.project) && !(S.presenting && p.scope === 'session' && !p.held && !p.finishing));   // paused
   if (subs.length || idle.length) out.push(el('div', {class: 'others'},
     ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
       ...(p.scope === 'session' ? [el('b', {}, claimWho(p.client || 'a coding', p)), ' · every request it sends']
@@ -1413,10 +1418,11 @@ function clientRow(u) {            // a program using the models with no run: wh
   const active = u.answering || u.waiting || u.held || u.blocked;
   const program = u.app && u.app !== u.project ? `program: ${u.app}${typeof u.pid === 'number' ? ` (pid ${u.pid})` : ''}` : '';
   const from = u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : '';
-  const held = u.claim ? `${u.claim_match === 'session' ? 'its session holds' : 'in'} ${claimPlace(u.claim)}` : '';
+  const claim = u.claim && !unlisted(u.claim.project) ? u.claim : null;
+  const held = claim ? `${u.claim_match === 'session' ? 'its session holds' : 'in'} ${claimPlace(claim)}` : '';
   const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held, 'paused'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
   const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`);
-  return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : '', u.claim ? claimTip(u.claim) : ''].filter(Boolean).join(' · ')},
+  return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : '', claim ? claimTip(claim) : ''].filter(Boolean).join(' · ')},
     el('td', {}, u.app || 'a program'),
     el('td', {title: u.project}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
     el('td', {}, kindWords(u.kind), ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : []),
@@ -1427,7 +1433,7 @@ function clientRow(u) {            // a program using the models with no run: wh
 }
 
 function sessionRow(c) {           // a coding session: its client, project, title (or its claim's task), the checkouts it holds; pausable while it uses a model
-  const bits = [], held = c.claims || [];
+  const bits = [], held = (c.claims || []).filter(x => !unlisted(x.project));
   if (c.uses) bits.push('using a local model');
   if (c.subagents) bits.push(`${c.subagents} subagent${c.subagents === 1 ? '' : 's'}`);
   for (const w of c.workflows || []) if (w.live && w.running) bits.push(`workflow ${w.finished} of ${w.agents}`);
@@ -1445,7 +1451,8 @@ function sessionRow(c) {           // a coding session: its client, project, tit
 }
 
 function peerRows() {              // each peer's claims as its last poll reported them, a row per peer: never mixed with this Mac's
-  return ((S.claims || {}).peers || []).filter(p => p.claims && p.claims.length).map(p => el('tr', {title: p.claims.map(claimTip).join('\n\n')},
+  const peers = ((S.claims || {}).peers || []).map(p => ({...p, claims: (p.claims || []).filter(c => !unlisted(c.project))}));
+  return peers.filter(p => p.claims.length).map(p => el('tr', {title: p.claims.map(claimTip).join('\n\n')},
     el('td', {}, `on ${p.name}`),
     el('td', {}, [...new Set(p.claims.map(c => c.project || '?'))].join(', ')),
     el('td', {}, p.claims.map(c => `${claimWho(c.client || 'a', c)} holds ${claimPlace(c)}`).join(' · ')),
@@ -1453,15 +1460,15 @@ function peerRows() {              // each peer's claims as its last poll report
 }
 
 function renderSessions() {          // the programs using the models with no run (clientRow), the coding sessions (sessionRow), each peer's claims (peerRows)
-  const box = $('sessions'), cs = S.sessions || S.claude || [], busy = u => !!(u.paused || u.answering || u.waiting || u.held || u.blocked || u.direct);
-  const clients = (S.users || []).filter(u => !(u.batch && u.batch.total)).sort((a, b) => busy(b) - busy(a));   // the busy ones first: they are what fits
+  const box = $('sessions'), cs = (S.sessions || S.claude || []).filter(c => !unlisted(c.project)), busy = u => !!(u.paused || u.answering || u.waiting || u.held || u.blocked || u.direct);
+  const clients = (S.users || []).filter(u => !(u.batch && u.batch.total) && !unlisted(u.project)).sort((a, b) => busy(b) - busy(a));   // the busy ones first: they are what fits
   const by = {};
   for (const c of cs) by[c.source || 'Claude Code'] = (by[c.source || 'Claude Code'] || 0) + 1;
   const sources = ['Claude Code', 'OpenCode', ...Object.keys(by).filter(k => k !== 'Claude Code' && k !== 'OpenCode')];
-  const live = ((S.claims || {}).here || []).length, peers = peerRows();
+  const live = ((S.claims || {}).here || []).filter(c => !unlisted(c.project)).length, peers = peerRows();
   $('session-counts').textContent = `${clients.length} program${clients.length === 1 ? '' : 's'} with no run · ` + sources.map(k => `${k}: ${by[k] || 0}`).join(' · ')
-    + ((S.claims || {}).configured ? ` · ${live} claim${live === 1 ? '' : 's'} held` : '') + ' · last 3 h';
-  if (!cs.length && !clients.length && !peers.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No program with no run, and no recent coding session.')); return; }
+    + ((S.claims || {}).configured ? ` · ${live} claim${live === 1 ? '' : 's'} held` : '') + ' · active only';
+  if (!cs.length && !clients.length && !peers.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No program with no run, and no active coding session.')); return; }
   const head = ['client', 'project', 'session / kind', 'now'].map(h => el('th', {}, h));
   const rows = [...clients.map(clientRow), ...cs.filter(c => c.working || c.paused).map(sessionRow), ...peers, ...cs.filter(c => !(c.working || c.paused)).map(sessionRow)];
   keepButtons($('sessions'), () => tableIn(box, head, rows));   // the idle sessions last: the first cut when the card is full
@@ -1469,13 +1476,14 @@ function renderSessions() {          // the programs using the models with no ru
 
 function renderRecent() {
   const box = $('recent');
-  if (!R.length) { box.replaceChildren(el('div', {class: 'empty'}, 'No requests through the gateway yet.')); return; }
+  const lately = R.filter(r => Date.now() / 1000 - r.at < ACTIVE_S && !unlisted(r.project)).slice(0, 40);
+  if (!lately.length) { box.replaceChildren(el('div', {class: 'empty'}, R.length ? 'No request in the last 15 minutes; localmodels log has the day.' : 'No requests through the gateway yet.')); return; }
   const tips = {secs: 'seconds from the request to its last token', queued: 'seconds held in the admission queue before a slot', tokens: 'completion tokens',
     instance: 'the instance that answered: replica N on this Mac (as in Loaded models), or the peer'};
   const head = ['time', 'project', 'kind / step', 'instance', 'secs', 'queued', 'tokens'].map((h, i) => el('th', {class: i >= 4 ? 'num' : '', title: tips[h] || ''}, h));
   const status = r => r.status === 499 ? el('span', {class: 'badge', title: '499: the client closed the connection' + (r.note ? ' · ' + r.note : '')}, '499 closed') : (r.status || 0) >= 400 ? el('span', {class: 'badge warn', title: r.note || ''}, `error ${r.status}`)
     : r.tries > 1 ? el('span', {class: 'badge cycle', title: r.note || ''}, 'resent') : '';
-  const rows = R.map(r => { const peer = / on /.test(r.copy || '') ? String(r.copy).split(' on ')[1] : null, st = status(r);
+  const rows = lately.map(r => { const peer = / on /.test(r.copy || '') ? String(r.copy).split(' on ')[1] : null, st = status(r);
     return el('tr', {},
     el('td', {class: 'num', style: 'text-align:left'}, clockS(r.at)),
     el('td', {title: [r.project, r.session_source, r.title].filter(Boolean).join(' · ')}, el('span', {class: 'dot', style: `background:${color(r.project)}`}), r.project || '?'),
@@ -1543,7 +1551,7 @@ async function tick(name, fn) {                              // one fetch of eac
 }
 const tickNow = () => tick('now', async () => { try { S = await get('/hub/snapshot'); } catch (e) { online(false, e); return; } fresh = Date.now(); online(true); guard('page', renderNow); });
 const tickHistory = () => tick('history', async () => { try { H = await get('/hub/history?minutes=' + RANGE); } catch (e) { if (e.status) report('history', e); return; } guard('charts', renderCharts); });
-const tickRecent = () => tick('recent', async () => { try { R = await get('/hub/recent?n=40'); } catch (e) { if (e.status) report('recent', e); return; } guard('Recent requests', renderRecent); });
+const tickRecent = () => tick('recent', async () => { try { R = await get('/hub/recent?n=' + (S && S.presenting ? 200 : 40)); } catch (e) { if (e.status) report('recent', e); return; } guard('Recent requests', renderRecent); });
 
 $('range').addEventListener('click', ev => {
   const b = ev.target.closest('button'); if (!b) return;

@@ -234,7 +234,8 @@ def opt(a, name, default=None):
 # ---------------------------------------------------------------- reading
 def status():
     from . import batches, claims, dash, names, recycle, runs, sessions
-    d, lm, users, cs = dash.door(), dash.lmstudio(), dash.users(), dash.recent_sessions()
+    d, lm, users = dash.door(), dash.lmstudio(), dash.users()
+    cs = dash.recent_sessions(users=users)
     from . import maint
     mt = maint.view()
     if mt: print('⚠ ' + mt['words'][0].upper() + mt['words'][1:] + ('' if mt.get('off') else ' (localmodels maintenance off when done)' if mt['phase'] == 'on' else ''))
@@ -293,15 +294,20 @@ def status():
         print(f"  {r['project']}: {dash.kind_words(r)} on {', '.join(dash.short(m) for m in r['models']) or '?'} · {state} · {'started' if (r.get('batch') or r.get('job') or {}).get('started') else 'since'} {ago(r['since'])}"
               + (track_words('run', b) if b.get('phases') else (track_words('run', b) if b.get('total') else '') + track_words('phase', r.get('job'))) + (f" · {r['step']}" if r.get('step') and not b.get('total') and not r.get('job') else '') + dash.pause_note(r) + who)
     shown = {(r.get(k) or {}).get('key') for r in users for k in ('paused', 'session_paused')}
-    for p in runs.pauses() + runs.session_pauses():          # a pause whose run is not using the models now still holds its next request
-        if names.pause_key(p) not in shown:
-            print(f"paused: {names.pause_words(p)} · no request of it now ({runs.resume_words(p)})")
+    from . import web
+    listed = {v['key']: v for v in web.screen_pauses()}
+    for p in runs.pauses() + runs.session_pauses():          # pauses with no line above: holding requests, or set lately (all: localmodels pause)
+        v = listed.get(names.pause_key(p))
+        if v and v['key'] not in shown:
+            doing = f"{v['held']} held, {v['finishing']} finishing" if v['held'] or v['finishing'] else 'no request of it now'
+            print(f"paused: {names.view_words(v)} · {doing} ({runs.resume_words(p)})")
     for b in batches.overview():
         print(f"batch: {b['project']} · {b['state']} · {b['done']} of {b['total']} done, {b['failed']} failed" + (f" · {b['reason']}" if b['reason'] else ''))
     for source, group in sessions.by_source(cs).items():
         work = [c for c in group if c['working']]
-        print(f"{source} sessions: {len(work)} active" + (f" ({', '.join(sorted({c['project'] for c in work}))})" if work else '')
-              + f", {len(group) - len(work)} idle in the last 3 hours")
+        idle = len(group) - len(work)
+        print(f"{source} sessions: {len(work)} working" + (f" ({', '.join(sorted({c['project'] for c in work}))})" if work else '')
+              + (f", {idle} idle but active (in the last 15 minutes, paused or holding a claim)" if idle else ''))
     try:
         if claims.settings()[0]:
             held = claims.current()
