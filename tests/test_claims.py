@@ -502,6 +502,99 @@ def main():
         after = looked_up()
     t("a private claim under a session's other ID hides its title too: a desktop record's, an OpenCode child's, with no harness too",
       before == ('Sort the post', 'Tidy the shelf', 'Oil the hinge') and after == (None, None, None), (before, after))
+
+    print('session pauses: by title')
+    record('desk', 'Sweep the steps', APP)
+    record('seen-secret', 'Count the stamps', APP)
+    held, _ = runs.pause_session('claude-1', 'claude-code', '', {'acme'})
+    t('a session pause is named by its title, the command still by ID', names.pause_words(held).startswith('Claude Code session "Fix the rounding", since')
+      and names.pause(held)['title'] == 'Fix the rounding' and runs.resume_words(held) == 'localmodels resume --session claude-1', names.pause_words(held))
+    by_desk, _ = runs.pause_session('local_desk', None, '', {'acme'})
+    t('a pause named by a desktop ID has the title too', names.pause_words(by_desk).startswith('coding session "Sweep the steps", since'), names.pause_words(by_desk))
+    unnamed = [runs.pause_session('both-ways', 'claude-code', '', {'acme'})[0], runs.pause_session('seen-secret', 'claude-code', '', {'secret'})[0]]
+    said = [names.pause_words(r) for r in unnamed]
+    t('no title for a session that claims a private project, or was seen in one', all(names.pause(r)['title'] is None for r in unnamed)
+      and said[0].startswith('Claude Code session both-way, since') and said[1].startswith('Claude Code session seen-sec, since'), said)
+    t('a view made hidden stays hidden in words', names.view_words(names.pause(held, hide=True)).startswith('Claude Code session claude-1, since'))
+    seen = {}
+    for project in ('acme', 'secret'):
+        mark = dict(asks, project=project, state='paused')
+        with quiet_mac([mark]): listed, tools = capture(cli.main, ['pause'])[1], mcp_server.call('status', {})['paused']
+        seen[project] = (listed, ' '.join(tools), web.pauses_view([mark]))
+    t('the pause lists name it, but not while it has a request in a private project: the CLI, the MCP status, the snapshot',
+      all('session "Fix the rounding"' in x for x in seen['acme'][:2]) and not any('Fix the rounding' in str(x) for x in seen['secret'])
+      and next(p for p in seen['acme'][2] if p['key'] == 's:claude-1')['title'] == 'Fix the rounding', seen)
+    def asked(project, session): return dict(pid=me, project=project, session=session, host_session=None, harness='claude-code', state='paused', model='m', since=NOW)
+
+    with quiet_mac([asked('secret', 'desk')]): shown = names.pause(by_desk)
+    t("a private request under either of a session's IDs hides its pause's title", shown['title'] is None, shown)
+    planted = dict(held, scope='session', client='Nobody', title='Planted words')     # a record may carry any key
+    project_wide = dict(project='acme', run=None, at=NOW, scope='session', title='Planted words')
+    t("a record with a screen view's keys is put in words from its own fields",
+      names.pause_words(planted).startswith('Claude Code session "Fix the rounding", since')
+      and names.pause_words(planted, hide=True).startswith('Claude Code session claude-1, since')
+      and names.pause_words(project_wide).startswith('acme (every request), since'), (names.pause_words(planted), names.pause_words(project_wide)))
+    record('odd-one', 'Oil the gate', APP)
+    newer = dict(held, session='odd-one', harness='a-newer-harness')
+    bare = names.pause(newer)['title']
+    added['odd'] = dict(harness='claude-code', session='odd-one', repo=SECRET, top=SECRET)
+    put('odd', dict(added['odd'], pid=dead.pid), age=100)
+    t('a harness this hub does not know hides no less', bare == 'Oil the gate' and names.pause(newer)['title'] is None, (bare, names.pause(newer)['title']))
+    row = dict(id='seen-secret', host=None, source='Claude Code', project='acme', title='Count the stamps')
+    hidden_row = names.session(row)['title']
+    runs.resume_session('seen-secret')
+    t('a session whose pause saw it in a private project has no title on its row either',
+      (hidden_row, names.session(row)['title']) == ('a Claude Code session', 'Count the stamps'), (hidden_row, names.session(row)['title']))
+    with quiet_mac([]), patch.object(runs, 'pauses', return_value=[dict(project='acme', run=None, at=NOW, why='', session=[])]):
+        listed = mcp_server.call('status', {}).get('paused') or []
+    t('a project pause with a stray field is still listed', any('(every request)' in x for x in listed), listed)
+    with patch.object(sessions, '_opencode_uri', return_value=pathlib.Path(db).as_uri() + '?mode=ro'):
+        unencodable = names.pause_words(dict(session='ses_0\ud800', harness='opencode', at=NOW))
+    t('an ID SQLite cannot encode is put in words, not raised', unencodable.startswith('OpenCode session ses_0'), ascii(unencodable))
+    with patch.object(claims, 'session_title', wraps=claims.session_title) as titled_for:
+        held_rows = web.pauses_view([asked('acme', 'claude-1')] * 6)
+    t('held requests are counted without a title lookup each', titled_for.call_count <= len(held_rows)
+      and next(p for p in held_rows if p['key'] == 's:claude-1')['held'] == 6, (titled_for.call_count, held_rows))
+    for sid in ('claude-1', 'local_desk', 'both-ways'): runs.resume_session(sid)
+
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.executemany('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)', [('oc-third', None, 'p', APP, 'Patch the roof'), ('oc-third-child', 'oc-third', 'p', APP, 'a subagent')])
+        con.commit()
+    with patch.object(sessions, '_opencode_uri', return_value=pathlib.Path(db).as_uri() + '?mode=ro'):
+        runs.pause_session('oc-third-child', 'opencode', '', {'secret'})
+        while_paused = sessions.title_of('oc-third', harness='opencode')
+        runs.resume_session('oc-third-child')
+        t("a pause that saw an OpenCode child in a private project hides its root's title too",
+          (while_paused, sessions.title_of('oc-third', harness='opencode')) == (None, 'Patch the roof'), while_paused)
+        added['under'] = dict(harness='opencode', session='oc-third-child', repo=SECRET, top=SECRET)
+        put('under', dict(added['under'], pid=me), age=1)
+        claims.current(fresh=True)
+        root, _ = runs.pause_session('oc-third', 'opencode', 'a plan', {'acme'})
+        t("a child's live private claim hides the reason its root is paused for", names.pause(root)['why'] is None, names.pause(root))
+        runs.resume_session('oc-third')
+    runs._session_write([dict(session='claude-1', harness='claude-code', why='a plan', at=NOW, project='acme')])
+    stray = runs.session_paused('claude-1')
+    with quiet_mac([asked('secret', 'claude-1')]): shown = names.pause(stray)
+    t('a session pause with a stray project field is still a session pause, its reason hidden beside a private request',
+      'project' not in stray and shown['scope'] == 'session' and shown['why'] is None, (stray, shown))
+    runs.resume_session('claude-1')
+    record('both-ids', 'Mend the net', APP)
+    added['both-ids'] = dict(harness='claude-code', session='both-ids', repo=SECRET, top=SECRET)
+    put('both-ids', dict(added['both-ids'], pid=me), age=1)
+    claims.current(fresh=True)
+    facts = dash.session_facts('local_both-ids')
+    t('what a pause records covers every ID the session goes by', facts[0] == 'claude-code' and 'secret' in facts[1], facts)
+    added['odd-path'] = dict(harness='codex', session='odd-path', repo='/tmp/\ud800', top='/tmp/\ud800')
+    put('odd-path', dict(added['odd-path'], pid=me), age=1)
+    try: listed = claims.load()
+    except ValueError as e: listed = e
+    t('a claim whose path cannot be encoded breaks no lookup', isinstance(listed, list), ascii(listed)[:200])
+    with open(runs.SESSION_PAUSES, 'w') as f: f.write('{"v": 1, "paused": [{"session": "x", "extra": ' + '[' * 200000 + ']' * 200000 + '}]}')
+    try: found = claims.private_session('claude-code', 'claude-1')
+    except RecursionError as e: found = e
+    t('a pause file nested too deep to read breaks no title lookup', isinstance(found, bool), type(found).__name__)
+    os.remove(runs.SESSION_PAUSES)
+
     for name in added: os.remove(os.path.join(FOLDER, name + '.json'))
     claims.current(fresh=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())

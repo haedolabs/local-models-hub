@@ -360,7 +360,7 @@ def users(shown=True):
         folder = whois.identity(r['pid']).get('folder') if isinstance(r['pid'], int) and r['pid'] > 0 else None
         r['claim'], r['claim_match'] = claims.match(r['harness'], r['session'], folder, held) if held and not link else (None, None)
         sp = runs.session_paused(r['session'], r['host_session'])
-        r['session_paused'] = names.pause(sp, hide=names.private(r['project'])) if sp else None
+        r['session_paused'] = names.pause(sp, hide=names.private(r['project']), quiet=()) if sp else None   # this row's own project decides
         out.append(r)
     models = lmstudio()['models']
     busy = [m['id'] for m in models if m['state'] in ('GENERATING', 'PROCESSING')]
@@ -436,9 +436,11 @@ def recent_sessions(hours=3, users=None):
     """The coding sessions of the last hours (sessions.recent), each with its live claims and its session pause, and a row
     for each session that holds a claim without being listed (claims.attach)."""
     raw = claims.attach(every(('sessions', hours), 3, lambda: sessions.recent(hours)))
+    quiet = None
     for c in raw:
         sp = runs.session_paused(c['id'], c.get('host'))
-        c['paused'] = names.pause(sp, hide=names.private(c.get('project') or '?')) if sp else None
+        if sp and quiet is None: quiet = names.private_sessions(llmshare.inflight())     # read once for every paused row
+        c['paused'] = names.pause(sp, hide=names.private(c.get('project') or '?'), quiet=quiet) if sp else None
     cs = [names.session(c) for c in raw]
     if users is not None:
         using = {u[k] for u in users for k in ('session', 'host_session', 'session_root') if u.get(k)}
@@ -452,16 +454,18 @@ def session_facts(session):
     session in the program's own environment (its harness known): an X-Session tag, or a front's word over the link, could
     name any session."""
     harness, projects = None, set()
-    for c in claims.of_session(session):
+    ids = sessions.aliases(session)                             # the desktop app's ID and Claude Code's name one session
+    for c in claims.current():
+        if not (isinstance(c['session'], str) and ids & sessions.aliases(c['session'])): continue
         harness = harness or (c['harness'] if c['harness'] in llmshare.HARNESS_NAMES else None)
         if c.get('project'): projects.add(c['project'])
     for r in users(shown=False):
         if not r.get('harness') or (isinstance(r.get('pid'), tuple) and r['pid'][0] == 'link'): continue
-        if session in (r.get('session'), r.get('host_session')):
+        if ids & {r.get('session'), r.get('host_session')}:
             harness = harness or r.get('harness')
             if r.get('project') and r['project'] != '?': projects.add(r['project'])
     for c in every(('sessions', 3), 3, lambda: sessions.recent(3)):
-        if session in (c.get('id'), c.get('host')):
+        if ids & {c.get('id'), c.get('host')}:
             harness = harness or {'Claude Code': 'claude-code', 'OpenCode': 'opencode'}.get(c.get('source') or 'Claude Code')
             if c.get('project'): projects.add(c['project'])
     return harness, projects

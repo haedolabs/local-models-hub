@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import _sandbox  # noqa: E402  (first: the state folder, port, LM Studio and lms point into a temporary folder)
 from _sandbox import until
-from localmodels import admission, crashes, gateway, llmshare, recycle
+from localmodels import admission, crashes, gateway, llmshare, recycle, sessions
 
 F, F2 = 'test/family', 'test/family:2'
 ok = []
@@ -898,6 +898,18 @@ def run(box, transport_only=False):
           code == 200 and got.get('code') == 200 and not runs.session_paused(sid) and rows_logged()[0].get('paused', 0) > 0, (code, body, got.get('code')))
         code, body = hub_call('/hub/resume', {'session': sid})
         t('resuming a session not paused: 200 with a note', code == 200 and body.get('note') and not body.get('resumed'), body)
+        named = 'session-0199c3a1-named'                        # a session whose desktop record holds a title
+        os.makedirs(os.path.join(sessions.DESKTOP, 'a', 'o'), exist_ok=True)
+        with open(os.path.join(sessions.DESKTOP, 'a', 'o', f'local_{named}.json'), 'w') as f:
+            json.dump(dict(sessionId='local_' + named, cliSessionId=named, title='Sweep the steps', cwd=os.path.join(_sandbox.BOX, 'Projects', 'acme')), f)
+        sessions._index['at'] = 0.0
+        code, body = hub_call('/hub/pause', {'session': named})
+        t('a pause of a titled session is answered with its title', code == 200 and (body.get('words') or '').startswith('coding session "Sweep the steps", since'), (code, body))
+        plan()
+        code2, err = ask_error('named-held', {'X-Session': named, 'X-Timeout': '4'})
+        t('its 503 names it by title, and the command that resumes it by ID',
+          code2 == 503 and 'coding session "Sweep the steps"' in err and f'localmodels resume --session {named}' in err, (code2, err))
+        hub_call('/hub/resume', {'session': named})
 
         print('the door: switched off (POST /hub/off) and on again (POST /hub/on)')
         maint.OFF = os.path.join(box, 'off.json')

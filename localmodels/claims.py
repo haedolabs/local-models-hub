@@ -69,7 +69,8 @@ def _num(v):
 
 def _path(v):
     v = _text(v, 1024)
-    return os.path.realpath(v) if v and v.startswith('/') else None
+    try: return os.path.realpath(v) if v and v.startswith('/') else None
+    except ValueError: return None                          # a path this Mac cannot encode
 
 
 def repo_name(repo):
@@ -230,22 +231,35 @@ def attach(rows, claims=None, now=None):
     return sorted(out, key=lambda s: -s['last'])
 
 
+def _known(harness):
+    return isinstance(harness, str) and harness in llmshare.HARNESS_NAMES
+
+
 def _private(claims, harness, *ids):
     """Whether one of these claims puts a session known by one of these IDs in a private project: its title is free text,
-    so it then stays hidden. A harness left out on either side counts as the same."""
+    so it then stays hidden. No harness, or one this hub does not know, on either side counts as the same."""
     ids = {i for i in ids if i}
     return any(names.private(c['project'] or '?') for c in claims
-               if c['session'] in ids and (c['harness'] == harness or not c['harness'] or not harness))
+               if c['session'] in ids and (c['harness'] == harness or not _known(c['harness']) or not _known(harness)))
 
 
 def private_session(harness, *ids):
-    """_private over the claim files of this Mac, live or not: whether this session's title shows on no screen. A claim
-    under an OpenCode child session counts for its root too."""
-    from . import sessions
+    """Whether this session's title shows on no screen: a claim file of this Mac, live or not, or a session pause in force
+    puts it in a private project. A claim under an OpenCode child session counts for its root too."""
+    from . import runs, sessions
+    paused = [r['session'] for r in runs.session_pauses() if r.get('projects_more') or any(names.private(p) for p in r.get('projects') or [])]
+    if any(sessions.aliases(s).intersection(ids) for s in paused): return True
     on_file = load()
     roots = [dict(c, session=sessions.root_of(c['session'])) for c in on_file
-             if c['harness'] in (None, '', 'opencode') and c['session'] and names.private(c['project'] or '?')]
+             if (c['harness'] == 'opencode' or not _known(c['harness'])) and c['session'] and names.private(c['project'] or '?')]
     return _private(on_file + roots, harness, *ids)
+
+
+def session_title(harness, session):
+    """A coding session's title as one line, where the hub knows it and may show it (sessions.title_of), else None.
+    session: the harness's ID, or a Claude Code session's desktop ID (a session pause can name either)."""
+    from . import sessions
+    return _text(sessions.title_of(session, session, harness=harness), 200)
 
 
 def titled(records):
@@ -254,22 +268,19 @@ def titled(records):
     to the claim file of that session) and on each holder of a refusal. title_of leaves out the title of a session in a
     private project, by its folder or by a claim on file; names.claim hides the rest beside a private project and in
     screenshot mode."""
-    from . import sessions
     if not records: return []
     on_file = load()
-
-    def title(harness, session): return _text(sessions.title_of(session, harness=harness), 200)
 
     def taker(by):
         name, _, start = (by or '').partition(' session ')
         found = {(c['harness'], c['session']) for c in on_file if start and c['client'] == name and (c['session'] or '').startswith(start)}
-        return title(*found.pop()) if len(found) == 1 else None
+        return session_title(*found.pop()) if len(found) == 1 else None
 
     out = []
     for r in records:
-        d = dict(r, title=title(r.get('harness'), r.get('session')))
+        d = dict(r, title=session_title(r.get('harness'), r.get('session')))
         if d.get('superseded'): d['superseded'] = dict(d['superseded'], title=taker(d['superseded'].get('by')))
-        if d.get('held_by'): d['held_by'] = [dict(h, title=title(h.get('harness'), h.get('session'))) for h in d['held_by']]
+        if d.get('held_by'): d['held_by'] = [dict(h, title=session_title(h.get('harness'), h.get('session'))) for h in d['held_by']]
         out.append(d)
     return out
 
@@ -279,7 +290,7 @@ def _ago(seconds):
     return 'just now' if m < 1 else f'{m} min ago' if m < 90 else f'{m // 60} h ago'
 
 
-def _named(name, session, title):
+def named(name, session, title):
     """'Claude Code session "Fix the rounding"'; by the start of its ID where no title is known or shown."""
     return f'{name} session "{title}"' if title else f"{name} session {(session or '')[:8]}"
 
@@ -297,10 +308,10 @@ def words(c, now=None, session=True, verb='holds'):
     main, since 19:31, active 2 min ago; task: ...', with a session's title in place of its ID where the screen has one
     (titled). session=False leaves out who holds it (a session's own row); verb 'held' for a claim no longer live."""
     now = now or time.time()
-    who = _named(c.get('client') or client(c.get('harness')), c.get('session'), c.get('title')) + (f" ({c['model']})" if c.get('model') else '')
+    who = named(c.get('client') or client(c.get('harness')), c.get('session'), c.get('title')) + (f" ({c['model']})" if c.get('model') else '')
     since = time.strftime('%H:%M', time.localtime(c['since'])) if c.get('since') else '?'
     sup = c.get('superseded')
-    by = (_named(sup['by'].partition(' session ')[0], None, sup['title']) if sup.get('title') and sup.get('by') else sup.get('by')) if sup else None
+    by = (named(sup['by'].partition(' session ')[0], None, sup['title']) if sup.get('title') and sup.get('by') else sup.get('by')) if sup else None
     return ((f'{who} {verb} ' if session else f'{verb} ') + place(c) + f", since {since}, active {_ago(now - (c.get('last') or now))}"
             + (f"; task: {c['task']}" if c.get('task') else '')
             + (f"; taken over by {by or 'another session'}" + (f" ({sup['reason']})" if sup.get('reason') else '') if sup else ''))
@@ -371,8 +382,8 @@ def refusals(within=REFUSALS_WITHIN, now=None):
 def refusal_words(r):
     """'19:42 Codex session 0199c3a1 refused in haedolabs/local-models (main checkout): held by Claude Code session
     "Fix the rounding"': each session by its title where the screen has one (titled), else the start of its ID."""
-    held = ', '.join(_named(h['client'], h.get('session'), h.get('title')) for h in r.get('held_by') or [])
-    return (f"{time.strftime('%H:%M', time.localtime(r['at']))} {_named(r.get('client'), r.get('session'), r.get('title'))} refused in {place(r)}"
+    held = ', '.join(named(h['client'], h.get('session'), h.get('title')) for h in r.get('held_by') or [])
+    return (f"{time.strftime('%H:%M', time.localtime(r['at']))} {named(r.get('client'), r.get('session'), r.get('title'))} refused in {place(r)}"
             + (f": held by {held}" if held else '') + (f" ({r['why']})" if r.get('why') else ''))
 
 

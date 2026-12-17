@@ -271,7 +271,7 @@ def session_pauses():
     if m != _session_cache['mtime']:
         try:
             with open(SESSION_PAUSES) as f: d = json.load(f)
-        except (OSError, ValueError): d = None
+        except (OSError, ValueError, RecursionError): d = None
         recs = d.get('paused') if isinstance(d, dict) and isinstance(d.get('paused'), list) else []
         _session_cache.update(mtime=m, recs=[_session_rec(r) for r in recs if isinstance(r, dict) and isinstance(r.get('session'), str) and r['session']])
     return list(_session_cache['recs'])
@@ -281,7 +281,7 @@ def _session_rec(r):
     """A session pause as read back (another version of the hub may have written it), its optional fields checked: an odd
     harness is dropped, an odd reason or time cleared, and an odd project list replaced by the mark that keeps the reason
     hidden (projects_more)."""
-    out = dict(r)
+    out = {k: v for k, v in r.items() if k not in ('project', 'run', 'run_id')}     # a session pause names none
     if not isinstance(out.get('harness'), str) or not out['harness']: out.pop('harness', None)
     if not isinstance(out.get('why'), str): out['why'] = ''
     at = out.get('at')

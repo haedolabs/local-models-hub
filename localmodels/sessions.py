@@ -118,7 +118,7 @@ def _opencode_read(uri, query, params):
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
             return db.execute(query, params).fetchall()
-    except sqlite3.Error: return []                        # optional source: absent, locked, or an unsupported schema
+    except (sqlite3.Error, ValueError): return []          # optional source: absent, locked, an unsupported schema, or an ID it cannot encode
 
 
 def _opencode_recent(since):
@@ -158,6 +158,15 @@ def root_of(session):
     records don't know it)."""
     row = _opencode_root(_opencode_uri(), session, int(time.monotonic() // 3))
     return row[0] if row else session
+
+
+def aliases(session):
+    """Every ID a coding session goes by, from one of them: the desktop app's record holds Claude Code's and its own, and
+    an OpenCode child session counts with its root."""
+    by_cli, by_host = desktop()
+    d = by_cli.get(session) or by_host.get(session)
+    if not d: return {session, root_of(session)}
+    return {i for i in (session, d.get('id'), d.get('host')) if i}
 
 
 def recent(hours=3.0):

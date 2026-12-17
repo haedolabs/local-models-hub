@@ -140,11 +140,11 @@ def pauses_view(marks=None):
                   and (not p.get('run_id') or f.get('run_id') == p['run_id'])), None)
         p = p or next((x for x in ss if x['session'] in (f.get('session'), f.get('host_session'))), None)
         if not p: continue
-        k = names.pause(p)['key']
+        k = names.pause_key(p)
         if f.get('state') == 'paused': held[k] += 1
         elif f.get('state') == 'answering': finishing[k] += 1
     quiet = names.private_sessions(marks)
-    return [dict(p, held=held[p['key']], finishing=finishing[p['key']]) for p in (names.pause(x, hide=x.get('session') in quiet) for x in ps + ss)]
+    return [dict(p, held=held[p['key']], finishing=finishing[p['key']]) for p in (names.pause(x, quiet=quiet) for x in ps + ss)]
 
 
 def _embeddings(rows):

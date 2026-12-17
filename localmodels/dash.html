@@ -1373,7 +1373,7 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   const idle = (S.paused || []).filter(p => !keys.has(p.key));      // paused, with no request of it now: resumed from here all the same
   if (subs.length || idle.length) out.push(el('div', {class: 'others'},
     ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
-      ...(p.scope === 'session' ? [el('b', {}, `${p.client || 'a coding'} session ${p.session.slice(0, 8)}`), ' · every request it sends']
+      ...(p.scope === 'session' ? [el('b', {}, claimWho(p.client || 'a coding', p)), ' · every request it sends']
         : [el('b', {}, p.project), p.scope === 'run' ? ` · ${p.run || '(unnamed run)'}` : ' · every request']), ` · since ${clock(p.at)}`,
       p.held || p.finishing ? ` · ${p.held || 0} held, ${p.finishing || 0} finishing` : ' · no request of it now')),
     ...subs.filter(b => !b.run_id || !visible.has(b.run_id)).map(b =>

@@ -1309,7 +1309,10 @@ class Door(http.server.BaseHTTPRequestHandler):
             paused += e.args[1]
             waited = max(0.0, time.time() - t0 - held - paused)
             note = runs.PAUSED
-            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {runs.pause_words(e.args[0])} ({runs.resume_words(e.args[0])}); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
+            pause_rec = e.args[0]
+            one_session = pause_rec.get('session') and not pause_rec.get('project')     # a session is named by its title
+            pause_text = names.pause_words(pause_rec, hide=names.private(project), quiet=()) if one_session else runs.pause_words(pause_rec)
+            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {pause_text} ({runs.resume_words(pause_rec)}); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
                                  retry_after=runs.PAUSE_RETRY)
         except NoPeer:
             waited = max(0.0, time.time() - t0 - held - paused)
@@ -1674,7 +1677,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     view = {p['key']: p for p in web.pauses_view()}
                     def listed(g):
                         p = runs.paused_for(g['project'], g['name'] if g.get('kind') == 'run' else None)   # a phase read from step words: its project's only
-                        return dict(names.run(g), paused=view.get(names.pause(p)['key']) if p else None)
+                        return dict(names.run(g), paused=view.get(names.pause_key(p)) if p else None)
                     return self._send(200, dict(runs=[listed(g) for g in sorted(dash.live_runs().values(), key=lambda g: -g['started'])], paused=list(view.values())))
                 try: j = json.loads(self._body() or b'{}')
                 except ValueError: j = None

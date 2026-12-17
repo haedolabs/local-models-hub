@@ -155,7 +155,9 @@ def status():
         from . import errors; errors.record('mcp status: stalled instances', e, source='mcp')
     from . import claims, names, runs
     ps = runs.pauses() + runs.session_pauses()
-    if ps: out['paused'] = [f"{names.pause_words(p)}: its requests wait at the gateway until resumed ({runs.resume_words(p)}); the hub's agents wait it out" for p in ps]
+    if ps:
+        quiet = names.private_sessions(llmshare.inflight())
+        out['paused'] = [f"{names.pause_words(p, quiet=quiet)}: its requests wait at the gateway until resumed ({runs.resume_words(p)}); the hub's agents wait it out" for p in ps]
     try:
         if claims.settings()[0]: out['claims'] = f"{len(claims.current())} live (the claims tool lists them)"
     except Exception as e:
@@ -183,7 +185,7 @@ def status():
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,
                                      claim=claims.words(r['claim'], session=r.get('claim_match') != 'session') if r.get('claim') else None,
-                                     session_paused=names.pause_words(r['session_paused']) if r.get('session_paused') else None,
+                                     session_paused=names.view_words(r['session_paused']) if r.get('session_paused') else None,
                                      step=r.get('step'), progress=f"{b['done']} of {b['total']}" if b.get('total') else None,
                                      batch_done_about=time.strftime('%H:%M', time.localtime(b['finish'])) if b.get('finish') else None,
                                      job=(f"{(r.get('job') or {}).get('name')}: {r['job']['done']} of {r['job']['total']}" if (r.get('job') or {}).get('total') else None)))

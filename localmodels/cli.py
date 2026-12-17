@@ -294,7 +294,7 @@ def status():
               + (track_words('run', b) if b.get('phases') else (track_words('run', b) if b.get('total') else '') + track_words('phase', r.get('job'))) + (f" · {r['step']}" if r.get('step') and not b.get('total') and not r.get('job') else '') + dash.pause_note(r) + who)
     shown = {(r.get(k) or {}).get('key') for r in users for k in ('paused', 'session_paused')}
     for p in runs.pauses() + runs.session_pauses():          # a pause whose run is not using the models now still holds its next request
-        if names.pause(p)['key'] not in shown:
+        if names.pause_key(p) not in shown:
             print(f"paused: {names.pause_words(p)} · no request of it now ({runs.resume_words(p)})")
     for b in batches.overview():
         print(f"batch: {b['project']} · {b['state']} · {b['done']} of {b['total']} done, {b['failed']} failed" + (f" · {b['reason']}" if b['reason'] else ''))
@@ -1522,8 +1522,8 @@ def pause_cmd(verb, a):
         if not ps: print('nothing is paused'); return 0
         quiet = names.private_sessions(llmshare.inflight())
         for p in ps:
-            why = names.pause(p, hide=p.get('session') in quiet)['why']
-            print(f"paused: {names.pause_words(p)}" + (f" ({why})" if why else '') + f" · {runs.resume_words(p)}")
+            shown = names.pause(p, quiet=quiet)
+            print(f"paused: {names.view_words(shown)}" + (f" ({shown['why']})" if shown['why'] else '') + f" · {runs.resume_words(p)}")
         return 0
     if len(words) > 2: print(f'localmodels {verb} <project> [<run>]: a run name with spaces goes in quotes'); return 2
     project, run = words[0], words[1] if len(words) > 1 else None

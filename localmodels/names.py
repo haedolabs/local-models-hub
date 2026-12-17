@@ -114,10 +114,11 @@ def private(raw):
 
 
 def private_sessions(marks):
-    """The session IDs with a request now (llmshare.inflight marks) in a private project: a session pause drawn beside them
-    keeps its reason hidden (pause(hide=))."""
-    return {s for f in marks if isinstance(f, dict) and private(f.get('project') or '?')
-            for s in (f.get('session'), f.get('host_session')) if isinstance(s, str) and s}
+    """The session IDs with a request now (llmshare.inflight marks) in a private project, under every ID each session goes
+    by: a session pause shown beside them keeps its reason and title hidden."""
+    from . import sessions
+    return {i for f in marks if isinstance(f, dict) and private(f.get('project') or '?')
+            for s in (f.get('session'), f.get('host_session')) if isinstance(s, str) and s for i in sessions.aliases(s)}
 
 
 def label(raw_project, as_seen):
@@ -215,31 +216,48 @@ def phases(raw_project, ps):
     return [dict(p, name=label(raw_project, p.get('name'))) for p in ps if isinstance(p, dict)]
 
 
-def pause(rec, hide=False):
-    """A pause (runs.pause, runs.pause_session) for a screen: the project and run as shown, or the session, when, why, and
-    the key that resumes it ('s:' and the session ID for a session). hide: shown beside something of a private project,
-    so its reason stays hidden too."""
+def pause_key(rec):
+    """The key that resumes a pause: 's:' and the session ID for a session, else its run ID or an opaque name."""
     from . import runs
+    if rec.get('session') and not rec.get('project'): return 's:' + rec['session']
+    return rec.get('run_id') or runs.pause_key(rec.get('project') or '?', rec.get('run'))
+
+
+def pause(rec, hide=False, quiet=None):
+    """A pause record (runs.pause, runs.pause_session) for a screen: the project and run as shown, or the session with its
+    title where known, when, why, and the key that resumes it. hide: shown beside something of a private project, so its
+    reason and title stay hidden too. quiet: private_sessions() of the requests now, for a caller that has them."""
     if rec.get('session') and not rec.get('project'):
-        from . import claims
+        from . import claims, sessions
         h = rec.get('harness') if isinstance(rec.get('harness'), str) else None
         ps = rec.get('projects')
         odd = ps is not None and not (isinstance(ps, list) and all(isinstance(p, str) for p in ps))
-        seen = ([] if odd else list(ps or [])) + [c.get('project') or '?' for c in claims.of_session(rec['session'])]   # at the pause, and its claims since
-        hide = hide or presenting() or odd or rec.get('projects_more') or any(private(p) for p in seen)
-        return dict(key='s:' + rec['session'], run_id=None, project=None, run=None, scope='session', session=rec['session'], harness=h,
-                    client=llmshare.HARNESS_NAMES.get(h) or ('shell' if h == 'shell' else None), at=rec.get('at'), why=None if hide else rec.get('why') or None)
+        ids = sessions.aliases(rec['session'])
+        mine = [c for c in claims.current() if isinstance(c['session'], str) and ids & sessions.aliases(c['session'])]   # an OpenCode child's too
+        seen = ([] if odd else list(ps or [])) + [c.get('project') or '?' for c in mine]                                   # at the pause, and its claims since
+        hide = (hide or presenting() or odd or rec.get('projects_more') or any(private(p) for p in seen)
+                or ids.intersection(private_sessions(llmshare.inflight()) if quiet is None else quiet))
+        return dict(key=pause_key(rec), run_id=None, project=None, run=None, scope='session', session=rec['session'], harness=h,
+                    client=llmshare.HARNESS_NAMES.get(h) or ('shell' if h == 'shell' else None), at=rec.get('at'), why=None if hide else rec.get('why') or None,
+                    title=None if hide else claims.session_title(h, rec['session']))
     raw = rec.get('project') or '?'
-    return dict(key=rec.get('run_id') or runs.pause_key(raw, rec.get('run')), run_id=rec.get('run_id'), project=project(raw), run=label(raw, rec.get('run')) if rec.get('run') else None,
+    return dict(key=pause_key(rec), run_id=rec.get('run_id'), project=project(raw), run=label(raw, rec.get('run')) if rec.get('run') else None,
                 scope='run' if rec.get('run') else 'project', at=rec.get('at'), why=None if hide or private(raw) or presenting() else rec.get('why') or None)
 
 
-def pause_words(rec):
-    """runs.pause_words with the names as every screen shows them."""
+def pause_words(rec, hide=False, quiet=None):
+    """runs.pause_words with the names as every screen shows them, a session by its title where known. rec: a pause record;
+    hide, quiet: as for pause()."""
+    return view_words(pause(rec, hide, quiet))
+
+
+def view_words(p):
+    """pause_words() of a view pause() made."""
     import time
-    p = pause(rec)
     since = f", since {time.strftime('%H:%M', time.localtime(p['at'] or 0))}"
-    if p['scope'] == 'session': return f"{p['client'] or 'coding'} session {p['session'][:8]}{since}"
+    if p['scope'] == 'session':
+        from . import claims
+        return claims.named(p['client'] or 'coding', p['session'], p.get('title')) + since
     return f"{p['project']}{' · ' + p['run'] if p['run'] else ' (every request)'}{since}"
 
 
