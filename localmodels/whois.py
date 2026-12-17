@@ -1,12 +1,14 @@
 """whois - which project, coding session, and program is behind a connection to the hub or to LM Studio.
 
 Nobody has to report: the hub looks at the program on the other end of each connection. Its folder names the project
-(the first folder under ~/Documents, ~/Projects or ~/Developer, or the folder itself), and a tool started by a coding
-harness (Claude Code, Codex, OpenCode, Kimi, Antigravity) inherits its session ID (llmshare.me). Reads only process
-facts (folder, program name, the harness and its session ids), never what a program sends. macOS has the calls for all
-of it; elsewhere the hub still runs, naming programs only by what they say in their headers.
+(the first folder under ~/Documents, ~/Projects or ~/Developer, or the folder itself; in a linked Git worktree, the
+main checkout's), and a tool started by a coding harness (Claude Code, Codex, OpenCode, Kimi, Antigravity) inherits its
+session ID (llmshare.me). Reads only process facts (folder, program name, the harness and its session ids) and, to find
+a worktree's main checkout, Git's own small files (.git, commondir, config); never what a program sends. macOS has the
+calls for all of it; elsewhere the hub still runs, naming programs only by what they say in their headers.
 """
-import ctypes, os, re, subprocess, threading, time
+import ctypes, os, re, stat, subprocess, threading, time
+from functools import lru_cache
 from . import llmshare
 
 HOME = os.path.expanduser('~')
@@ -24,6 +26,8 @@ try:
     _proc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
 except (OSError, AttributeError): _proc = None
 _cache, KEEP = {}, 600                                   # pid -> (when, identity); kept 10 minutes
+LOOKUP = 60                                              # seconds a folder's main checkout is remembered
+STOP_AT = {'/', HOME, os.path.realpath(HOME)}            # no worktree is looked for here or above
 _conns = {'at': 0.0, 'port': None, 'rows': [], 'lock': threading.Lock()}
 
 
@@ -76,9 +80,73 @@ def cwd_of(pid):
     except (OSError, subprocess.SubprocessError): return None
 
 
+def _read(path):
+    """The start of a small Git file, or ''. Only a regular file is read, and opening a pipe or a device never waits."""
+    try: fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError: return ''
+    try: return os.fsdecode(os.read(fd, 65536)) if stat.S_ISREG(os.fstat(fd).st_mode) else ''
+    finally: os.close(fd)
+
+
+def _pointed(folder):
+    """The Git directory that the folder's .git file names, or None."""
+    text = _read(os.path.join(folder, '.git'))
+    return os.path.join(folder, text[8:].rstrip('\r\n')) if text.startswith('gitdir: ') else None
+
+
+def _core(config):
+    """The [core] settings in a Git config file, each value unquoted and without any comment."""
+    found, core = {}, False
+    for line in config.splitlines():
+        line = line.strip()
+        if line.startswith('['): core = line.lower().startswith('[core]')
+        elif core and '=' in line:
+            key, rest = line.split('=', 1)
+            value, quoted, held = '', False, 0            # held: up to here a space is part of the value
+            for part in re.findall(r'\\.|["#;]|[^\\"#;]+', rest.lstrip()):
+                if part == '"': quoted = not quoted
+                elif part in ('#', ';') and not quoted: break
+                else: value += part[1:] if part.startswith('\\') else part
+                if quoted: held = len(value)
+            found[key.strip().lower()] = value[:held] + value[held:].rstrip()
+    return found
+
+
+def _linked_main(top):
+    """The main checkout of the linked worktree whose top folder is `top`, from its .git file and commondir; None when
+    `top` is not one (a main checkout, a submodule, a separate Git directory)."""
+    gitdir = _pointed(top)
+    if not gitdir: return None
+    common = _read(os.path.join(gitdir, 'commondir')).rstrip('\r\n')
+    if not common: return None                            # only a linked worktree's Git directory has one
+    common = os.path.realpath(os.path.join(gitdir, common))
+    if os.path.basename(common) == '.git': return os.path.dirname(common)
+    core = _core(_read(os.path.join(common, 'config')))   # a submodule's worktree, or a bare repository's
+    if core.get('worktree'): return os.path.realpath(os.path.join(common, core['worktree']))
+    if core.get('bare', '').lower() != 'true': return None     # a separate Git directory: no record of its checkout
+    holder = os.path.dirname(common)                      # a folder whose .git file names the repository is its own
+    named = _pointed(holder)
+    return holder if named and os.path.realpath(named) == common else common
+
+
+@lru_cache(maxsize=1024)
+def _main_checkout(path, tick):
+    """The main checkout of the linked worktree that holds `path` (the nearest one, past any repository or submodule
+    inside it), or None. The time tick bounds how long an answer is kept."""
+    while path not in STOP_AT:
+        try: main = _linked_main(path)
+        except (OSError, ValueError): main = None         # unreadable or garbled: not a worktree
+        if main: return main
+        up = os.path.dirname(path)
+        if up == path: break                              # a root under another spelling ('//' is its own parent)
+        path = up
+    return None
+
+
 def project_of(path):
-    """A folder's project name, from the path alone: the first folder under ~/Documents (or ~/Projects, ...), never a
-    worktree's own name; otherwise the folder's own name."""
+    """A folder's project name: the first folder under ~/Documents (or ~/Projects, ...), or the folder's own name. A
+    folder in a linked Git worktree, wherever the worktree is, has its main checkout's name, never the worktree's."""
+    if path and os.path.isabs(path): path = _main_checkout(path, int(time.monotonic() // LOOKUP)) or path
     if not path or path in ('/', HOME): return None
     path = re.split(r'/\.claude/worktrees/|/\.worktrees/', path)[0]
     for r in ROOTS:

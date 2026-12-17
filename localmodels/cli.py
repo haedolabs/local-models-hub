@@ -167,7 +167,7 @@ _HOME_SHOWN = '~' + HOME[len(os.path.expanduser('~')):] if HOME.startswith(os.pa
 SIGNPOST = (f"Local models on this Mac (LM Studio) are shared through the local-models hub: its rules live in {_HOME_SHOWN}/GUIDE.md "
             f"(or the local-models tools' guide). Send requests to {llmshare.HUB}/v1, never directly to LM Studio's port 1234. "
             "<!-- local-models hub signpost -->")
-TESTS = ('test_crashes.py', 'test_rules.py', 'test_claims.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py',
+TESTS = ('test_crashes.py', 'test_rules.py', 'test_claims.py', 'test_whois.py', 'test_run_admission.py', 'test_mutations.py', 'test_gateway.py', 'test_stateful.py', 'test_agent.py', 'test_batches.py', 'test_peers.py', 'test_extensions.py', 'test_heavy.py', 'test_timings.py',
          'test_hardware.py', 'test_efficiency.py', 'test_routing5.py', 'test_retrieval.py', 'test_workflows.py', 'test_integration5.py',
          'test_code.py', 'test_handoff.py', 'test_supervisor.py')
 
