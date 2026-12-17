@@ -11,7 +11,7 @@ The instructions for any project live in GUIDE.md at the root of this repo; the 
   peers       other Macs' gateways as more replicas of a family, over the Thunderbolt Bridge
   whois       which project, coding session, and process is behind a connection
   sessions    recent Claude Code and OpenCode sessions on this Mac, by project
-  claims      which coding session holds which checkout, read from another tool's claim files (read only)
+  claims      which coding session works in which checkout, and its files, from another tool's claim files (read only)
   agent       local agents: one well-defined job on the loaded model, with tools that only read
   batches     durable submission, pinned inference, and project-scoped results
   workflows   dependent agent stages, model roles and typed conditions

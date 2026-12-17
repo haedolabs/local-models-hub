@@ -205,7 +205,7 @@ def _snapshot():
     out['about'] = _cached('about', 3600, about)
     try: out['paused'] = screen_pauses(marks)
     except Exception as e: out['paused'] = []; errors.record('snapshot: pauses', e)
-    try: out['claims'] = claims.view()           # which session holds which checkout: here, and each peer's apart
+    try: out['claims'] = claims.view()           # which session works in which checkout: here, and each peer's apart
     except Exception as e: out['claims'] = None; errors.record('snapshot: claims', e)
     from . import runs
     out['declared'] = []

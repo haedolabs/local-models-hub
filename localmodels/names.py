@@ -214,12 +214,12 @@ def session(c):
 
 def claim(c, hide=False):
     """A claim or a refused claim (claims.py) for a screen: the project as shown; its session titles (claims.titled),
-    checkout, branch, task, reason and release command only while its project is not private and screenshot mode is off
-    (free text). hide: shown beside something of a private project, so those stay hidden too."""
+    checkout, branch, files, task, reason and release command only while its project is not private and screenshot mode
+    is off (free text). hide: shown beside something of a private project, so those stay hidden too."""
     raw = c.get('project') or '?'
     out = dict(c, project=project(raw))
     if hide or presenting() or private(raw):
-        out.update({k: None for k in ('title', 'task', 'checkout', 'worktree', 'branch', 'repo', 'top', 'release', 'why') if k in out})
+        out.update({k: None for k in ('title', 'task', 'checkout', 'worktree', 'branch', 'repo', 'top', 'release', 'why', 'files', 'files_count', 'files_more') if k in out})
         if out.get('superseded'): out['superseded'] = dict(out['superseded'], reason=None, title=None)
         if out.get('held_by'): out['held_by'] = [dict(h, title=None) for h in out['held_by']]
     return out

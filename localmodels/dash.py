@@ -779,7 +779,7 @@ def show(s, w=80, h=24):
         bits = (f" · {c['subagents']} subagent{'s' if c['subagents'] != 1 else ''}" if c['subagents'] else '') + \
                ''.join(f" · workflow {x['finished']}/{x['agents']}" for x in c['workflows'] if x['live'] and x['running']) + \
                 (k(' · uses a local model', 'y') if c.get('uses', c['id'] in uses) else '')
-        held = ''.join(k(' · holds ' + claims.place(x), 'd') for x in (c.get('claims') or [])[:1])
+        held = ''.join(k(' · in ' + claims.place(x), 'd') for x in (c.get('claims') or [])[:1])
         L.append(f"  {k(c['project'][:14].ljust(14), 'B')} {c.get('source', 'Claude Code'):<11} {st} {(c['title'] or '')[:36]}{bits}{held}")
     sections.append(['Coding sessions', L, 1])
     # another program's own rows

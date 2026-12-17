@@ -35,7 +35,7 @@
   localmodels pause --session ID [--why reason] | resume --session ID   pause or resume one coding session's requests
                                  (the ID its harness sets, as the dashboard's Sessions card shows it), whatever project
                                  they name; a durable batch it submitted keeps its own control (--run-id)
-  localmodels claims             which coding session holds which checkout, from the claim files models.json "claims"
+  localmodels claims             which coding session works in which checkout, from the claim files models.json "claims"
                                  names: this Mac's live claims with the command that releases each (never run here), the
                                  claims refused in the last hour, and each peer's claims, each Mac apart
   localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy job at a time on
@@ -1554,7 +1554,7 @@ def pause_cmd(verb, a):
 
 
 def claims_cmd():
-    """localmodels claims: which coding session holds which checkout (claims.view, the same as GET /hub/claims), read here,
+    """localmodels claims: which coding session works in which checkout and the files it holds (claims.view, the same as GET /hub/claims), read here,
     so it works with the gateway down too."""
     from . import claims
     v = claims.view()
@@ -1566,7 +1566,7 @@ def claims_cmd():
             if c.get('release'): print(f"    release: {c['release']}")
         if v['left']: print(f"no longer live, still on file: {len(v['left'])} (each holds nothing; its release command tidies it up)")
         for c in v['left']:
-            print('  ' + claims.words(c, verb='held'))
+            print('  ' + claims.words(c, verb='worked in'))
             if c.get('release'): print(f"    release: {c['release']}")
         if v['refusals']: print(f"refused in the last hour: {len(v['refusals'])}")
         for r in v['refusals']: print('  ' + claims.refusal_words(r))

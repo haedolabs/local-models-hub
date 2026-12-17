@@ -65,8 +65,9 @@ TOOLS = [
      "its requests answering now finish, the rest wait at the gateway until resumed; a durable batch keeps its own run_id control).",
      'inputSchema': _o({'run_id': {'type': 'string'}, 'session': {'type': 'string'}, 'action': {'enum': ['inspect', 'pause', 'resume']},
                         'why': {'type': 'string'}})},
-    {'name': 'claims', 'description': "Which coding session (Claude Code, Codex, OpenCode, Kimi, Antigravity, or a terminal) holds which checkout, "
+    {'name': 'claims', 'description': "Which coding session (Claude Code, Codex, OpenCode, Kimi, Antigravity, or a terminal) works in which checkout, "
      "from the claim files the hub is set to read: this Mac's live claims (the session's title where known, task, branch, last activity, "
+     "whether it is in a turn, the uncommitted files it holds, "
      "and the command that releases each, shown and never run), the claims refused in the last hour, and each peer's claims, each Mac apart.",
      'inputSchema': _o({})},
     {'name': 'status', 'description': 'What is using the local models now: LM Studio and its loaded models (each instance\'s tokens since load against its '
@@ -197,6 +198,7 @@ def _status():
                                      since=time.strftime('%H:%M', time.localtime(r['since'])), session_source=source,
                                      claude_session=title if source == 'Claude Code' else None, opencode_session=title if source == 'OpenCode' else None,
                                      claim=claims.words(r['claim'], session=r.get('claim_match') != 'session') if r.get('claim') else None,
+                                     claim_match=r.get('claim_match') if r.get('claim') else None,
                                      session_paused=names.view_words(r['session_paused']) if r.get('session_paused') else None,
                                      step=r.get('step'), progress=f"{b['done']} of {b['total']}" if b.get('total') else None,
                                      batch_done_about=time.strftime('%H:%M', time.localtime(b['finish'])) if b.get('finish') else None,
@@ -232,7 +234,7 @@ def claims_view():
     from . import claims
     v = claims.view()
     for c in v['here'] + [c for p in v['peers'] for c in p.get('claims') or []]: c['words'] = claims.words(c)
-    for c in v['left']: c['words'] = claims.words(c, verb='held')
+    for c in v['left']: c['words'] = claims.words(c, verb='worked in')
     for r in v['refusals']: r['words'] = claims.refusal_words(r)
     return dict(ok=True, **v, **({} if v['configured'] else {'note': 'no claims folder is set on this Mac (models.json "claims": {"dir": <folder>})'}))
 

@@ -1,16 +1,17 @@
-"""claims - which coding session holds which checkout, read from the claim files another tool keeps. Read only.
+"""claims - which coding session works in which checkout and holds which files, read from the claim files another tool
+keeps. Read only.
 
 Where several coding sessions (Claude Code, Codex, OpenCode, Kimi, Antigravity) work in the same repositories, a tool can
-give each session a claim on the checkout it writes in, so that two sessions never edit one checkout at once. The hub
-shows those claims beside the sessions and the requests they send, each session by its title where the hub knows it
-(titled). It never writes, releases or overrides a claim: a claim may name the command that releases it, which the
+give each session a claim on the checkout it writes in, holding the files it changed, so that two sessions never write the
+same files at once. The hub shows those claims beside the sessions and the requests they send, each session by its title
+where the hub knows it (titled). It never writes, releases or overrides a claim: a claim may name the command that releases it, which the
 screens show and never run.
 
 The setting, in models.json: "claims": {"dir": "<folder>"}, unset by default (then no claim is read); optional
 "ttl_hours" (4) and "refusals" (a JSON-lines file of the claims the tool refused).
 
-A claim is a JSON object in <folder>/*.json, one per session and checkout (schema 1):
-  schema        1; a file without it is read as 1, a later schema as far as these fields go
+A claim is a JSON object in <folder>/*.json, one per session and checkout (schema 2; schema 1 has no files or turn):
+  schema        2; a file without it is read as 1, a later schema as far as these fields go
   harness       claude-code, codex, opencode, kimi, antigravity, or shell (a claim taken from a terminal)
   session       the session's ID: the variable its harness sets for the tools it starts (llmshare.HARNESSES)
   repo, top     the repository's main checkout (its project: whois.project_of), and the checkout held: the same, or a
@@ -19,19 +20,27 @@ A claim is a JSON object in <folder>/*.json, one per session and checkout (schem
   since         when the session took the claim (Unix time)
   task, model   what the session said it is doing (free text, shown where a session title is), the model it runs on
   pid           the harness's process; pid_started, its start time as `ps -o lstart=` prints it
-  superseded    {by, reason, at}: another session took the checkout over; the claim stays live without holding it
+  files         the files the session holds, from the checkout's top: those it changed that are not yet committed (a
+                folder for many under it). Absent for a session whose harness does not report each change: it holds
+                what changed after it began, which only a reading of the checkout tells
+  turn, turn_at 'working' while the session is in a turn, 'idle' between turns, and since when
+  superseded    {by, reason, at}: another session went ahead over it; the claim stays live, set aside for that session
   release       a command that releases the claim
 The file's modification time is the session's last activity. A claim is live while its file was modified within
 ttl_hours and its process runs, started at pid_started (a pid the system reused does not keep a claim live).
 
 A refusal is one line of the refusals file: {at, harness, session, repo, top, why, held_by: [{harness, session}]}.
 """
-import json, os, subprocess, threading, time
+import json, os, re, subprocess, threading, time
 
 from . import llmshare, names, whois
 
-SCHEMA = 1
+SCHEMA = 2
 TTL_HOURS = 4
+FILES_KEPT = 200        # the files of one claim the hub keeps (its count is kept whole)
+FILES_READ = 5000       # the entries of one claim's list the hub reads at most
+PEER_FILES = 20         # the files of one claim a peer report carries (its count is kept whole)
+PEER_BYTES = 262144     # the claims of one peer report, as JSON, at most: a peer's whole answer is read up to 4 MB
 LIVE_FOR = 5            # seconds a reading of the claims' processes (ps) is reused
 CURRENT_FOR = 2         # seconds the live claims are reused across one screen's readings
 REFUSALS_TAIL = 65536   # bytes read from the end of the refusals file
@@ -59,7 +68,11 @@ def client(harness):
     return 'shell' if harness == 'shell' else llmshare.HARNESS_NAMES.get(harness) or (llmshare.clean(harness, 40) or 'unknown')
 
 
-def _text(v, n): return llmshare.clean(v, n) or None if isinstance(v, str) else None
+def _text(v, n):
+    """A claim's text field as one line of at most n characters; None for none. Half a surrogate pair, which JSON can
+    carry and a terminal cannot print, becomes U+FFFD."""
+    if not isinstance(v, str): return None
+    return llmshare.clean(re.sub('[\ud800-\udfff]', '\ufffd', v), n) or None
 
 
 def _num(v):
@@ -93,15 +106,40 @@ def _claim(d, path, mtime):
     repo, top = repo or top, top or repo
     pid = d.get('pid')
     sup = d.get('superseded') if isinstance(d.get('superseded'), dict) else None
-    schema = d.get('schema', SCHEMA)
-    return dict(_who(d), id=os.path.basename(path)[:-5], schema=schema if isinstance(schema, int) and not isinstance(schema, bool) else SCHEMA,
+    schema = d.get('schema', 1)
+    return dict(_who(d), id=os.path.basename(path)[:-5], schema=schema if isinstance(schema, int) and not isinstance(schema, bool) else 1,
                 project=whois.project_of(repo), repo=repo, top=top, checkout=repo_name(repo),
                 worktree=os.path.basename(top) if top and repo and top != repo else None, branch=_text(d.get('branch'), 200),
                 since=_num(d.get('since')), last=mtime, task=_text(d.get('task'), 200), model=_text(d.get('model'), 80),
                 pid=pid if isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid < 2 ** 31 else None,
                 pid_started=d.get('pid_started') if isinstance(d.get('pid_started'), str) else '',
                 superseded=dict(by=_text(sup.get('by'), 120), reason=_text(sup.get('reason'), 200), at=_num(sup.get('at'))) if sup else None,
-                release=_text(d.get('release'), 400))
+                release=_text(d.get('release'), 400), **_state(d))
+
+
+def _file_list(v):
+    """A claim's files, each a path from its checkout's top, how many there are, and whether there are more than were
+    read: (None, None, False) where the claim lists none (schema 1, or a harness that does not report each change), else
+    at most FILES_KEPT of them, the count of the first FILES_READ entries, an odd one (not text, absolute, or reaching
+    above the top) dropped alone, and whether the list went on past them."""
+    if not isinstance(v, list): return None, None, False
+    good = [f for f in (_text(x, 1024) for x in v[:FILES_READ])
+            if f and not f.startswith('/') and '..' not in f.split('/')]
+    return good[:FILES_KEPT], len(good), len(v) > FILES_READ
+
+
+def _count(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2 ** 31 else None
+
+
+def _state(d, sent=False):
+    """{files, files_count, files_more, turn, turn_at} from a claim, or (sent) a peer's report of one, which carries its
+    count."""
+    turn = d.get('turn') if d.get('turn') in ('working', 'idle') else None
+    files, count, more = _file_list(d.get('files'))
+    if sent and files is not None:
+        count, more = max(len(files), _count(d.get('files_count')) or 0), d.get('files_more') is True
+    return dict(files=files, files_count=count, files_more=more, turn=turn, turn_at=_num(d.get('turn_at')) if turn else None)
 
 
 def _read(path):
@@ -181,23 +219,24 @@ def _within(folder, top):
 
 
 def of_session(session, harness=None, claims=None):
-    """The live claims a session holds, one per checkout, the most recently active first."""
+    """A session's live claims, one per checkout, the most recently active first."""
     if not session: return []
     cs = current() if claims is None else claims
     return [c for c in cs if c['session'] == session and (not harness or not c['harness'] or c['harness'] == harness)]
 
 
 def holding(folder, claims=None):
-    """The live claim on the checkout this folder is in (the innermost: a worktree's over its repository's), the claim
-    that took a checkout over before the one it superseded; None when no claim holds it."""
+    """A live claim on the checkout this folder is in (the innermost: a worktree's over its repository's). Where several
+    sessions work in it: one not set aside, then one in a turn, then the most recently active; None when no claim is
+    on it."""
     if not folder: return None
     folder = os.path.realpath(folder)
     cs = [c for c in (current() if claims is None else claims) if _within(folder, c['top'])]
-    return max(cs, key=lambda c: (len(c['top']), not c['superseded'], c['last'])) if cs else None
+    return max(cs, key=lambda c: (len(c['top']), not c['superseded'], c.get('turn') == 'working', c['last'])) if cs else None
 
 
 def match(harness=None, session=None, folder=None, claims=None):
-    """The claim behind a request or a program: (claim, 'session') when its session holds one (the one whose checkout
+    """The claim behind a request or a program: (claim, 'session') when its session has one (the one whose checkout
     holds its folder, else its latest), (claim, 'checkout') when it only runs in a claimed checkout, else (None, None)."""
     cs = current() if claims is None else claims
     mine = of_session(session, harness, cs)
@@ -225,8 +264,9 @@ def attach(rows, claims=None, now=None):
         if c['id'] not in seen and c['session']: by.setdefault((c['harness'], c['session']), []).append(c)
     for (harness, sid), mine in by.items():
         last = max(c['last'] for c in mine)
+        turns = [c['turn'] for c in mine if c.get('turn')]
         out.append(dict(id=sid, host=None, source=mine[0]['client'], project=mine[0]['project'] or '?', title=mine[0]['title'] or '',
-                        working=now - last < sessions.WORKING, last=last, model=mine[0]['model'], subagents=0, workflows=[], claims=mine,
+                        working='working' in turns if turns else now - last < sessions.WORKING, last=last, model=mine[0]['model'], subagents=0, workflows=[], claims=mine,
                         from_claims=True))
     return sorted(out, key=lambda s: -s['last'])
 
@@ -306,21 +346,39 @@ def place(c):
             + (f", branch {c['branch']}" if c.get('branch') else ''))
 
 
-def words(c, now=None, session=True, verb='holds'):
-    """One line for a terminal: 'Codex session 0199c3a1 (gpt-5.5) holds haedolabs/local-models (main checkout), branch
-    main, since 19:31, active 2 min ago; task: ...', with a session's title in place of its ID where the screen has one
-    (titled). session=False leaves out who holds it (a session's own row); verb 'held' for a claim no longer live."""
+def held_words(c, shown=3):
+    """'holds 2 files: a.py, b.py', 'holds no files', or '' for a claim that lists none (schema 1, a harness that does not
+    report each change, or files hidden from this screen)."""
+    files = c.get('files')
+    if files is None: return ''
+    total = max(len(files), _count(c.get('files_count')) or 0)
+    if not total: return 'holds files past what was read' if c.get('files_more') else 'holds no files'
+    more, plus = total - min(shown, len(files)), '+' if c.get('files_more') else ''
+    head = f"holds {total}{plus} file{'' if total == 1 and not plus else 's'}"
+    if not files: return head
+    return head + ': ' + ', '.join(files[:shown]) + (f' and {more}{plus} more' if more > 0 else '')
+
+
+def words(c, now=None, session=True, verb='works in'):
+    """One line for a terminal: 'Codex session 0199c3a1 (gpt-5.5) works in haedolabs/local-models (main checkout), branch
+    main, since 19:31, active 2 min ago, in a turn; holds 2 files: a.py, b.py; task: ...', with a session's title in
+    place of its ID where the screen has one (titled). session=False leaves out the session (its own row); verb 'worked
+    in' for a claim no longer live."""
     now = now or time.time()
     who = named(c.get('client') or client(c.get('harness')), c.get('session'), c.get('title')) + (f" ({c['model']})" if c.get('model') else '')
     since = time.strftime('%H:%M', time.localtime(c['since'])) if c.get('since') else '?'
     sup = c.get('superseded')
     by = (named(sup['by'].partition(' session ')[0], None, sup['title']) if sup.get('title') and sup.get('by') else sup.get('by')) if sup else None
+    held = held_words(c) if verb == 'works in' else ''
     return ((f'{who} {verb} ' if session else f'{verb} ') + place(c) + f", since {since}, active {_ago(now - (c.get('last') or now))}"
+            + (', in a turn' if c.get('turn') == 'working' and verb == 'works in' else '')
+            + (f'; {held}' if held else '')
             + (f"; task: {c['task']}" if c.get('task') else '')
-            + (f"; taken over by {by or 'another session'}" + (f" ({sup['reason']})" if sup.get('reason') else '') if sup else ''))
+            + (f"; set aside for {by or 'another session'}" + (f" ({sup['reason']})" if sup.get('reason') else '') if sup else ''))
 
 
-PEER_FIELDS = ('harness', 'client', 'session', 'title', 'project', 'checkout', 'worktree', 'branch', 'since', 'last', 'task', 'model', 'superseded', 'release')
+PEER_FIELDS = ('harness', 'client', 'session', 'title', 'project', 'checkout', 'worktree', 'branch', 'since', 'last', 'task', 'model', 'superseded', 'release',
+               'files', 'files_count', 'files_more', 'turn', 'turn_at')
 
 
 def for_peer():
@@ -328,14 +386,38 @@ def for_peer():
     can look it up: titled), without what means nothing on another Mac (process ids). A private project's claims, and
     every claim while this Mac is in screenshot mode, go without their free text, the title included, and under the
     names this Mac shows (names.claim); the front applies its own names to the rest."""
-    try:
+    def build():
         hide = names.presenting()
-        return [names.claim(d, hide=True) if hide or names.private(d.get('project') or '?') else d
-                for d in ({k: c.get(k) for k in PEER_FIELDS} for c in titled(current()))]
+        rows = [names.claim(d, hide=True) if hide or names.private(d.get('project') or '?') else d
+                for d in (dict({k: c.get(k) for k in PEER_FIELDS}, files=c['files'][:PEER_FILES] if c.get('files') is not None else None)
+                          for c in titled(current()))]
+        return within(rows, PEER_BYTES)
+    try:
+        return names.steady(build)[0]
     except Exception as e:
         from . import errors
         errors.record('peer report: claims', e)
         return []
+
+
+def within(rows, budget):
+    """Claims whose JSON, as the gateway sends it, fits in BUDGET bytes: their files' names go first (each keeps its
+    count), from the claim with the most; then the least recently active claims. Once a claim is left out, no claim
+    keeps a session title: the Mac that reads the report hides a title by every claim of its session, the missing one
+    included."""
+    rows = [dict(r) for r in rows]
+    sizes = [len(json.dumps(r)) for r in rows]
+    total = lambda: sum(sizes) + max(1, 2 * len(sizes))          # the brackets, and a comma and a space between claims
+    if total() <= budget: return rows
+    for i in sorted((i for i, r in enumerate(rows) if r.get('files')), key=lambda i: -len(json.dumps(rows[i]['files']))):
+        rows[i]['files'] = []
+        sizes[i] = len(json.dumps(rows[i]))
+        if total() <= budget: return rows
+    while rows and total() > budget: rows.pop(); sizes.pop()
+    for r in rows:
+        r['title'] = None
+        if isinstance(r.get('superseded'), dict): r['superseded'] = dict(r['superseded'], title=None)
+    return rows
 
 
 def _peer_claim(d):
@@ -345,7 +427,7 @@ def _peer_claim(d):
                 worktree=_text(d.get('worktree'), 200), branch=_text(d.get('branch'), 200), since=_num(d.get('since')), last=_num(d.get('last')),
                 task=_text(d.get('task'), 200), model=_text(d.get('model'), 80), release=_text(d.get('release'), 400),
                 superseded=dict(by=_text(sup.get('by'), 120), reason=_text(sup.get('reason'), 200), at=_num(sup.get('at')),
-                                title=_text(sup.get('title'), 200)) if sup else None)
+                                title=_text(sup.get('title'), 200)) if sup else None, **_state(d, sent=True))
 
 
 def _refusal(r):
@@ -391,15 +473,21 @@ def refusal_words(r):
 
 
 def view():
-    """GET /hub/claims, `localmodels claims` and the claims tool: this Mac's live claims, the claims left on file that are
-    no longer live (their session ended or went quiet past the TTL: they hold nothing, and their release commands tidy
-    them up), the refusals of the last hour, and each peer's live claims as its last poll reported them (each Mac apart:
-    a pid or a checkout means nothing across Macs). Names applied as every screen applies them (names.claim)."""
+    """GET /hub/claims, `localmodels claims` and the claims tool: this Mac's live claims, each with the files it holds and
+    whether its session is in a turn, the claims left on file that are no longer live (their session ended or went quiet
+    past the TTL: they hold nothing, and their release commands tidy them up), the refusals of the last hour, and each
+    peer's live claims as its last poll reported them (each Mac apart: a pid or a checkout means nothing across Macs).
+    Names applied as every screen applies them (names.claim), computed while the display settings held still."""
+    return names.steady(_view)[0]
+
+
+def _view():
     from . import peers
     folder = settings()[0]
     here = current()
     ids = {c['id'] for c in here}
-    left = [c for c in (load() if folder else []) if c['id'] not in ids][:LEFT_SHOWN]
+    left = [dict(c, files=None, files_count=None, files_more=False, turn=None, turn_at=None)       # no longer live: it holds nothing
+            for c in (load() if folder else []) if c['id'] not in ids][:LEFT_SHOWN]
     out = dict(configured=bool(folder), here=[names.claim(c) for c in titled(here)], left=[names.claim(c) for c in titled(left)],
                refusals=[names.claim(r) for r in titled(refusals())], peers=[])
     for p in screen_peers(peers.view()):

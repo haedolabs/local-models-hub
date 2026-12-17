@@ -1429,12 +1429,21 @@ function claimWho(client, c) {      // a claim's session: its title where the hu
   return `${client} session ${c.title ? `"${c.title}"` : (c.session || '').slice(0, 8)}`;
 }
 
-function claimTip(c) {              // a claim in full for a tooltip: since when, its last activity, its task, and the command that releases it (never run here)
+function claimFiles(c) {           // the files a claim holds, '' where it lists none (claims.held_words)
+  const f = c.files;
+  if (!Array.isArray(f)) return '';
+  const n = Math.max(f.length, c.files_count || 0), more = n - Math.min(3, f.length), plus = c.files_more ? '+' : '';
+  if (!n) return c.files_more ? 'holds files past what was read' : 'holds no files';
+  const head = `holds ${n}${plus} file${n === 1 && !plus ? '' : 's'}`;
+  return f.length ? `${head}: ${f.slice(0, 3).join(', ')}${more > 0 ? ` and ${more}${plus} more` : ''}` : head;
+}
+
+function claimTip(c) {              // a claim in full for a tooltip: since when, its last activity, its turn, its files, its task, and the command that releases it (never run here)
   const sup = c.superseded;
   const by = sup && (sup.title && sup.by ? claimWho(sup.by.split(' session ')[0], sup) : sup.by || 'another session');
-  return [`${claimWho(c.client || 'A', c)} holds ${claimPlace(c)}, since ${c.since ? clock(c.since) : '?'}, active ${c.last ? ago(c.last) + ' ago' : '?'}`,
-    c.model ? 'model: ' + c.model : '', c.task ? 'task: ' + c.task : '',
-    sup ? `taken over by ${by}${sup.reason ? ' (' + sup.reason + ')' : ''}` : '',
+  return [`${claimWho(c.client || 'A', c)} works in ${claimPlace(c)}, since ${c.since ? clock(c.since) : '?'}, active ${c.last ? ago(c.last) + ' ago' : '?'}${c.turn === 'working' ? ', in a turn' : ''}`,
+    claimFiles(c), c.model ? 'model: ' + c.model : '', c.task ? 'task: ' + c.task : '',
+    sup ? `set aside for ${by}${sup.reason ? ' (' + sup.reason + ')' : ''}` : '',
     c.release ? 'release, run by hand: ' + c.release : ''].filter(Boolean).join('\n');
 }
 
@@ -1443,7 +1452,7 @@ function clientRow(u) {            // a program using the models with no run: wh
   const program = u.app && u.app !== u.project ? `program: ${u.app}${typeof u.pid === 'number' ? ` (pid ${u.pid})` : ''}` : '';
   const from = u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : '';
   const claim = u.claim && !unlisted(u.claim.project) ? u.claim : null;
-  const held = claim ? `${u.claim_match === 'session' ? 'its session holds' : 'in'} ${claimPlace(claim)}` : '';
+  const held = claim ? `${u.claim_match === 'session' ? 'its session works in' : 'in'} ${claimPlace(claim)}` : '';
   const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held, 'paused'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
   const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`);
   return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : '', claim ? claimTip(claim) : ''].filter(Boolean).join(' · ')},
@@ -1456,12 +1465,12 @@ function clientRow(u) {            // a program using the models with no run: wh
       : u.direct ? el('span', {class: 'badge warn', title: 'connected straight to LM Studio: it bypasses the gateway'}, doing) : el('span', {class: 'muted'}, 'idle')));
 }
 
-function sessionRow(c) {           // a coding session: its client, project, title (or its claim's task), the checkouts it holds; pausable while it uses a model
+function sessionRow(c) {           // a coding session: its client, project, title (or its claim's task), the checkouts it works in and how many files it holds; pausable while it uses a model
   const bits = [], held = (c.claims || []).filter(x => !unlisted(x.project));
   if (c.uses) bits.push('using a local model');
   if (c.subagents) bits.push(`${c.subagents} subagent${c.subagents === 1 ? '' : 's'}`);
   for (const w of c.workflows || []) if (w.live && w.running) bits.push(`workflow ${w.finished} of ${w.agents}`);
-  for (const x of held) bits.push(`holds ${claimPlace(x)}` + (x.superseded ? ', taken over' : ''));
+  for (const x of held) bits.push(`in ${claimPlace(x)}` + (Array.isArray(x.files) && (x.files.length || x.files_count) ? `, ${Math.max(x.files.length, x.files_count || 0)}${x.files_more ? '+' : ''} file${Math.max(x.files.length, x.files_count || 0) === 1 && !x.files_more ? '' : 's'}` : '') + (x.superseded ? ', set aside' : ''));
   const name = c.title || (held.find(x => x.task) || {}).task || `a ${c.source || 'coding'} session`;
   const control = c.paused || c.uses ? pauseButton('s:' + c.id, c.paused, 'session') : '';   // the narrow last column holds one thing: the control, when there is one
   if (control) bits.unshift(c.paused ? `paused since ${c.paused.at ? clock(c.paused.at) : '?'}` + (c.paused.why ? ` (${c.paused.why})` : '')
@@ -1479,7 +1488,7 @@ function peerRows() {              // each peer's claims as its last poll report
   return peers.filter(p => p.claims.length).map(p => el('tr', {title: p.claims.map(claimTip).join('\n\n')},
     el('td', {}, `on ${p.name}`),
     el('td', {}, [...new Set(p.claims.map(c => c.project || '?'))].join(', ')),
-    el('td', {}, p.claims.map(c => `${claimWho(c.client || 'a', c)} holds ${claimPlace(c)}`).join(' · ')),
+    el('td', {}, p.claims.map(c => `${claimWho(c.client || 'a', c)} works in ${claimPlace(c)}`).join(' · ')),
     el('td', {}, el('span', {class: 'muted'}, `${p.claims.length} claim${p.claims.length === 1 ? '' : 's'}`))));
 }
 

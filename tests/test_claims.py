@@ -164,7 +164,66 @@ def main():
     t('caught mid-write: the last good reading stays, with the new activity time', after and after['task'] == 'tidy the lexer' and after['last'] > before['last'], after)
     put('codex-live', dict(schema=1, harness='codex', session='thread-1', repo=APP, top=APP, branch='main', since=NOW - 600, task='tidy the parser',
                            model='gpt-5.5', pid=me, pid_started=lstart(me), release='tool end --path ' + APP + ' --harness codex --session thread-1'), age=3)
-    t('a later schema is read as far as its fields go', claims._claim(dict(schema=2, harness='codex', session='s', top=APP, extra=1), 'x/y.json', NOW)['schema'] == 2)
+    t('a later schema is read as far as its fields go', claims._claim(dict(schema=3, harness='codex', session='s', top=APP, extra=1), 'x/y.json', NOW)['schema'] == 3)
+
+    print('claims: the files each session holds, and its turn (schema 2)')
+    two = claims._claim(dict(schema=2, harness='claude-code', session='s2', repo=APP, top=APP, files=['a.py', 'src/', 7, '/etc/hosts', '', '../up', 'a/../b'] + [f'f{i}' for i in range(300)],
+                             turn='working', turn_at=NOW - 30), 'x/two.json', NOW)
+    t('its files: an odd entry drops alone (not text, absolute, empty, reaching above the top); FILES_KEPT kept, all counted',
+      two['files'][:3] == ['a.py', 'src/', 'f0'] and len(two['files']) == claims.FILES_KEPT and two['files_count'] == 302
+      and two['turn'] == 'working' and two['turn_at'] == NOW - 30, (two['files'][:4], two['files_count']))
+    t('more files than kept: the count of all of them', claims.held_words(two) == 'holds 302 files: a.py, src/, f0 and 299 more', claims.held_words(two))
+    odd = claims._claim(dict(schema=2, harness='codex', session='s3', top=APP, files=['\ud800x.py'], task='\udfff'), 'x/odd.json', NOW)
+    said = claims.words(dict(odd, last=NOW), now=NOW)
+    t('half a surrogate pair, in a file name or a task, prints', '\ufffdx.py' in said and said.encode('utf-8') and odd['task'] == '\ufffd', said)
+    with patch.object(claims, 'current', return_value=[dict(two, title=None)]), patch.object(claims, 'titled', side_effect=lambda cs: cs), \
+            patch.object(names, 'presenting', return_value=False), patch.object(names, 'private', return_value=False):
+        sent = claims.for_peer()[0]
+    t('a peer report carries PEER_FILES of a claim\'s files and the count of all', len(sent['files']) == claims.PEER_FILES and sent['files_count'] == 302
+      and claims.held_words(claims._peer_claim(sent)) == 'holds 302 files: a.py, src/, f0 and 299 more', (len(sent['files']), sent['files_count']))
+    old = claims._claim(dict(harness='codex', session='s1', top=APP, files='a.py', turn='busy', turn_at=NOW), 'x/old.json', NOW)
+    t('schema 1, or files that are not a list, or a turn it does not know: none of them', old['schema'] == 1 and old['files'] is None and old['turn'] is None
+      and old['turn_at'] is None, old)
+    line = claims.words(dict(two, files=['a.py', 'b.py'], files_count=2, client='Claude Code', since=NOW - 60, last=NOW, checkout='acme/app'), now=NOW)
+    t('in words: in a turn, and the files it holds', ', in a turn; holds 2 files: a.py, b.py' in line, line)
+    t('more than three: the first three and how many more; none: holds no files; none listed: nothing said',
+      claims.held_words(dict(files=['a', 'b', 'c', 'd', 'e'])) == 'holds 5 files: a, b, c and 2 more' and claims.held_words(dict(files=[])) == 'holds no files'
+      and claims.held_words(dict(files=None)) == '' and 'holds' not in claims.words(dict(old, last=NOW), now=NOW))
+    t('a claim no longer live is not in a turn and holds nothing, whatever it last said',
+      'in a turn' not in claims.words(dict(two, last=NOW), now=NOW, verb='worked in') and 'holds' not in claims.words(dict(two, last=NOW), now=NOW, verb='worked in'))
+    t('more entries than read: the count is marked as a floor', claims.held_words(claims._claim(dict(schema=2, harness='codex', session='m', top=APP,
+      files=[f'g{i}' for i in range(claims.FILES_READ + 5)]), 'x/m.json', NOW)) == f'holds {claims.FILES_READ}+ files: g0, g1, g2 and {claims.FILES_READ - 3}+ more')
+    big = [dict(two, id=f'b{i}', session=f'b{i}', files=['\u00e9' * 1000] * claims.PEER_FILES, files_count=900, title=None) for i in range(40)]
+    fit = claims.within(big, claims.PEER_BYTES)
+    t('a peer report stays within its byte budget: file names go first, each claim keeps its count',
+      len(json.dumps(fit)) <= claims.PEER_BYTES and len(fit) == 40 and any(r['files'] == [] for r in fit)
+      and claims.held_words(next(r for r in fit if r['files'] == [])) == 'holds 900 files', len(json.dumps(fit, ensure_ascii=False).encode()))
+    shot = {'looks': 0}
+
+    def key():
+        shot['looks'] += 1
+        return 'before' if shot['looks'] == 1 else 'after'
+    with patch.object(claims, 'current', return_value=[dict(two, title='Mine')]), patch.object(claims, 'titled', side_effect=lambda cs: cs), \
+            patch.object(names, 'presenting', side_effect=lambda: {'keep': []} if shot['looks'] > 1 else None), \
+            patch.object(names, 'private', return_value=False), patch.object(names, 'screen_key', side_effect=key):
+        late = claims.for_peer()[0]
+    t('screenshot mode turned on while a peer report is built: built again, hidden', late['files'] is None and late['title'] is None, late)
+    cut = claims.within([dict(r, task='x' * 200, title='Mine', superseded=dict(by='Codex session a', title='Theirs')) for r in big], 2000)
+    t('and past that, the least recently active claims; then no claim keeps a session title', 0 < len(cut) < 40
+      and all(r['title'] is None and r['superseded']['title'] is None for r in cut), len(cut))
+    t('the budget counts the JSON as the gateway sends it (non-ASCII escaped)', len(json.dumps(fit)) <= claims.PEER_BYTES, len(json.dumps(fit)))
+    t('a list whose entries read were all odd, and more past them: not "no files"',
+      claims.held_words(dict(files=[], files_count=0, files_more=True)) == 'holds files past what was read')
+    rows = claims.attach([], [dict(two, id='c1', session='s9', client='Codex', project='acme', title=None, model=None, last=NOW - 1, turn='idle')], now=NOW)
+    t('a session known only from its claims: working while a claim is in a turn, not by its last activity', rows and rows[0]['working'] is False, rows)
+    idle, busy = dict(two, id='idle', turn='idle', last=NOW, superseded=None), dict(two, id='busy', turn='working', last=NOW - 100, superseded=None)
+    t('two sessions in one checkout: the one in a turn stands for it', claims.holding(APP, [idle, busy])['id'] == 'busy')
+    with patch.object(names, 'private', lambda p: p == 'secret'):
+        t('a private project\'s files are hidden, as its other free text is', names.claim(dict(two, project='secret'))['files'] is None
+          and names.claim(two, hide=True)['files'] is None and names.claim(two)['files'] == two['files'])
+    sent = claims._peer_claim(dict(harness='codex', session='p', files=['x.py', 3], files_count=True, turn='idle', turn_at=NOW))
+    t('a peer\'s claim keeps its files and turn, each checked', sent['files'] == ['x.py'] and sent['files_count'] == 1 and sent['turn'] == 'idle' and sent['turn_at'] == NOW
+      and {'files', 'turn', 'turn_at'} <= set(claims.PEER_FIELDS), sent)
 
     print('claims: which session and checkout a request belongs to')
     cs = claims.current(fresh=True)
@@ -198,10 +257,11 @@ def main():
       and pub['checkout'] is None and next(c for c in claims.view()['here'] if c['session'] == 'claude-1')['superseded']['reason'] is None, pub)
     names.present_off()
     t('a claim\'s line for a terminal', claims.words(next(c for c in claims.current() if c['session'] == 'thread-1'), now=NOW).startswith(
-        'Codex session thread-1 (gpt-5.5) holds acme/app (main checkout), branch main, since'), claims.words(next(c for c in claims.current() if c['session'] == 'thread-1')))
+        'Codex session thread-1 (gpt-5.5) works in acme/app (main checkout), branch main, since'), claims.words(next(c for c in claims.current() if c['session'] == 'thread-1')))
     view = claims.view()
     t('the claims no longer live are listed apart, with their release commands', {c['session'] for c in view['left']} >= {'ses_dead', 'k-old', 'ag-1'}
       and not {c['session'] for c in view['left']} & {'thread-1', 'claude-1'} and any(c.get('release') for c in view['left']), [c['session'] for c in view['left']])
+    t('a claim no longer live holds nothing in the data either: no files, no turn', all(c['files'] is None and c['turn'] is None for c in view['left']))
 
     print('claims: refusals')
     with open(REFUSALS, 'w') as f:
@@ -388,7 +448,7 @@ def main():
         status = mcp_server.status()
     using = [u for u in status.get('using_now') or [] if u.get('session_source') == 'Codex' and u.get('claim')]
     t("the status tool: a client's request with its session's claim, and the claims counted",
-      using and using[0]['claim'].startswith('holds acme/app') and status.get('claims') == '3 live (the claims tool lists them)',
+      using and using[0]['claim'].startswith('works in acme/app') and using[0]['claim_match'] == 'session' and status.get('claims') == '3 live (the claims tool lists them)',
       (status.get('using_now'), status.get('claims')))
     print("claims: each session by its title, where the hub knows it")
     def record(session, title, cwd):                        # the desktop app's record of a Claude Code session
@@ -419,9 +479,9 @@ def main():
       and by['private']['title'] is None, (by['inside']['title'], by['private']['title']))
     t('nor on the public claim of a session that claims a private project', by['public']['title'] is None, by['public'])
     said = claims.words(by['release'])
-    t('in words, the title in place of the ID; no title, the start of the ID', said.startswith('Claude Code session "Fix the rounding" holds acme/app')
-      and 'claude-1' not in said and claims.words(by['inside']).startswith('Claude Code session in-secre holds'), (said, claims.words(by['inside'])))
-    t('a takeover names the session that took over by its title', 'taken over by Claude Code session "Fix the rounding" (done)' in claims.words(by['taken']),
+    t('in words, the title in place of the ID; no title, the start of the ID', said.startswith('Claude Code session "Fix the rounding" works in acme/app')
+      and 'claude-1' not in said and claims.words(by['inside']).startswith('Claude Code session in-secre works in'), (said, claims.words(by['inside'])))
+    t('a takeover names the session that took over by its title', 'set aside for Claude Code session "Fix the rounding" (done)' in claims.words(by['taken']),
       claims.words(by['taken']))
     line = claims.refusal_words(v['refusals'][0])
     t('a refusal names each session by its title where it has one', 'Claude Code session "Fix the rounding" refused' in line
@@ -445,8 +505,8 @@ def main():
            dict(harness='claude-code', session='far-6', project='secret', title='Spans two')]
     with patch.object(peers, 'view', return_value=[dict(name='studio', state='up', claims=far)]):
         there = claims.view()['peers'][0]['claims']
-    t("a peer's titles show as sent; an odd one drops, and a project private here hides one", claims.words(there[0]).startswith('Claude Code session "Over there" holds')
-      and 'taken over by Claude Code session "Its taker"' in claims.words(there[0]) and there[1]['title'] is None and there[2]['title'] is None, there)
+    t("a peer's titles show as sent; an odd one drops, and a project private here hides one", claims.words(there[0]).startswith('Claude Code session "Over there" works in')
+      and 'set aside for Claude Code session "Its taker"' in claims.words(there[0]) and there[1]['title'] is None and there[2]['title'] is None, there)
     t('and a peer session that claims one has no title on its other claims', there[3]['title'] is None and there[4]['title'] is None, there[3:])
     kept = {}
     for harness in ('codex', None):                          # the same ID under another harness is another session
@@ -457,7 +517,7 @@ def main():
     claims.current(fresh=True)
     t("a private claim under another harness keeps a session's title; one with no harness hides it", kept == {'codex': 'Fix the rounding', None: None}, kept)
     code, out = capture(cli.claims_cmd)
-    t('localmodels claims: by title, the release command still by ID', code == 0 and 'Claude Code session "Fix the rounding" holds' in out
+    t('localmodels claims: by title, the release command still by ID', code == 0 and 'Claude Code session "Fix the rounding" works in' in out
       and 'release: tool end --session claude-1' in out and 'Read the letters' not in out and 'Move the letters' not in out, out)
     got = mcp_server.call('claims', {})
     mine = next(c for c in got['here'] if c['id'] == 'release')
@@ -620,7 +680,7 @@ def main():
         out.encode('utf-8')
     except Exception as e: code, out = None, ascii(e)
     t('a desktop record of the wrong shape breaks nothing, and a title with half a character pair prints',
-      code == 0 and 'Claude Code session "Half" holds' in out, out[-300:])
+      code == 0 and 'Claude Code session "Half" works in' in out, out[-300:])
     raw_record('huge', '{"sessionId": "local_huge", "cliSessionId": "huge", "lastActivityAt": 1' + '0' * 400 + '}')
     raw_record('path', json.dumps(dict(sessionId='local_path', cliSessionId='path', cwd=APP + '/\ud800')))
     try: odd = sessions.desktop(fresh=True)[1]
