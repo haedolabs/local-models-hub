@@ -891,6 +891,7 @@ def run(box, transport_only=False):
         mine = [p for p in snap.get('paused') or [] if p.get('scope') == 'session']
         t('the snapshot lists the session pause with its request held', held and mine and mine[0].get('held') == 1 and mine[0].get('client') == 'Codex'
           and mine[0].get('project') is None, mine)
+        web._cache.pop('snapshot', None)                         # cached for 2 s: the switch-on check below needs its own
         code, body = hub_call('/hub/resume', {'session': sid})
         th.join(20)
         t('resumed: the held request is sent and answered, and its row says how long it was held',
