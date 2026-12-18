@@ -132,9 +132,10 @@ def _record(now):
 def _load_opts(model, own, fams):
     """What `model` loads with now: a family's settings as they are (they may have changed since it was asked for or
     recorded), else its own (key, context, parallel)."""
-    f = fams.get(model)
+    base = llmshare.family(model)
+    f = fams.get(base)
     if isinstance(f, dict) and f.get('kind') != 'embedding':
-        return f.get('key') or model, int(f.get('context') or 32768), int(f.get('parallel') or 4)
+        return f.get('key') or base, int(f.get('context') or 32768), int(f.get('parallel') or 4)
     return tuple(own)
 
 
@@ -158,12 +159,26 @@ def _prints(rec):
     return dict(requests={k: _print(r) for k, r in rec['requests'].items()}, wanted=(rec['switched'] or {}).get('wanted'))
 
 
-def _as_asked(model, key, context, parallel, chat):
-    """Whether `model` is loaded with these options (models.load's check, recycle.drift): a family's first copy is enough
-    (the instance manager adds the rest), unless another copy is listed under another model key (the family is changing
-    model); a copy LM Studio still lists as loading is not."""
+def _target_id(model, fams):
+    """Identifier to restore for `model`: its family base id when configured as a chat family, else its own id."""
+    base = llmshare.family(model)
+    f = fams.get(base)
+    return base if isinstance(f, dict) and f.get('kind') != 'embedding' else model
+
+
+def _as_asked(model, key, context, parallel, chat, fams=None):
+    """Whether `model` is loaded with these options (models.load's check, recycle.drift): for a configured chat family, any
+    non-loading copy is enough (the instance manager adds the rest), unless another copy is listed under another model key
+    (the family is changing model); any unconfigured model matches only its exact instance id; a copy LM Studio still lists
+    as loading is not."""
     from . import recycle
-    want, mine = dict(key=key, context=context, parallel=parallel), [x for x in chat if llmshare.family(x['id']) == llmshare.family(model)]
+    want = dict(key=key, context=context, parallel=parallel)
+    base = llmshare.family(model)
+    if fams is None: fams = llmshare.settings().get('families') or {}
+    f = fams.get(base)
+    if not (isinstance(f, dict) and f.get('kind') != 'embedding'):
+        return any(x['id'] == model and x.get('state') != 'LOADING' and not recycle.drift(x, want) for x in chat)
+    mine = [x for x in chat if llmshare.family(x['id']) == base]
     return (any(x.get('state') != 'LOADING' and not recycle.drift(x, want) for x in mine)
             and not any(recycle.drift(x, dict(key=key)) for x in mine))
 
@@ -172,8 +187,13 @@ def _left(before, loads, fams, rows):
     """How the models differ from before the requests' switches: (the entries of `before` not loaded with their options,
     the models loaded that are not in it)."""
     chat = llmshare.chat_rows(rows, fams)
-    missing = [b for b in before if not _as_asked(b, *_load_opts(b, loads[b], fams), chat)]
-    return missing, sorted({llmshare.family(x['id']) for x in chat} - set(before))
+    missing = [b for b in before if not _as_asked(b, *_load_opts(b, loads[b], fams), chat, fams)]
+    cfg_fams = {llmshare.family(b) for b in before
+                if isinstance(fams.get(llmshare.family(b)), dict) and fams[llmshare.family(b)].get('kind') != 'embedding'}
+    keep_ids = set(before)
+    extra = sorted({llmshare.family(x['id']) for x in chat
+                    if llmshare.family(x['id']) not in cfg_fams and x['id'] not in keep_ids})
+    return missing, extra
 
 
 def _extra(s, extra):
@@ -223,9 +243,10 @@ def _disturbs(first, loads, fams, rows):
     over, `first` included."""
     from . import models
     key, context, parallel = _load_opts(first, loads[first], fams)
-    drop = set(models.plan(first, context, parallel, rows, key)[1])
+    target = _target_id(first, fams)
+    drop = set(models.plan(target, context, parallel, rows, key)[1])
     return sorted({llmshare.family(x['id']) for x in llmshare.chat_rows(rows, fams)
-                   if x.get('state') == 'LOADING' and (x['id'] in drop or llmshare.family(x['id']) == first)})
+                   if x.get('state') == 'LOADING' and (x['id'] in drop or llmshare.family(x['id']) == llmshare.family(first))})
 
 
 def _loading(entries, chat):
@@ -307,7 +328,7 @@ def put(project, model, queued, why='', context=None, parallel=None, rid=None, p
             return 200, _answer(key, dict(r, state='waiting', words='another call for this request came while it was checked'), fams)
         s = rec['switching']
         if s: r.update(state='waiting', words=f"a switch to {s['model']} is under way")   # it may fail and load back what was there
-        elif _as_asked(model, *_opts(r, fams), llmshare.chat_rows(llmshare.loaded(), fams)): r.update(state='ready', words=f'{model} is loaded')
+        elif _as_asked(model, *_opts(r, fams), llmshare.chat_rows(llmshare.loaded(), fams), fams): r.update(state='ready', words=f'{model} is loaded')
         else: r.update(state='waiting', words='waiting for the instance manager')
         if old and old['model'] == model: r['at'] = old['at']
         rec['seq'] += 1; r['seq'] = rec['seq']
@@ -365,7 +386,7 @@ def _assess(rec, rows, last, now):
             sw = None                                    # switched away from it by other means (localmodels use, LM Studio)
     states, protect, pending, action = {}, {}, [], None
     for k, r in sorted(rec['requests'].items(), key=lambda kv: (-kv[1]['queued'], kv[1]['at'])):
-        if _as_asked(r['model'], *_opts(r, fams), chat):
+        if _as_asked(r['model'], *_opts(r, fams), chat, fams):
             states[k] = ('ready', f"{r['model']} is loaded")
             protect.setdefault(llmshare.family(r['model']), r['project'])
         else: pending.append(k)
@@ -446,26 +467,61 @@ def _interrupted(now, stamp, wanted=None):
 
 
 def _load_each(todo, loads, fams, after, stop, locked=False):
-    """Load each entry's first copy beside what is loaded (the instance manager adds a family's other copies), each only
-    while stop() gives no reason to stop, holding the model switch's lock (unless the caller holds it: locked) and the
+    """Load each entry beside what is loaded (every replica of a configured family, or the entry's own replica id), each
+    only while stop() gives no reason to stop, holding the model switch's lock (unless the caller holds it: locked) and the
     swap lock. -> (words, {entry: why it failed to load}, [entries loaded])."""
-    from . import models
+    from . import models, recycle
     did, bad, done = [], {}, []
     if not todo: return did, bad, done
     with contextlib.ExitStack() as held:
         if not locked: held.enter_context(llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')))
         if not held.enter_context(llmshare.swapping(wait=120)):
             return [f"{', '.join(todo)}: not loaded back after {after} (another model swap was under way)"], bad, done
+        rows_now, whole_now = llmshare.loaded(fresh=True, force=True, sure=True)
+        if not whole_now:
+            return [f"{', '.join(todo)}: not loaded back after {after} (LM Studio's listing could not be read)"], bad, done
+        existing = {r['id']: r for r in rows_now}
+        started, stopped = False, False
         for n, b in enumerate(todo):
-            why = stop()
-            if not why and not n:
-                models.ensure_server(f'after {after}')
-                why = stop()                             # starting LM Studio's server can take a while
-            if why: did.append(f"{', '.join(todo[n:])}: not loaded back after {after} ({why})"); break
             key, context, parallel = _load_opts(b, loads[b], fams)
-            ok, out = models.load(key, b, context, parallel)
-            if ok: done.append(b); did.append(f'{b} loaded back after {after}')
-            else: bad[b] = str(out)[-200:]; did.append(f'loading {b} back after {after} failed: {bad[b]}')
+            target = _target_id(b, fams)
+            f = fams.get(target)
+            copies = (llmshare.copy_ids(target, f.get('copies', 1))
+                      if isinstance(f, dict) and llmshare.family(target) == target and f.get('kind') != 'embedding' else [target])
+            want_opt = dict(key=key, context=context, parallel=parallel)
+            for ci, c in enumerate(copies):
+                if c in existing:
+                    row_c = existing[c]
+                    if row_c.get('state') == 'LOADING':
+                        did.append(f'{c}: already loading; skipped load-back after {after}')
+                        break
+                    d = recycle.drift(row_c, want_opt)
+                    if not d: continue
+                    msg = f'{c} is already loaded with {d}'
+                    if ci == 0: bad[b] = msg
+                    did.append(f'loading {c} back after {after} failed: {msg}')
+                    break
+                why = stop()
+                if not why and not started:
+                    models.ensure_server(f'after {after}')
+                    started = True
+                    why = stop()                             # starting LM Studio's server can take a while
+                if why:
+                    rest = copies[ci:] + todo[n + 1:] if ci else todo[n:]
+                    did.append(f"{', '.join(rest)}: not loaded back after {after} ({why})")
+                    stopped = True
+                    break
+                ok, out = models.load(key, c, context, parallel)
+                if ok:
+                    existing[c] = dict(id=c, key=key, state='IDLE', context=context, parallel=parallel)
+                    if b not in done: done.append(b)
+                    did.append(f'{c} loaded back after {after}')
+                else:
+                    msg = str(out)[-200:]
+                    if ci == 0: bad[b] = msg
+                    did.append(f'loading {c} back after {after} failed: {msg}')
+                    break
+            if stopped: break
     llmshare.loaded(fresh=True)
     return did, bad, done
 
@@ -491,7 +547,7 @@ def _restore(before, loads, fams, bad, said, stop, skip):
         why = stop()
         if why: return [f"{', '.join(missing or [first])}: not loaded again ({why})"]
         key, context, parallel = _load_opts(first, loads[first], fams)
-        code, words = models.use(key, first, context, parallel, project=llmshare.mark, hold=stop)
+        code, words = models.use(key, _target_id(first, fams), context, parallel, project=llmshare.mark, hold=stop)
         if code:
             if code == 1: bad[first] = words
             return [f'could not load {first} again: {words}']
@@ -522,9 +578,10 @@ def _switch(k, r, sw, rows, drop, seen, now, expect):
     else:
         before, loads = [], {}
         for x in llmshare.chat_rows(rows, fams):
-            b = llmshare.family(x['id'])
-            if b not in loads: before.append(b); loads[b] = [x.get('key') or b, int(x.get('context') or 32768), int(x.get('parallel') or 4)]
-        before.sort(key=lambda b: (b not in fams, b))
+            fam = llmshare.family(x['id'])
+            b = fam if isinstance(fams.get(fam), dict) and fams[fam].get('kind') != 'embedding' else x['id']
+            if b not in loads: before.append(b); loads[b] = [x.get('key') or fam, int(x.get('context') or 32768), int(x.get('parallel') or 4)]
+        before.sort(key=lambda b: (llmshare.family(b) not in fams, llmshare.family(b), b != llmshare.family(b), len(b), b))
     bad, said = {}, []
     with _marked(now, model, drop, expect) as ok:
         if not ok: return _unswitched(now, model, 'the switch requests changed as the instance manager chose this one: it chooses again')
@@ -596,16 +653,17 @@ def _back(sw, rows, now, seen, expect):
                 if bad: s.update(fails=1 if loaded else s['fails'] + 1, unsure=loaded is None, said=[], erred=True)   # in a row since it last loaded one
     if first in missing or extra:
         key, context, parallel = _load_opts(first, loads[first], fams)
-        drop = models.plan(first, context, parallel, rows, key)[1]
+        target = _target_id(first, fams)
+        drop = models.plan(target, context, parallel, rows, key)[1]
         why = llmshare.swap_blockers(drop, note=False, project=llmshare.mark) if drop else []
         if why: note('; '.join(why)); return []
-        with _marked(now, first, drop, expect) as ok:
+        with _marked(now, target, drop, expect) as ok:
             if not ok: return []
             prev = maint.last_use()
-            at = maint.use_started(first, True, by=BY, seen=seen)
+            at = maint.use_started(target, True, by=BY, seen=seen)
             if not at: return []
             _phase(now, 'back', mine in extra)           # from here only the requests' model, while listed, is theirs to unload
-            code, words = models.switch_to(key, first, context, parallel, serve=True, auto=True, at=at, restore=lambda: [])
+            code, words = models.switch_to(key, target, context, parallel, serve=True, auto=True, at=at, restore=lambda: [])
         if code == 3:
             maint.use_withdrawn(at, prev); _phase(now, sw['phase'], sw['unload']); note(_refusal(words)); return []
         if code:

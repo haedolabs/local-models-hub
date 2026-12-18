@@ -566,6 +566,69 @@ def switch_requests(box):
         t('every family loaded before the switches loads back, also when a request asked for one of them',
           went == [third] and back == [B, B + ':2'] and ids() == [B, B + ':2', small] and demand.view()['switched'] is None,
           (went, back, here, demand.view()))
+        alias = 'z-alias/model'
+        here[:] = [as_loaded(B), as_loaded(B + ':2'), as_loaded(alias, 4096, 1, key=small), as_loaded(alias + ':2', 4096, 1, key=small)]
+        demand.put('proj-r1', third, 2, context=4096, parallel=1, rid='r1', pid=me); demand.step()
+        went_r1 = ids()
+        demand.put('proj-r1', third, 0, rid='r1', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('switch-request restore reloads unconfigured numbered replicas under their own ids',
+          went_r1 == [third] and ids() == [B, B + ':2', alias, alias + ':2'] and demand.view()['switched'] is None,
+          (went_r1, here, demand.view()))
+        here[:] = [as_loaded(alias + ':2', 4096, 1, key=small)]
+        demand.put('proj-r2', third, 2, context=4096, parallel=1, rid='r2', pid=me); demand.step()
+        went_r2 = ids()
+        demand.put('proj-r2', third, 0, rid='r2', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('switch-request restore reloads a lone unconfigured numbered replica under its own id',
+          went_r2 == [third] and ids() == [alias + ':2'] and demand.view()['switched'] is None,
+          (went_r2, here, demand.view()))
+        conf['families'][small] = dict(key=small, copies=2, context=4096, parallel=1, recycle=False)
+        t('_load_opts uses a configured family settings even when given a numbered replica id',
+          demand._load_opts(small + ':2', ['old/key', 2048, 2], conf['families']) == (small, 4096, 1))
+        here[:] = [as_loaded(B), as_loaded(B + ':2'), as_loaded(small, 4096, 1), as_loaded(small + ':2', 4096, 1)]
+        demand.put('proj-r3', third, 2, context=4096, parallel=1, rid='r3', pid=me); demand.step()
+        demand.put('proj-r3', third, 0, rid='r3', pid=me)
+        demand.step(now=later(demand.REVERT_AFTER + 1))
+        t('switch-request restore reloads every replica of a secondary configured family',
+          ids() == [B, B + ':2', small, small + ':2'] and demand.view()['switched'] is None,
+          (here, demand.view()))
+        here[:] = []
+        tried_c2 = []
+        def ok_first_fail_second(key, ident, context, parallel):
+            tried_c2.append(ident)
+            if ident == B:
+                here.append(as_loaded(B))
+                return True, 'ok'
+            return False, 'engine refused'
+        load.side_effect = ok_first_fail_second
+        _, bad_c2, done_c2 = demand._load_each([B], {B: [B, 4096, 4]}, conf['families'], 'test', lambda: None)
+        load.side_effect = h.loading
+        t('_load_each tries secondary replicas and does not mark a configured family failed when only a secondary replica failed',
+          tried_c2 == [B, B + ':2'] and B in done_c2 and B not in bad_c2, (tried_c2, done_c2, bad_c2))
+        t('_left handles numbered unconfigured replicas and keeps a configured family protected while a numbered replica serves',
+          demand._left([alias, alias + ':2'], {alias: [small, 4096, 1], alias + ':2': [small, 4096, 1]}, {},
+                       [as_loaded(alias + ':2', 4096, 1, key=small)]) == ([alias], [])
+          and demand._left([alias + ':2'], {alias + ':2': [small, 4096, 1]}, {},
+                           [as_loaded(alias + ':2', 4096, 1, key=small), as_loaded(alias, 4096, 1, key=other)]) == ([], [alias])
+          and demand._as_asked(B, B, 4096, 4, [as_loaded(B + ':2')], conf['families']))
+        z_fams1 = {alias: dict(key=small, copies=1, context=4096, parallel=1, recycle=False)}
+        z_fams2 = {alias: dict(key=small, copies=2, context=4096, parallel=1, recycle=False)}
+        t('_left recognizes a saved numbered replica once its family is configured',
+          demand._left([alias + ':2'], {alias + ':2': [small, 4096, 1]}, z_fams1, [as_loaded(alias, 4096, 1, key=small)]) == ([], [])
+          and demand._left([alias, alias + ':2'], {alias: [small, 4096, 1], alias + ':2': [small, 4096, 1]}, z_fams1, [as_loaded(alias, 4096, 1, key=small)]) == ([], []))
+        here[:] = []; tried_z = []
+        load.side_effect = lambda k, i, c, p: (tried_z.append(i), (True, 'ok'))[1]
+        _, bad_z1, _ = demand._load_each([alias + ':2'], {alias + ':2': [small, 4096, 1]}, z_fams1, 'test', lambda: None)
+        tried_z2 = []
+        load.side_effect = lambda k, i, c, p: (tried_z2.append(i), (True, 'ok'))[1]
+        _, bad_z2, _ = demand._load_each([alias, alias + ':2'], {alias: [small, 4096, 1], alias + ':2': [small, 4096, 1]}, z_fams2, 'test', lambda: None)
+        here[:] = [as_loaded(B + ':2', 2048, 4)]
+        load.side_effect = h.loading
+        _, bad_dr, done_dr = demand._load_each([B], {B: [B, 4096, 4]}, conf['families'], 'test', lambda: None)
+        t('_load_each uses current family copy ids, avoids duplicate loads in one pass, and does not mark a family failed for a drifted secondary replica',
+          tried_z == [alias] and not bad_z1 and tried_z2 == [alias, alias + ':2'] and not bad_z2 and B in done_dr and B not in bad_dr,
+          (tried_z, bad_z1, tried_z2, bad_z2, done_dr, bad_dr))
         del conf['families'][small]; disk.pop()
 
     for bad in ('[', '[]', json.dumps({'requests': {'x': 'y'}, 'switched': 3, 'hand': [], 'failed': 'z'})):
