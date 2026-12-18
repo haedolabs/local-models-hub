@@ -93,6 +93,7 @@ def _cached(key, seconds, fn, screens=False):
         hit = _cache.get(key)
         if hit and time.time() - hit[0] < seconds and hit[2] == look(): return hit[1]
         val, tag = names.steady(fn) if screens else (fn(), None)
+        if screens and tag is None: return val                     # computed with every name hidden: not kept
         _cache[key] = (time.time(), val, tag)
         return val
 

@@ -64,7 +64,7 @@ def every(key, seconds, fn, screens=False):
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < seconds and hit[2] == look(): return hit[1]
     val, tag = names.steady(fn) if screens else (fn(), None)
-    _cache[key] = (time.time(), val, tag)
+    if not (screens and tag is None): _cache[key] = (time.time(), val, tag)   # one computed with every name hidden is not kept
     return val
 
 
@@ -582,6 +582,11 @@ def pool(m=None, ps=None):
 
 
 def snapshot():
+    """The terminal dash's reading, all of it computed while what the screens show held still (names.steady)."""
+    return names.steady(_snapshot)[0]
+
+
+def _snapshot():
     extra = {}
     for title, fn in PROVIDERS:
         try: extra[title] = fn()

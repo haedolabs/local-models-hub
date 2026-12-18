@@ -120,6 +120,12 @@ def _peers_up():
 
 
 def status():
+    """The status tool, all of it computed while what the screens show held still (names.steady)."""
+    from . import names
+    return names.steady(_status)[0]
+
+
+def _status():
     from . import recycle, sessions
     s = dict(time=time.strftime('%H:%M:%S'), door=dash.door(), lmstudio=dash.lmstudio(), users=dash.users(),
              last_hour=dash.last_hour())

@@ -37,6 +37,7 @@ def _state_paths(root):
 _cache = {'rev': None, 'data': {}}                        # names.json as last read
 _present = {'rev': None, 'data': {}}                      # present.json likewise ({}: screenshot mode off)
 _look_lock = threading.Lock()                            # one look at a time: a slower one never puts back what it read over a newer one
+_shut = threading.local()                                # depth: this thread computes with every name hidden (steady)
 OTHER = 'other'                                          # what a project not kept is called in screenshot mode
 
 
@@ -67,10 +68,13 @@ def _look(path, seen, empty):
         return dict(seen)
 
 
+def _hidden(): return getattr(_shut, 'depth', 0) > 0
+
+
 def _shot(d):
-    """Screenshot mode as present.json's data says it is now (presenting); data None, the file there but not read: on, with
-    no project kept."""
-    if d is None: return dict(until=time.time() + 60, keep=[], unread=True)
+    """Screenshot mode as present.json's data says it is now (presenting); data None, the file there but not read, or a
+    computation that hides every name (steady): on, with no project kept."""
+    if d is None or _hidden(): return dict(until=time.time() + 60, keep=[], unread=True)
     return d if float(d.get('until') or 0) > time.time() else None
 
 
@@ -90,13 +94,17 @@ def screen_key():
 
 def steady(fn, tries=4):
     """fn()'s value for the screens, computed while what they show held still: screen_key, looked at before and after, and
-    fn computed again when it changed meanwhile (at most `tries` times). -> (value, the key it was computed under)."""
+    fn computed again when it changed meanwhile. When it kept changing `tries` times, fn is computed once more with every
+    name hidden, as screenshot mode hides a project it does not keep. -> (value, the key it was computed under, or None for
+    a value computed with every name hidden, which no cache keeps)."""
     key = screen_key()
     for _ in range(tries):
         val, was = fn(), key
         key = screen_key()
-        if key == was: break
-    return val, was
+        if key == was: return val, was
+    _shut.depth = getattr(_shut, 'depth', 0) + 1
+    try: return fn(), None
+    finally: _shut.depth -= 1
 
 
 def set_present(minutes, keep):
@@ -119,8 +127,8 @@ def _load():
     return _look(FILE, _cache, {})['data']
 
 
-def _entry(key):
-    v = ((_load() or {}).get('projects') or {}).get(key)
+def _entry(d, key):
+    v = (d.get('projects') or {}).get(key)
     if isinstance(v, str): return dict(name=v, private=False, labels={})
     if isinstance(v, dict):
         return dict(name=v.get('name') if isinstance(v.get('name'), str) else None, private=bool(v.get('private')),
@@ -131,11 +139,11 @@ def _entry(key):
 def _resolve(raw):
     """-> (shown name, private, labels): the entry for what is seen, then the one for the name it shows as; while names.json
     is there but cannot be read, no project's name, as screenshot mode shows a project it does not keep."""
-    raw = raw or '?'
-    if _load() is None: return OTHER, True, {}
-    a = _entry(raw)
+    raw, d = raw or '?', _load()                         # one read for every entry it takes
+    if d is None or _hidden(): return OTHER, True, {}
+    a = _entry(d, raw)
     shown = a['name'] or raw
-    b = _entry(shown) if shown != raw else dict(name=None, private=False, labels={})
+    b = _entry(d, shown) if shown != raw else dict(name=None, private=False, labels={})
     pm = presenting()
     if pm and shown not in pm.get('keep', ()) and raw not in pm.get('keep', ()): return OTHER, True, {}   # screenshot mode
     return shown, a['private'] or b['private'], {**b['labels'], **a['labels']}
@@ -311,12 +319,19 @@ def run(g):
 def _save(d):
     os.makedirs(os.path.dirname(FILE), exist_ok=True)
     llmshare._write(FILE, d)
-    _cache['mtime'] = None
+    _cache['rev'] = None
+
+
+def _settings():
+    """names.json's data to change: refused while it is there but cannot be read, so that no change writes over what it holds."""
+    d = _load()
+    if d is None: raise OSError(f'{FILE} is there but cannot be read: nothing changed')
+    return json.loads(json.dumps(d))
 
 
 def _edit(key, change):
     with llmshare.flocked(FILE + '.lock'):
-        d = json.loads(json.dumps(_load() or {}))
+        d = _settings()
         ps = d.setdefault('projects', {})
         v = ps.get(key)
         e = dict(name=v) if isinstance(v, str) else dict(v) if isinstance(v, dict) else {}
@@ -349,7 +364,7 @@ def forget(project_name, as_seen=None):
     key = llmshare.clean(project_name, 120)
     if as_seen is None:
         with llmshare.flocked(FILE + '.lock'):
-            d = json.loads(json.dumps(_load() or {}))
+            d = _settings()
             (d.get('projects') or {}).pop(key, None); _save(d)
         return
 

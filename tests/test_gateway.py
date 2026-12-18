@@ -1213,6 +1213,45 @@ def run(box, transport_only=False):
         jobs = [j.get('job') for j in (job.get('batch') or {}).get('now') or []]
         t("a private project's job with no label shows under a generic name: every screen gets text for it",
           bool(jobs) and all(isinstance(j, str) and j and 'extract' not in j for j in jobs), job)
+        names_as_another_process({'alpha': {'name': 'Alpha'}, 'Alpha': {'private': True}}, time.time() + 120)
+        real_load, reads = _names._load, []
+        def flaky():
+            reads.append(1); return real_load() if len(reads) == 1 else None
+        with patch.object(_names, '_load', side_effect=flaky): during = _names.private('alpha')
+        t("a project's display settings come from one read: a read that fails partway never shows a private project as public",
+          during is True and _names.private('alpha') is True, (during, len(reads)))
+        flips = []
+        def flipping():
+            keep = (_names.presenting() or {}).get('keep')
+            flips.append(keep)
+            as_another_process(['music'] if len(flips) % 2 else ['jazz'], time.time() + 130 + len(flips))
+            return keep
+        try:
+            got = web._cached('flip', 60, flipping, screens=True)
+            cached = 'flip' in web._cache
+        finally: _names.present_off(); web._cache.pop('flip', None)
+        t("a cached view whose screenshot mode keeps changing while it is computed is computed with no project named, and not kept",
+          got == [] and not cached, (got, flips, cached))
+        from localmodels import dash
+        turned = {}
+        def hour_turns_it_on():
+            if not turned: turned['on'] = True; as_another_process([], time.time() + 150)
+            return []
+        try:
+            with patch.object(dash, 'users', side_effect=lambda: [dict(project=_names.project('alpha'))]), \
+                 patch.object(dash, 'last_hour', side_effect=hour_turns_it_on), patch.object(dash, 'recent_sessions', return_value=[]):
+                snap = dash.snapshot()
+        finally: _names.present_off()
+        t("the terminal dashboard's and MCP status's snapshot is taken whole while screenshot mode holds still: none of it names a project once it is on",
+          turned and [u.get('project') for u in snap.get('users') or []] == ['other'], snap.get('users'))
+        names_as_another_process({'alpha': {'name': 'Alpha', 'private': True}}, time.time() + 160)
+        with open(_names.FILE) as f: held = f.read()
+        with patch.object(_names, '_load', return_value=None):
+            try: _names.set_project('beta', 'Beta'); refused = False
+            except OSError: refused = True
+        with open(_names.FILE) as f: now_held = f.read()
+        t("a name set while the display settings cannot be read is refused: what they hold is never written over",
+          refused and now_held == held, (refused, now_held))
         if kept_on is None: os.remove(maint.SWITCHING)
         else:
             with open(maint.SWITCHING, 'w') as f: f.write(kept_on)
@@ -1220,7 +1259,7 @@ def run(box, transport_only=False):
         if kept is None: os.remove(_names.FILE)
         else:
             with open(_names.FILE, 'w') as f: f.write(kept)
-        _names._cache['mtime'] = None
+        _names._cache.update(rev=None, data={})
 
         print('the door: switch requests from queued work (GET and POST /hub/switch-requests)')
         from localmodels import demand
