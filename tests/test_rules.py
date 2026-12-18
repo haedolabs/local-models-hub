@@ -42,6 +42,9 @@ def served(copy, n, written_each=2500, prompt_each=4000, since=None, hours=2.0):
 def row(i, state='IDLE', context=65536): return dict(id=i, key=B, state=state, size='37.75 GB', context=context, parallel=4)
 
 
+def big_gpu(): return dict(limit_gb=96.0, set=True, total_gb=128.0, boot=True)
+
+
 def reset(since):
     if os.path.exists(llmshare.REQUESTS): os.remove(llmshare.REQUESTS)
     recycle._counts.update(at=0.0, by={})
@@ -472,7 +475,7 @@ def test_server_probe(box):
 def test_keep(box):
     print('the keeper in the sandbox: missing copies, the recycle, a crash during a recycle')
     from localmodels import llmshare as L, models
-    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok
+    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.gpu
     L.read_ok = lambda: True
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=dict(tokens=800000, soft=560000, before_batch=0.5))}
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -488,7 +491,7 @@ def test_keep(box):
     def fake_unload(ident, takes=None):                    # takes: the instance LM Studio unloads instead (a name resolved by model key)
         unloads.append(ident); api['ids'] = {k: v for k, v in api['ids'].items() if k != (takes or ident)}; return True, ''
     models.load, models.unload = fake_load, fake_unload
-    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     reset(time.time() - 3600)
     t('a whole listing: nothing to do', models.keep() == [] and not loads)
     listings[:] = [[row(B)]]; busy['held'] = {L._safe(C2): 1}
@@ -552,7 +555,7 @@ def test_keep(box):
     words = models.keep()
     t('...so it is not unloaded again for the old count, and no recycle is recorded for it',
       not unloads and len([r for r in crashes.records(1) if r.get('event') == 'recycled']) == n0, (unloads, words))
-    L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok = real
+    L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.gpu = real
     with crashes._state() as st: st['down'] = {}
 
 
@@ -561,7 +564,7 @@ def test_embedding(box):
     from localmodels import admission, llmshare as L, maint, models, watchdog
     E = 'text-embedding-made-up-v1'
     real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-            crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers, models.downloaded)
+            crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers, models.downloaded, models.gpu)
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False), E: dict(key=E, kind='embedding', context=2048)}
     L.read_ok, L.settings = (lambda: True), (lambda: dict(families=fam, batch_at_once=8, headroom_gb=8))
     models.downloaded = lambda: [dict(type='llm', modelKey=B, sizeBytes=10 * 2**30), dict(type='embedding', modelKey=E, sizeBytes=84 * 2**20),
@@ -578,7 +581,7 @@ def test_embedding(box):
         loads.append(ident); crashes.loaded_now([ident]); api['ids'] = dict(api['ids'], **{ident: context or 2048}); return True, 'ok'
     def fake_unload(ident): unloads.append(ident); api['ids'].pop(ident, None); return True, ''
     models.load, models.unload, models._size_of = fake_load, fake_unload, (lambda key: 0.08)
-    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     ps_ok, L._ps['ok'] = L._ps['ok'], True
     try:
         reset(time.time() - 600)
@@ -666,7 +669,7 @@ def test_embedding(box):
           and '--parallel' not in args[0], args)
     finally:
         (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-         crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers, models.downloaded) = real
+         crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers, models.downloaded, models.gpu) = real
         L._ps['ok'] = ps_ok
         with crashes._state() as st: st['down'] = {}; st.pop('embed', None)
 
@@ -697,7 +700,7 @@ def test_key_drift(box):
     from localmodels import llmshare as L, models
     K2 = 'lmstudio-community/qwen3.6-35b-a3b-mlx'
     real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-            crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off)
+            crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off, models.gpu)
     fam = {B: dict(key=K2, copies=2, context=65536, parallel=4, recycle=dict(tokens=800000, soft=560000, before_batch=0.5))}
     L.read_ok = lambda: True
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -720,7 +723,7 @@ def test_key_drift(box):
     def fake_unload(ident):
         unloads.append(ident); held.pop(ident, None); return True, f'{ident} unloaded'
     models.load, models.unload = fake_load, fake_unload
-    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     ps_ok, L._ps['ok'] = L._ps['ok'], True
     try:
         t('a replica listed under another model key drifts, and the words say which', 'model key' in (recycle.drift(krow(B), fam[B]) or '')
@@ -852,7 +855,7 @@ def test_key_drift(box):
         t('a load that LM Studio lists under another model key is not a success', not ok_ and 'model key' in out, out)
     finally:
         (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-         crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off) = real
+         crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off, models.gpu) = real
         L._ps['ok'] = ps_ok
         with crashes._state() as st: st['down'] = {}; st.get('recycle', {})['held'] = {}
 
@@ -863,7 +866,7 @@ def test_crash_key_safety(box):
     K2 = 'lmstudio-community/qwen3.6-35b-a3b-mlx'
     K3 = 'lmstudio-community/qwen3.6-35b-a3b-v2'
     real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-            crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off)
+            crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off, models.gpu)
     fam = {B: dict(key=K2, copies=2, context=65536, parallel=4, recycle=dict(tokens=800000, soft=560000, before_batch=0.5))}
     L.read_ok = lambda: True
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -900,7 +903,7 @@ def test_crash_key_safety(box):
         unloads.append(ident); held.pop(ident, None); return True, f'{ident} unloaded'
 
     models.load, models.unload = fake_load, fake_unload
-    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     ps_ok, L._ps['ok'] = L._ps['ok'], True
 
     def clear_state():
@@ -1235,7 +1238,7 @@ def test_crash_key_safety(box):
         L.loaded, models.free_gb = orig_loaded, (lambda: 100.0)
     finally:
         (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-         crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off) = real
+         crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off, models.gpu) = real
         L._ps['ok'] = ps_ok
         with crashes._state() as st:
             st['down'] = {}
@@ -1245,7 +1248,7 @@ def test_crash_key_safety(box):
 def test_swap_away(box):
     print('a swap to another model: the family it unloads is not read as crashed, and is not loaded back')
     from localmodels import llmshare as L, models
-    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.downloaded
+    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.downloaded, models.gpu
     O = 'other/model'
     L.read_ok = lambda: True
     L.settings = lambda: dict(families={B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False)}, batch_at_once=8, headroom_gb=8)
@@ -1258,7 +1261,7 @@ def test_swap_away(box):
     loads = []
     models.load = lambda key, ident, context, parallel: (loads.append(ident), crashes.loaded_now([ident]), api['ids'].update({ident: context}), (True, 'ok'))[3]
     models.unload = lambda ident: (api['ids'].pop(ident, None), (True, f'{ident} unloaded'))[1]   # the REST API: LM Studio's log says only "Received request"
-    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     ps_ok, L._ps['ok'] = L._ps['ok'], True                    # the listing above stands for a good `lms ps`
     try:
         reset(time.time() - 600)
@@ -1270,7 +1273,7 @@ def test_swap_away(box):
           code == 0 and loads == [O] and len([r for r in crashes.records(1) if r.get('event') == 'crash']) == n0 and not st.get('down')
           and not st['seen'].get(B, {}).get('loaded') and not st['seen'].get(C2, {}).get('loaded'), (code, words, loads, did, st.get('down')))
     finally:
-        L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.downloaded = real
+        L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.downloaded, models.gpu = real
         L._ps['ok'] = ps_ok
 
 
@@ -1855,7 +1858,7 @@ def test_maintenance(box):
     maint.end()
 
     print('maintenance and the keeper: it stands down while on, and puts the models back after')
-    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok
+    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.gpu
     L.read_ok = lambda: True
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False)}
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -1867,7 +1870,7 @@ def test_maintenance(box):
     loads, starts = [], []
     models.load = lambda key, ident, context, parallel: (loads.append(ident), crashes.loaded_now([ident]), (True, 'ok'))[2]
     models.unload = lambda ident: (True, '')
-    models._lms, models.free_gb = (lambda *a, **k: (True, '')), (lambda: 100.0)
+    models._lms, models.free_gb, models.gpu = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu
     models.ensure_server = lambda *a, **k: starts.append(1) or True
     reset(time.time() - 600)
     crashes_before = sum(1 for l in open(crashes.RECORD) if '"crash"' in l) if os.path.exists(crashes.RECORD) else 0
@@ -1883,7 +1886,7 @@ def test_maintenance(box):
       loads == [B] and starts and any('reloaded after maintenance' in w for w in words), (loads, words))
     crashes_after = sum(1 for l in open(crashes.RECORD) if '"crash"' in l) if os.path.exists(crashes.RECORD) else 0
     t('nothing that went away during maintenance is recorded as a crash', crashes_after == crashes_before, (crashes_before, crashes_after))
-    L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok = real
+    L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.gpu = real
 
 
 def test_switch_off(box):
@@ -1891,7 +1894,7 @@ def test_switch_off(box):
     from localmodels import llmshare as L, maint, models
     maint.OFF, maint.SWITCHING = os.path.join(box, 'off.json'), os.path.join(box, 'switching.json')
     real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-            models.server_up, crashes.MISS, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers)
+            models.server_up, crashes.MISS, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers, models.gpu)
     L.read_ok = lambda: True
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False)}
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -1910,7 +1913,7 @@ def test_switch_off(box):
         unloads.append(ident); took = C2 if ident == B and C2 in api['ids'] else ident
         api['ids'] = {k: v for k, v in api['ids'].items() if k != took}; return True, ''
     models.load, models.unload = fake_load, fake_unload
-    models._lms, models.free_gb, models.server_up = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.server_up = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     models.ensure_server = lambda *a, **k: starts.append(1) or True
     reset(time.time() - 600)
     crashes_before = sum(1 for l in open(crashes.RECORD) if '"crash"' in l) if os.path.exists(crashes.RECORD) else 0
@@ -1954,7 +1957,7 @@ def test_switch_off(box):
     t('nothing unloaded while off is recorded as a crash', crashes_after == crashes_before, (crashes_before, crashes_after))
     t('on when not off: says so, loads nothing', models.switch_on() == ['the local models were not switched off'] and loads == [B])
     (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-     models.server_up, crashes.MISS, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers) = real
+     models.server_up, crashes.MISS, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers, models.gpu) = real
 
 def test_watchdog():
     print("the watchdog: an instance still listed whose engine stopped (LM Studio's log), read per instance")
@@ -2011,7 +2014,7 @@ def test_watchdog():
 def test_stalls(box):
     print('a stalled instance: out of routing, reloaded without a drain (its older sibling first), at most 3 an hour; a failed drain holds back no sibling')
     from localmodels import llmshare as L, models, watchdog
-    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, L.SWAP_LOCK, L.read_ok, L.inflight
+    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, L.SWAP_LOCK, L.read_ok, L.inflight, models.gpu
     L.read_ok = lambda: True
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=dict(tokens=800000, soft=560000, before_batch=0.5))}
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -2030,7 +2033,7 @@ def test_stalls(box):
         took = order[0] if ident == B else ident
         unloads.append(took); order.remove(took); return True, ''
     models.load, models.unload = fake_load, fake_unload
-    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True)
     crashes.after_maintenance([row(B), row(C2)])               # a fresh picture: both loaded, nothing down, the log read from its end
     reset(time.time() - 600)
     now = time.time()
@@ -2097,7 +2100,7 @@ def test_stalls(box):
     with crashes._state() as st: st['recycle']['last'] = {}
     words = models.keep()
     t('...and copy 1 waits out its own pause', not unloads, (unloads, words))
-    L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, L.SWAP_LOCK, L.read_ok, L.inflight = real
+    L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, L.SWAP_LOCK, L.read_ok, L.inflight, models.gpu = real
     with crashes._state() as st: st['down'], st['stalled'], st['recycle'] = {}, {}, dict(job=None, last={}, fresh={}, retry_after=0, retry={})
 
 
@@ -2106,7 +2109,7 @@ def test_peers_only(box):
     from localmodels import llmshare as L, maint, models, peers
     maint.OFF, maint.SWITCHING = os.path.join(box, 'off-p.json'), os.path.join(box, 'switching-p.json')
     real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-            models.server_up, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers, peers.view, peers.capacity, L.parallel_of)
+            models.server_up, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers, peers.view, peers.capacity, L.parallel_of, models.gpu)
     L.read_ok = lambda: True
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False, load_at_start=True)}
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
@@ -2127,7 +2130,7 @@ def test_peers_only(box):
     def fake_unload(ident):
         unloads.append(ident); api['ids'] = {k: v for k, v in api['ids'].items() if k != ident}; return True, ''
     models.load, models.unload = fake_load, fake_unload
-    models._lms, models.free_gb, models.server_up, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True), (lambda *a, **k: True)
+    models._lms, models.free_gb, models.gpu, models.server_up, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), big_gpu, (lambda *a, **k: True), (lambda *a, **k: True)
     reset(time.time() - 600)
     t('on: at_once counts this Mac and the peer', L.at_once(B) == 12, L.at_once(B))
     code, body = models.switch_off(peers_only=True)
@@ -2167,7 +2170,7 @@ def test_peers_only(box):
     t('on: the record goes and the families loaded before are loaded again', maint.switched_off() is None and loads == [B], (loads, words))
     with crashes._state() as st: st['down'] = {}
     (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-     models.server_up, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers, peers.view, peers.capacity, L.parallel_of) = real
+     models.server_up, L.SWAP_LOCK, L.read_ok, L.inflight, L.swap_blockers, peers.view, peers.capacity, L.parallel_of, models.gpu) = real
 
 
 def test_privacy_check(box):

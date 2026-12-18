@@ -116,8 +116,9 @@ def run(box):
     def hour_passes():
         with crashes._state() as st: st['reloads'] = {}
     done, free = [], [100.0]
+    orig_gpu, default_gpu = models.gpu, (lambda: dict(limit_gb=96.0, set=True, total_gb=128.0, boot=True))
     models.load = lambda key, ident, context, parallel: (done.append((ident, context, parallel)), (True, 'ok'))[1]
-    models.free_gb, models._lms = lambda: free[0], lambda *a, **k: (True, '')
+    models.free_gb, models.gpu, models._lms = lambda: free[0], default_gpu, lambda *a, **k: (True, '')
     real = llmshare.loaded, llmshare.parallel_of
     llmshare.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i) for i, _, _ in done])
     with crashes._state() as st: st['logctx'] = {}
@@ -194,7 +195,7 @@ def run(box):
     crashes.swapped(B); crashes.watch([row(B), row(C2)]); hour_passes()
 
     print('the keeper on a dedicated Mac (a family with load_at_start): a load waits for the GPU wired limit, not for free memory')
-    shared, real_gpu = llmshare.settings, models.gpu
+    shared = llmshare.settings
     dedicated = lambda: dict(families={B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False, load_at_start=True)}, batch_at_once=8, headroom_gb=4)
     gpu = {'v': dict(limit_gb=96.0, set=True, total_gb=128.0, boot=True)}
     models.gpu = lambda: gpu['v']
@@ -220,7 +221,7 @@ def run(box):
     d = crashes._read(fresh=True).get('down', {}).get(B, {})
     t('a GPU limit that holds one: the first copy serves at once, the second waits for the limit, and the words say why',
       done == [(B, 65536, 4)] and d.get('state') == 'waiting for room' and 'GPU wired limit 40 GiB' in (d.get('why') or '') and crashes.down_copies(B) == {C2}, (done, d))
-    llmshare.settings, models.gpu, free[0] = shared, real_gpu, 100.0
+    llmshare.settings, models.gpu, free[0] = shared, default_gpu, 100.0
     crashes.swapped(B); crashes.watch([row(B), row(C2)]); hour_passes()
 
     print('the keeper on a dedicated Mac: a reboot, or new load settings for the family, reset crash recovery (a family left down loads at once)')
@@ -259,7 +260,7 @@ def run(box):
     t('...recorded with what changed', rec and 'context 65,536 → 32,768' in (rec[-1].get('why') or '') and 'parallel 4 → 2' in rec[-1]['why'], rec[-1:])
     crashed()
     t('...and its reload count starts again: the next crash is reloaded, not left down', done == [(B, 32768, 2)] and not crashes.down(), (done, crashes.down()))
-    llmshare.settings, models.gpu, llmshare.loaded, crashes.booted = shared, real_gpu, listing, real_boot
+    llmshare.settings, models.gpu, llmshare.loaded, crashes.booted = shared, default_gpu, listing, real_boot
     done[:] = [(B, 65536, 4)]; models.reset_start()
     crashes.swapped(B); crashes.watch([row(B), row(C2)]); hour_passes()
 
@@ -330,6 +331,7 @@ def run(box):
     with crashes._state() as st: st['down'] = {}
     crashes.watch([row(B), row(C2)]); hour_passes()
     llmshare.loaded, llmshare.parallel_of = real
+    models.gpu = orig_gpu
 
     print('nudges reach the instance manager in whichever gateway holds it')
     crashes._seen_state['nudged'] = 0.0; crashes.WAKE.clear()

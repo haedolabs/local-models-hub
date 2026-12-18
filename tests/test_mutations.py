@@ -29,6 +29,7 @@ def run(box):
     with patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
          patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row(sibling), row()])), patch.object(llmshare, 'read_ok', return_value=True), \
          patch.object(models, 'downloaded', return_value=[dict(type='llm', modelKey=B, sizeBytes=10 * 2**30)]), \
+         patch.object(models, 'gpu', return_value=dict(limit_gb=100)), \
          patch.object(models, 'unload') as unload, patch.object(models, 'load') as load, patch.object(models, 'ensure_server', return_value=True):
         code, words = models.use(B)
         t('use refuses a listed stalled target before touching its older sibling', code == 3 and 'stall' in words

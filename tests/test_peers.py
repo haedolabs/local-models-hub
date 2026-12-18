@@ -225,13 +225,13 @@ def test_keeper(box):
     w = models.refused(out)
     t("LM Studio's guardrail words are recognised, and the words say what a person can do", w and 'guardrail' in w and 'Load anyway' in w, w)
     t('another failure is not taken for the guardrail', models.refused('Error: model not found: x') is None)
-    real = models._lms, L.settings, L.loaded, L.read_ok, L.busy_slots, L.api_models, models.free_gb, models.ensure_server, L.SWAP_LOCK, models.conditions
+    real = models._lms, L.settings, L.loaded, L.read_ok, L.busy_slots, L.api_models, models.free_gb, models.ensure_server, L.SWAP_LOCK, models.conditions, models.gpu
     calls = []
     models._lms = lambda *a, **k: (calls.append(a), (False, out) if a[0] == 'load' else (True, ''))[1]
     fams = {F: dict(key=F, copies=1, context=4096, parallel=2, recycle=dict(tokens=1000, soft=500, before_batch=0.5))}
     L.settings = lambda: dict(families=fams, batch_at_once=2, headroom_gb=1)
     L.read_ok, L.busy_slots, L.api_models = (lambda: True), (lambda: {}), (lambda timeout=3: {})
-    models.free_gb, models.ensure_server = (lambda: 100.0), (lambda *a, **k: True)
+    models.free_gb, models.gpu, models.ensure_server = (lambda: 100.0), (lambda: dict(limit_gb=96.0, set=True, total_gb=128.0, boot=True)), (lambda *a, **k: True)
     L.SWAP_LOCK = os.path.join(box, 'swap.lock')
     cond = {'v': (1.0, 0)}
     models.conditions = lambda: cond['v']
@@ -286,7 +286,7 @@ def test_keeper(box):
     t('once the hub has loaded it here, the lone copy is recycled as usual', w and recycle.job() and recycle.job()['copy'] == F, w)
     with crashes._state() as st: st['recycle'] = dict(job=None, last={}, fresh={}, retry_after=0); st['loads'] = {}
     os.remove(L.REQUESTS); recycle._counts.update(at=0.0, by={})
-    models._lms, L.settings, L.loaded, L.read_ok, L.busy_slots, L.api_models, models.free_gb, models.ensure_server, L.SWAP_LOCK, models.conditions = real
+    models._lms, L.settings, L.loaded, L.read_ok, L.busy_slots, L.api_models, models.free_gb, models.ensure_server, L.SWAP_LOCK, models.conditions, models.gpu = real
 
     print("the peer's keeper: the GPU's memory limit against the model's size")
     w = models.gpu_words(dict(limit_gb=36.0, set=False, total_gb=48.0), 37.75)
