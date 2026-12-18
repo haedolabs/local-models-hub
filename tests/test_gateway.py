@@ -142,6 +142,14 @@ def transport_frames():
         t('the peer receives at most the unused admission budget', 0 < float(headers.get('X-Timeout', 0)) <= 0.3)
 
 
+def clear_leases():
+    """Every lease in the sandbox removed. A gateway thread may be writing one meanwhile: its temporary file can be renamed
+    between the listing and the removal."""
+    for f in os.listdir(llmshare.LEASES):
+        try: os.remove(os.path.join(llmshare.LEASES, f))
+        except FileNotFoundError: pass
+
+
 def main():
     transport_frames()
     box = tempfile.mkdtemp(prefix='localmodels-doortest-')
@@ -474,7 +482,7 @@ def run(box, transport_only=False):
         t('closing a silent HTTP/1.0 stream frees its prediction slot before the engine ends its response',
           b'"One"' in prefix and until(lambda: not llmshare.busy_slots() and not llmshare.inflight(), 4))
         gateway._live.clear()                              # isolate the next tests from this fixture's intentional two-minute idle lease
-        for f in os.listdir(llmshare.LEASES): os.remove(os.path.join(llmshare.LEASES, f))
+        clear_leases()
         plan('gated', 'gated')
         Fake.gates = {f'busy{i}': threading.Event() for i in range(2)}
         ths = [threading.Thread(target=ask, kwargs=dict(tag=f'busy{i}', kind='batch')) for i in range(2)]
@@ -616,7 +624,7 @@ def run(box, transport_only=False):
             try: urllib.request.urlopen(req, timeout=5); code = 200
             except urllib.error.HTTPError as e: code, reason = e.code, json.load(e)['error']
         t('an unload naming a leased copy is refused for that project before reaching LM Studio', code == 409 and 'someone' in reason and not Fake.seen)
-        for f in os.listdir(llmshare.LEASES): os.remove(os.path.join(llmshare.LEASES, f))   # no run uses the models now (this suite's own leases too)
+        clear_leases()   # no run uses the models now (this suite's own leases too)
         plan(); saved_rows = list(rows); rows[:] = [row(F), row(F2)]
         with crashes._state() as st: st.setdefault('seen', {})[F2] = dict(loaded=True, since=time.time() - 60, at=time.time())
         during = {}
