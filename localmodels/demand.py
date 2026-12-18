@@ -477,11 +477,23 @@ def _load_each(todo, loads, fams, after, stop, locked=False):
         if not locked: held.enter_context(llmshare.flocked(os.path.join(llmshare.RUN, 'switch-on.lock')))
         if not held.enter_context(llmshare.swapping(wait=120)):
             return [f"{', '.join(todo)}: not loaded back after {after} (another model swap was under way)"], bad, done
+        why = stop()
+        if why: return [f"{', '.join(todo)}: not loaded back after {after} ({why})"], bad, done
+        models.ensure_server(f'after {after}')
+        why = stop()                                     # starting LM Studio's server can take a while
+        if why: return [f"{', '.join(todo)}: not loaded back after {after} ({why})"], bad, done
         rows_now, whole_now = llmshare.loaded(fresh=True, force=True, sure=True)
         if not whole_now:
             return [f"{', '.join(todo)}: not loaded back after {after} (LM Studio's listing could not be read)"], bad, done
-        existing = {r['id']: r for r in rows_now}
-        started, stopped = False, False
+        disk = models.downloaded()
+        why = stop()                                     # listing downloaded models can take up to 60 s
+        if why: return [f"{', '.join(todo)}: not loaded back after {after} ({why})"], bad, done
+        if disk is None:
+            return [f"{', '.join(todo)}: not loaded back after {after} (lms could not list the downloaded models)"], bad, done
+        cur_rows = list(rows_now)
+        existing = {r['id']: r for r in cur_rows}
+        loaded_here = {}
+        stopped = False
         for n, b in enumerate(todo):
             key, context, parallel = _load_opts(b, loads[b], fams)
             target = _target_id(b, fams)
@@ -502,24 +514,61 @@ def _load_each(todo, loads, fams, after, stop, locked=False):
                     did.append(f'loading {c} back after {after} failed: {msg}')
                     break
                 why = stop()
-                if not why and not started:
-                    models.ensure_server(f'after {after}')
-                    started = True
-                    why = stop()                             # starting LM Studio's server can take a while
                 if why:
                     rest = copies[ci:] + todo[n + 1:] if ci else todo[n:]
                     did.append(f"{', '.join(rest)}: not loaded back after {after} ({why})")
                     stopped = True
                     break
+                m = models.on_disk(key, disk=disk)
+                if isinstance(m, str):
+                    if ci == 0: bad[b] = m
+                    did.append(f'loading {c} back after {after} failed: {m}')
+                    break
+                why_fit = models._gpu_fit(m, 1, cur_rows, [], [c], False)
+                if why_fit:
+                    msg = f'{key} {why_fit}'
+                    if ci == 0: bad[b] = msg
+                    did.append(f'loading {c} back after {after} failed: {msg}')
+                    break
                 ok, out = models.load(key, c, context, parallel)
+                r_after, ok_after = llmshare.loaded(fresh=True, force=True, sure=True)
                 if ok:
-                    existing[c] = dict(id=c, key=key, state='IDLE', context=context, parallel=parallel)
+                    if ok_after: cur_rows = list(r_after)
+                    size_gb = models._size_gb(m)
+                    row_c = next((r for r in cur_rows if r['id'] == c), None)
+                    if row_c is None:
+                        row_c = dict(id=c, key=key, state='IDLE', size=f'{size_gb:.3f} GB' if size_gb else '0 GB',
+                                     context=context, parallel=parallel)
+                        cur_rows.append(row_c)
+                    elif size_gb and not models.gb(row_c.get('size')):
+                        row_c = dict(row_c, size=f'{size_gb:.3f} GB')
+                        cur_rows = [row_c if r['id'] == c else r for r in cur_rows]
+                    loaded_here[c] = row_c
+                    have_ids = {r['id'] for r in cur_rows}
+                    for lc, lr in loaded_here.items():
+                        if lc not in have_ids: cur_rows.append(lr)
+                    existing = {r['id']: r for r in cur_rows}
                     if b not in done: done.append(b)
                     did.append(f'{c} loaded back after {after}')
+                    if not ok_after and (ci + 1 < len(copies) or n + 1 < len(todo)):
+                        rest = copies[ci + 1:] + todo[n + 1:]
+                        did.append(f"{', '.join(rest)}: not loaded back after {after} (LM Studio's listing could not be read)")
+                        stopped = True
+                        break
                 else:
                     msg = str(out)[-200:]
                     if ci == 0: bad[b] = msg
                     did.append(f'loading {c} back after {after} failed: {msg}')
+                    if ok_after:
+                        cur_rows = list(r_after)
+                        have_ids = {r['id'] for r in cur_rows}
+                        for lc, lr in loaded_here.items():
+                            if lc not in have_ids: cur_rows.append(lr)
+                        existing = {r['id']: r for r in cur_rows}
+                    else:
+                        if n + 1 < len(todo):
+                            did.append(f"{', '.join(todo[n + 1:])}: not loaded back after {after} (LM Studio's listing could not be read)")
+                        stopped = True
                     break
             if stopped: break
     llmshare.loaded(fresh=True)

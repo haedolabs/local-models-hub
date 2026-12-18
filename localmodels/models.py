@@ -181,7 +181,7 @@ def free_gb():
     return total - used
 
 
-def room_for(f, size, room, rows=None):
+def room_for(f, size, room, rows=None, check_gpu=True):
     """Why an instance of `size` GiB of family settings `f` cannot be loaded on this Mac now, in words, or None when it
     can: the test before every load the keeper makes (load_at_start, crash recovery, a missing replica; a recycle reloads
     what it has just unloaded and asks nothing). A family with "load_at_start" marks a dedicated Mac: it waits only until
@@ -189,19 +189,31 @@ def room_for(f, size, room, rows=None):
     default). What other programs hold there is for macOS to compress or swap, as it does at every recycle, and waiting
     for it to be free never ends: macOS fills freed memory with caches and decompressed pages (on the 48 GiB M4 Pro, 9.0
     GiB in use a second after a crash and 13.2 GiB an hour later, while the reload waited for 39.2 GiB free). Any other
-    family waits until its weights and `room` (headroom_gb) are free."""
-    if not size: return None
-    if isinstance(f, dict) and f.get('kind') == 'embedding':  # a small model: its weights and EMBED_ROOM, never headroom_gb
-        free = free_gb()
-        return f'{free:.1f} GiB free, the embedding model needs {size + EMBED_ROOM:.1f} GiB' if free < size + EMBED_ROOM else None
-    if isinstance(f, dict) and f.get('load_at_start'):
+    family waits until its weights and `room` (headroom_gb) are free, and within the GPU's wired limit beside what is
+    loaded."""
+    size = float(size or 0)
+    is_embed = isinstance(f, dict) and f.get('kind') == 'embedding'
+    def gpu_why():
         g, listed = gpu(), (llmshare.loaded() if rows is None else rows)
         weights = sum(gb(r.get('size')) for r in listed)       # an embedding model's weights count, its context is the chat rows' not
-        if g.get('limit_gb') and weights + size + KV_ROOM * (len(llmshare.chat_rows(listed)) + 1) > g['limit_gb']:
-            return f"GPU wired limit {g['limit_gb']:.0f} GiB < {size:.1f} GiB + KV cache" + (f' beside {weights:.1f} GiB loaded' if listed else '')
+        kv = KV_ROOM * (len(llmshare.chat_rows(listed)) + (0 if is_embed else 1))
+        if g.get('limit_gb') and weights + size + kv > g['limit_gb']:
+            label = f'{size:.1f} GiB' if is_embed else f'{size:.1f} GiB + KV cache'
+            return f"GPU wired limit {g['limit_gb']:.0f} GiB < {label}" + (f' beside {weights:.1f} GiB loaded' if listed else '')
         return None
+    if not size:
+        return gpu_why() if (check_gpu or (isinstance(f, dict) and f.get('load_at_start'))) else None
+    if is_embed:  # a small model: its weights and EMBED_ROOM, never headroom_gb
+        free = free_gb()
+        if free < size + EMBED_ROOM:
+            return f'{free:.1f} GiB free, the embedding model needs {size + EMBED_ROOM:.1f} GiB'
+        return gpu_why() if check_gpu else None
+    if isinstance(f, dict) and f.get('load_at_start'):
+        return gpu_why()
     free = free_gb()
-    return f'{free:.0f} GiB free, an instance needs {size + room:.0f} GiB incl. headroom' if free < size + room else None
+    if free < size + room:
+        return f'{free:.0f} GiB free, an instance needs {size + room:.0f} GiB incl. headroom'
+    return gpu_why() if check_gpu else None
 
 
 def downloaded():
@@ -211,10 +223,10 @@ def downloaded():
     except ValueError: return None
 
 
-def on_disk(key):
+def on_disk(key, disk=None):
     """This Mac's downloaded model under this key (lms ls; recycle.same_key, when that names only one), or why there is
     none, in words."""
-    disk = downloaded()
+    if disk is None: disk = downloaded()
     if disk is None: return 'lms could not list the downloaded models'
     local = [m for m in disk if isinstance(m, dict) and m.get('type') in ('llm', 'embedding') and isinstance(m.get('modelKey'), str)
              and not m.get('deviceIdentifier') and recycle.same_key(m['modelKey'], key)]
@@ -223,17 +235,45 @@ def on_disk(key):
     return f"{key} names {len(local)} downloaded models; name one by its full key" if local else f'{key} is not among the downloaded models'
 
 
+def _size_gb(m):
+    """Catalog model size in GiB from `sizeBytes`, or 0.0 when absent or malformed."""
+    raw = m.get('sizeBytes') if isinstance(m, dict) else None
+    return raw / 2**30 if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0 else 0.0
+
+
+def _gpu_fit(m, copies, rows, drop, want, embedding=False, require_size=False):
+    """Why `copies` instances of downloaded model `m` do not fit within the GPU limit beside what stays loaded, or None."""
+    size = _size_gb(m)
+    limit = gpu().get('limit_gb')
+    kept = [r for r in rows if r['id'] not in drop and r['id'] not in want]
+    kept_chat = llmshare.chat_rows(kept)
+    beside = sum(gb(r.get('size')) for r in kept) + KV_ROOM * len(kept_chat)
+    stay = [r for r in rows if r['id'] not in drop and r['id'] in want]
+    same = stay or [r for r in rows if r.get('key') and r.get('key') == m.get('modelKey')]
+    est = max(size, max((gb(r.get('size')) for r in same), default=0))
+    if limit and require_size and not est:
+        return f'has no reported size (cannot verify against the {limit:.0f} GiB GPU limit before unloading)'
+    weights = sum(max(size, gb(r.get('size'))) for r in stay) + max(0, copies - len(stay)) * est
+    need = weights + (0 if embedding else copies * KV_ROOM) + beside
+    if limit and need > limit:
+        kv = ' with its KV cache' if not embedding else (' with KV cache' if kept_chat else '')
+        return f'needs {need:.0f} GiB{kv}; the GPU limit is {limit:.0f} GiB'
+    return None
+
+
 def replace_room(f, row, key, room, rows):
     """Why the model `key` cannot take the place of the instance in `row` now, in words, or None: it must be a downloaded
     model, and fit where that instance is (room_for: on a dedicated Mac the GPU's limit beside the others; elsewhere the
-    GiB it needs beyond what the unload frees)."""
+    GiB it needs beyond what the unload frees, and within the GPU limit)."""
     m = on_disk(key)
     if isinstance(m, str): return m
     if not isinstance(m.get('sizeBytes'), int) or m['sizeBytes'] <= 0: return f'lms gives no size for {key}'
     size, others = (m.get('sizeBytes') or 0) / 2**30, [r for r in rows if r['id'] != row['id']]
     if isinstance(f, dict) and f.get('load_at_start'): return room_for(f, size, room, others)
+    why_gpu = _gpu_fit(m, 1, rows, [row['id']], [row['id']], isinstance(f, dict) and f.get('kind') == 'embedding')
+    if why_gpu: return why_gpu
     extra = size - gb(row.get('size'))
-    return room_for(f, extra, room, others) if extra > 0 else None
+    return room_for(f, extra, room, others, check_gpu=False) if extra > 0 else None
 
 
 def mem_gb():
@@ -566,7 +606,7 @@ def _load_embedding(b, f, c):
     else:
         if configured != f: return []
         size = _size_of(key)
-    why = room_for(f, size, 0)
+    why = room_for(f, size, 0, rows)
     if why:
         _embed_update(b, words=f'load deferred: {why}'); return [f'{c}: embedding model load deferred: {why}']
     if maint.on(): return []
@@ -947,9 +987,14 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
         rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
         if not ok: return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
         want, drop = plan(ident, context, parallel, rows, key)
-        if any(recycle.new_key(r, dict(key=key)) for r in rows if r['id'] in drop and llmshare.family(r['id']) == llmshare.family(ident)):
-            m = on_disk(key)                                  # the family changes model: never unload it for a load that cannot follow
+        changing = any(recycle.new_key(r, dict(key=key)) for r in rows if r['id'] in drop and llmshare.family(r['id']) == llmshare.family(ident))
+        need_load = any(c not in {r['id'] for r in rows} or c in drop for c in want)
+        if changing or need_load:
+            m = on_disk(key)                                  # verify downloaded and GPU room before any unload
             if isinstance(m, str): return 1, f'not swapping: {m}'
+            if need_load:
+                why_fit = _gpu_fit(m, len(want), rows, drop, want, f.get('kind') == 'embedding', require_size=bool(drop))
+                if why_fit: return 1, f'not swapping: {key} {why_fit}'
         with llmshare.swap_guard(drop, loading=want, project=project) as why:
             if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done.'
             stalled = set(crashes._read(fresh=True).get('stalled') or {})
@@ -1059,9 +1104,8 @@ def catalog():
     out = dict(models=[], off=bool(off), peers=sorted(conf.get('peers') or {}))
     if disk is None: return dict(out, error='lms could not list the downloaded models')
     if not whole: return dict(out, error='the loaded instances could not be read')
-    fams, g, last = conf.get('families') or {}, gpu(), _last_used()
+    fams, last = conf.get('families') or {}, _last_used()
     chat = {r['id'] for r in llmshare.chat_rows(rows, fams)}
-    beside = sum(gb(r.get('size')) for r in rows if r['id'] not in chat)
     for m in disk:
         key = m.get('modelKey') if isinstance(m, dict) and m.get('type') == 'llm' else None
         if not _ok_id(key): continue
@@ -1074,15 +1118,14 @@ def catalog():
         if f is None and most: context = min(context, most)
         parallel = int((f or now).get('parallel') or 4)
         want, drop = plan(ident, context, parallel, rows, key)
-        size = (m.get('sizeBytes') or 0) / 2**30
-        need, limit = len(want) * (size + KV_ROOM) + beside, g.get('limit_gb')
+        size = _size_gb(m)
         quant = m.get('quantization')
         out['models'].append(dict(
             id=ident, key=key, name=str(m.get('displayName') or key), params=m.get('paramsString'), size=round(size, 1),
             quant=quant.get('name') if isinstance(quant, dict) else None, max_context=most or None, configured=f is not None,
             copies=len(want), context=context, parallel=parallel, loaded=len(mine), unloads=drop,
             current=not drop and all(c in chat for c in want),
-            refused=f'needs {need:.0f} GiB with its KV cache; the GPU limit is {limit:.0f} GiB' if size and limit and need > limit else None))
+            refused=_gpu_fit(m, len(want), rows, drop, want, False)))
     out['models'].sort(key=lambda m: (not m['loaded'], not m['configured'], m['name'].lower()))
     return out
 

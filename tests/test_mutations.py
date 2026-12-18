@@ -28,6 +28,7 @@ def run(box):
         st['stalled'] = {B: dict(why='silent'), other: dict(why='silent')}
     with patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
          patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row(sibling), row()])), patch.object(llmshare, 'read_ok', return_value=True), \
+         patch.object(models, 'downloaded', return_value=[dict(type='llm', modelKey=B, sizeBytes=10 * 2**30)]), \
          patch.object(models, 'unload') as unload, patch.object(models, 'load') as load, patch.object(models, 'ensure_server', return_value=True):
         code, words = models.use(B)
         t('use refuses a listed stalled target before touching its older sibling', code == 3 and 'stall' in words
@@ -629,6 +630,77 @@ def switch_requests(box):
         t('_load_each uses current family copy ids, avoids duplicate loads in one pass, and does not mark a family failed for a drifted secondary replica',
           tried_z == [alias] and not bad_z1 and tried_z2 == [alias, alias + ':2'] and not bad_z2 and B in done_dr and B not in bad_dr,
           (tried_z, bad_z1, tried_z2, bad_z2, done_dr, bad_dr))
+        here[:] = [as_loaded(B), as_loaded(B + ':2')]
+        demand.put('proj-big', third, 3, context=4096, parallel=1, rid='big', pid=me)
+        saved_third_sz = disk[-1]['sizeBytes']
+        disk[-1]['sizeBytes'] = 80 * G
+        h.unload.reset_mock(); load.reset_mock()
+        with patch.object(models, 'gpu', return_value=dict(limit_gb=60.0)):
+            demand.step()
+        disk[-1]['sizeBytes'] = saved_third_sz
+        t('a queued switch request whose target exceeds the GPU limit fails without unloading running replicas',
+          ids() == [B, B + ':2'] and not h.unload.called and third in demand._read()['failed'],
+          (here, h.unload.call_args_list, demand._read()['failed']))
+        demand.put('proj-big', third, 0, rid='big', pid=me)
+        here[:] = []
+        saved_disk_le = list(disk)
+        disk[:] = [dict(type='llm', modelKey=small, displayName='No Size'), dict(type='llm', modelKey=other, displayName='Other', sizeBytes=10 * G)]
+        called_le = []
+        def load_real_weight(key, ident, context, parallel):
+            called_le.append(ident)
+            here.append(dict(as_loaded(ident, context, parallel, key=key), size='10 GB'))
+            return True, 'ok'
+        load.side_effect = load_real_weight
+        with patch.object(models, 'gpu', return_value=dict(limit_gb=16.0)):
+            _, bad_le, _ = demand._load_each([small, other], {small: [small, 4096, 1], other: [other, 4096, 1]}, {}, 'test', lambda: None)
+        load.side_effect = h.loading; disk[:] = saved_disk_le
+        t('_load_each enforces _gpu_fit using actual loaded weight when catalog sizeBytes is absent',
+          called_le == [small] and other in bad_le, (called_le, bad_le))
+        here[:] = []
+        called_bl = []
+        load.side_effect = lambda k, i, c, p: (called_bl.append(i), (False, 'verification failed'))[1]
+        reads_bl = [([], True), ([], False)]
+        with patch.object(llmshare, 'loaded', side_effect=lambda *a, **k: reads_bl.pop(0) if k.get('sure') and reads_bl else ([], False) if k.get('sure') else []), \
+             patch.object(models, 'gpu', return_value=dict(limit_gb=40.0)):
+            _, bad_bl, _ = demand._load_each([small, other], {small: [small, 4096, 1], other: [other, 4096, 1]}, {}, 'test', lambda: None)
+        load.side_effect = h.loading
+        t('_load_each stops if the post-failure listing is unreadable instead of continuing with stale accounting',
+          called_bl == [small] and other not in bad_bl, (called_bl, bad_bl))
+        here[:] = []
+        srv_up = [False]
+        def start_then_ok(*a, **k): srv_up[0] = True; return True
+        with patch.object(models, 'ensure_server', side_effect=start_then_ok), \
+             patch.object(llmshare, 'loaded', side_effect=lambda *a, **k: (list(here), srv_up[0]) if k.get('sure') else list(here)):
+            _, bad_srv, done_srv = demand._load_each([small], {small: [small, 4096, 1]}, {}, 'test', lambda: None)
+        t('_load_each starts LM Studio server before failing on an unreadable initial listing',
+          srv_up[0] and done_srv == [small] and not bad_srv, (srv_up, done_srv, bad_srv))
+        here[:] = []
+        with patch.object(models, 'downloaded', return_value=None):
+            _, bad_dl, done_dl = demand._load_each([small], {small: [small, 4096, 1]}, {}, 'test', lambda: None)
+        t('_load_each defers without marking a model failed when lms ls fails transiently',
+          not bad_dl and not done_dl, (bad_dl, done_dl))
+        here[:] = []
+        stopped_flag = [False]
+        def dl_sets_stop(): stopped_flag[0] = True; return list(disk)
+        load.reset_mock()
+        with patch.object(models, 'downloaded', side_effect=dl_sets_stop):
+            _, bad_st, done_st = demand._load_each([small], {small: [small, 4096, 1]}, {}, 'test', lambda: 'maintenance began' if stopped_flag[0] else None)
+        t('_load_each rechecks stop() after listing downloaded models before calling models.load',
+          stopped_flag[0] and not load.called and not bad_st and not done_st, (stopped_flag, load.call_args_list, bad_st, done_st))
+        here[:] = []
+        saved_disk_0 = list(disk)
+        disk[:] = [dict(type='llm', modelKey=small, sizeBytes=10 * G), dict(type='llm', modelKey=other, sizeBytes=10 * G)]
+        called_0 = []
+        def load_zero_row(key, ident, context, parallel):
+            called_0.append(ident)
+            here.append(dict(as_loaded(ident, context, parallel, key=key), size='0 GB'))
+            return True, 'ok'
+        load.side_effect = load_zero_row
+        with patch.object(models, 'gpu', return_value=dict(limit_gb=16.0)):
+            _, bad_0, _ = demand._load_each([small, other], {small: [small, 4096, 1], other: [other, 4096, 1]}, {}, 'test', lambda: None)
+        load.side_effect = h.loading; disk[:] = saved_disk_0
+        t('_load_each retains known catalog weight when the refreshed listing reports 0 GB',
+          called_0 == [small] and other in bad_0, (called_0, bad_0))
         del conf['families'][small]; disk.pop()
 
     for bad in ('[', '[]', json.dumps({'requests': {'x': 'y'}, 'switched': 3, 'hand': [], 'failed': 'z'})):

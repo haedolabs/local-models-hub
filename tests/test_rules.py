@@ -561,9 +561,11 @@ def test_embedding(box):
     from localmodels import admission, llmshare as L, maint, models, watchdog
     E = 'text-embedding-made-up-v1'
     real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-            crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers)
+            crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers, models.downloaded)
     fam = {B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False), E: dict(key=E, kind='embedding', context=2048)}
     L.read_ok, L.settings = (lambda: True), (lambda: dict(families=fam, batch_at_once=8, headroom_gb=8))
+    models.downloaded = lambda: [dict(type='llm', modelKey=B, sizeBytes=10 * 2**30), dict(type='embedding', modelKey=E, sizeBytes=84 * 2**20),
+                                 dict(type='llm', modelKey='other/model', sizeBytes=10 * 2**30)]
     L.SWAP_LOCK = os.path.join(box, 'swap-embed.lock'); crashes.MISS = 0.3
     erow = lambda: dict(id=E, key=E, state='IDLE', size='0.08 GB', context=2048, parallel=None, type='embedding')
     api, loads, unloads, fail = {'ids': {B: 65536, C2: 65536}}, [], [], {'n': 0}
@@ -664,7 +666,7 @@ def test_embedding(box):
           and '--parallel' not in args[0], args)
     finally:
         (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
-         crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers) = real
+         crashes.MISS, L.SWAP_LOCK, L.read_ok, models._size_of, maint.switched_off, L.swap_blockers, models.downloaded) = real
         L._ps['ok'] = ps_ok
         with crashes._state() as st: st['down'] = {}; st.pop('embed', None)
 
@@ -750,6 +752,36 @@ def test_key_drift(box):
         code, words = models.use(K2, B)
         t('a switch to a key that is not downloaded unloads nothing (a failure, so a switch request backs off)', code == 1 and 'not among the downloaded' in words and not unloads, (code, words, unloads))
         disk[1]['modelKey'] = K2
+        saved_gpu = models.gpu
+        models.gpu = lambda: dict(limit_gb=60.0, total_gb=96.0)
+        code_big, words_big = models.use(K2, B)
+        t('models.use refuses a swap that exceeds the GPU limit before unloading anything',
+          code_big == 1 and 'GPU limit' in words_big and not unloads, (code_big, words_big, unloads))
+        models.gpu = lambda: dict(limit_gb=48.0, total_gb=128.0); models.free_gb = lambda: 100.0
+        why_rr = models.replace_room(fam[B], dict(id=B, key=B, size='20 GB', state='IDLE'), K2, 8,
+                                     [dict(id=B, key=B, size='20 GB', state='IDLE'), dict(id='other/a', key='other/a', size='20 GB', state='IDLE')])
+        t('replace_room enforces the GPU limit on a non-dedicated host even when free RAM is ample',
+          bool(why_rr) and 'GPU limit' in why_rr, why_rr)
+        why_rf = models.room_for(fam[B], 30.0, 8, [dict(id='other/a', key='other/a', size='30 GB', state='IDLE')])
+        why_rf0 = models.room_for({}, 0, 8, [dict(id='other/a', key='other/a', size='46 GB', state='IDLE')])
+        why_rfn = models.room_for({}, None, 8, [])
+        t('room_for enforces the GPU limit on a non-dedicated host, including when candidate size is unknown or None',
+          bool(why_rf) and 'GPU wired limit' in why_rf and bool(why_rf0) and 'GPU wired limit' in why_rf0 and why_rfn is None, (why_rf, why_rf0, why_rfn))
+        models.gpu = lambda: dict(limit_gb=23.0 + 2 * models.KV_ROOM, total_gb=64.0)
+        why_obs = models._gpu_fit(dict(modelKey=B, sizeBytes=10 * 2**30), 2, [dict(id=B, key=B, state='IDLE', size='12 GB')], [], [B, C2], False)
+        t('_gpu_fit uses the larger observed sibling footprint for missing replicas too',
+          bool(why_obs) and 'GPU limit' in why_obs, why_obs)
+        models.gpu = lambda: dict(limit_gb=60.0, total_gb=96.0)
+        saved_k2_sz = disk[1]['sizeBytes']
+        disk[1].pop('sizeBytes')
+        code_nosz, words_nosz = models.use(K2, B, dry=True)
+        disk[1]['sizeBytes'] = '10737418240'
+        code_strsz, words_strsz = models.use(K2, B, dry=True)
+        disk[1]['sizeBytes'] = saved_k2_sz
+        t('models.use refuses destructive swaps when target sizeBytes is missing or malformed instead of crashing or unloading',
+          code_nosz == 1 and 'no reported size' in words_nosz and code_strsz == 1 and 'no reported size' in words_strsz,
+          (code_nosz, words_nosz, code_strsz, words_strsz))
+        models.gpu = saved_gpu; models.free_gb = lambda: 100.0
         disk.append(dict(type='embedding', modelKey='nomic/embed', sizeBytes=2**27))
         t('an embedding model is on disk too, and a name without its publisher finds the one model it names',
           models.on_disk('nomic/embed')['modelKey'] == 'nomic/embed' and models.on_disk('embed')['modelKey'] == 'nomic/embed')
@@ -827,10 +859,11 @@ def test_key_drift(box):
 def test_swap_away(box):
     print('a swap to another model: the family it unloads is not read as crashed, and is not loaded back')
     from localmodels import llmshare as L, models
-    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok
+    real = L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.downloaded
     O = 'other/model'
     L.read_ok = lambda: True
     L.settings = lambda: dict(families={B: dict(key=B, copies=2, context=65536, parallel=4, recycle=False)}, batch_at_once=8, headroom_gb=8)
+    models.downloaded = lambda: [dict(type='llm', modelKey=B, sizeBytes=10 * 2**30), dict(type='llm', modelKey=O, sizeBytes=10 * 2**30)]
     L.SWAP_LOCK = os.path.join(box, 'swap-away.lock'); crashes.MISS = 0.3
     api = {'ids': {B: 65536, C2: 65536}}
     L.api_models = lambda timeout=3: dict(api['ids'])
@@ -851,7 +884,7 @@ def test_swap_away(box):
           code == 0 and loads == [O] and len([r for r in crashes.records(1) if r.get('event') == 'crash']) == n0 and not st.get('down')
           and not st['seen'].get(B, {}).get('loaded') and not st['seen'].get(C2, {}).get('loaded'), (code, words, loads, did, st.get('down')))
     finally:
-        L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok = real
+        L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server, crashes.MISS, L.SWAP_LOCK, L.read_ok, models.downloaded = real
         L._ps['ok'] = ps_ok
 
 
