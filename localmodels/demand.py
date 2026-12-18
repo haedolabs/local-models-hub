@@ -66,8 +66,9 @@ def _good(r):
 
 def _switched(sw):
     """The requests' switches, or None when malformed: {model, before, loads: {entry of before: [key, context, parallel]},
-    at, wanted, phase ('switched', then 'back' once loading back began), left (what is not back yet), words, fails (tries
-    of loading back that failed in a row since it last loaded one)}."""
+    at, wanted, phase ('switched', then 'back' once loading back began and LM Studio's listing no longer showed the requests'
+    model beside the entries), left (what is not back yet), words, fails (tries of loading back that failed in a row since it
+    last loaded one)}."""
     if not (isinstance(sw, dict) and isinstance(sw.get('model'), str) and isinstance(sw.get('before'), list)
             and all(isinstance(b, str) for b in sw['before']) and isinstance(sw.get('loads'), dict)
             and _num(sw.get('at')) and _num(sw.get('wanted'))): return None
@@ -166,6 +167,16 @@ def _left(before, loads, fams, rows):
     chat = llmshare.chat_rows(rows, fams)
     missing = [b for b in before if not _as_asked(b, *_load_opts(b, loads[b], fams)[1:], chat)]
     return missing, sorted({llmshare.family(x['id']) for x in chat} - set(before))
+
+
+def _back_now(s, rows):
+    """The entries of the requests' switch (s) that LM Studio's listing (rows, read whole) shows back as they were, so that a
+    failed try of theirs no longer holds; the first only once none of the requests' models it unloads is left beside it."""
+    if not s: return []
+    fams = llmshare.settings().get('families') or {}
+    missing, extra = _left(s['before'], s['loads'], fams, rows)
+    back = [b for b in s['before'] if b not in missing]
+    return back[1:] if back[:1] == s['before'][:1] and extra and s['phase'] == 'switched' else back
 
 
 def _loading(entries, chat):
@@ -338,8 +349,9 @@ def _assess(rec, rows, last, now):
         if not sw['before'] or not (missing or extra): sw = None   # nothing was loaded before (the model stays), or all of it is back
         elif busy: sw['words'] = f"{', '.join(busy)} {'is' if len(busy) == 1 else 'are'} loading"   # a load under way may yet bring it back
         elif sw['fails'] >= BACK_TRIES:
-            action, sw = ('done', f"{', '.join(missing or sw['before'][:1])}: not loaded back after {BACK_TRIES} failed tries; "
-                                  "load it with the dashboard's switch or localmodels use"), None
+            action, sw = ('done', f"{', '.join(missing)}: not loaded back after {BACK_TRIES} failed tries; load it with the dashboard's switch or localmodels use"
+                          if missing else f"{', '.join(extra)}: not unloaded after {BACK_TRIES} failed tries to switch back to {first}; "
+                                          "switch with the dashboard or localmodels use"), None
         else:
             sw['left'] = missing
             why = hold or (_failed(rec, first) if first else '') or ('' if first or due else '; '.join(_failed(rec, b) for b in missing))
@@ -423,7 +435,8 @@ def _restore(before, loads, fams, bad, stop, skip):
     rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
     if not ok: return ["LM Studio's listing could not be read: what was there loads back on a later pass"]
     missing, extra = _left(before, loads, fams, rows)
-    first, out = before[0], []
+    first, out, busy = before[0], [], _loading(missing, llmshare.chat_rows(rows, fams))   # a load under way: none loads over it
+    if first in busy: return [f'{first} is loading: what was there loads back on a later pass']
     if first in missing or extra:
         if first in skip: return [f"{', '.join(missing or [first])}: not loaded again yet ({first} failed to load within {FAILED_WAIT // 60} min)"]
         why = stop()
@@ -437,7 +450,9 @@ def _restore(before, loads, fams, bad, stop, skip):
         rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
         if not ok: return out + ["LM Studio's listing could not be read: the rest loads back on a later pass"]
         missing = _left(before, loads, fams, rows)[0]
-    did, failed, _ = _load_each([b for b in missing if b != first and b not in skip], loads, fams, 'the failed switch', stop, locked=True)
+        busy = _loading(missing, llmshare.chat_rows(rows, fams))
+    did, failed, _ = _load_each([b for b in missing if b != first and b not in skip and b not in busy], loads, fams, 'the failed switch',
+                                stop, locked=True)
     bad.update(failed)
     return out + did
 
@@ -489,7 +504,8 @@ def _switch(k, r, sw, rows, drop, seen, now, expect):
         _failures(rec, {**bad, model: words} if code else bad, now)
         s = rec['switched']
         if s and sure and (not before or not (missing or extra)): rec['switched'] = None   # as it was before: nothing to load back
-        elif s and code: s.update(phase='back', left=missing, fails=s['fails'] + 1 if bad else s['fails'])
+        elif s and code:                                 # loading back began; the requests' model, still listed, is theirs to unload
+            s.update(phase=s['phase'] if llmshare.family(model) in extra else 'back', left=missing, fails=s['fails'] + 1 if bad else s['fails'])
     if code: return [f'the switch to {model} for the switch request in the {project} project failed: {words}']
     return [f'{words} for the switch request in the {project} project']
 
@@ -536,6 +552,7 @@ def _back(sw, rows, now, seen, expect):
             maint.use_withdrawn(at, prev); _phase(now, sw['phase']); note(_refusal(words)); return []
         if code:
             rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)   # a family's first copy can load before another fails
+            if ok and llmshare.family(sw['model']) in _left(before, loads, fams, rows)[1]: _phase(now, sw['phase'])   # its unload is still to do
             note(words, {first: words}, loaded=_outcome(missing, before, loads, fams, rows, ok))
             return [f'loading {first} back after the switch requests failed: {words}']
         did.append(f'{words}, back after the switch requests')
@@ -551,7 +568,10 @@ def _back(sw, rows, now, seen, expect):
     if did: known = True
     elif sure or not done: known = _outcome(tried, before, loads, fams, rows, sure)
     else: known = True                                   # the listing went unread: the loads' own word
-    if sure: bad = {b: w for b, w in bad.items() if b in missing}   # one the listing shows loaded did not fail, whatever its load said
+    if sure:
+        busy = _loading(done, llmshare.chat_rows(rows, fams))
+        bad = {b: w for b, w in bad.items() if b in missing}         # one the listing shows loaded did not fail, whatever its load said,
+        bad.update((b, "loaded, then gone from LM Studio's listing") for b in done if b in missing and b not in busy)   # and one it said loaded that is gone did
     with _record(now) as rec:
         _failures(rec, bad, now)
         s = rec['switched']
@@ -574,8 +594,11 @@ def _pass(now, act):
     last = maint.last_use()                              # before the listing: a switch recorded after it refuses the action
     rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)   # read after `last`, never a listing from before it
     if not ok: return []
+    back = _back_now(rec['switched'], rows)
+    for b in back: rec['failed'].pop(b, None)
     states, action, sw = _assess(rec, rows, last, now)
     with _record(now) as cur:
+        for b in back: cur['failed'].pop(b, None)
         for k, (state, words) in states.items():
             r = cur['requests'].get(k)
             if r and _ident(r) == _ident(rec['requests'][k]): r.update(state=state, words=words)   # not one a later call told; a renewal's count keeps it

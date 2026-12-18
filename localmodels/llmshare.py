@@ -122,9 +122,13 @@ def _int(x):
 def _safe(s): return re.sub(r'[^A-Za-z0-9._-]+', '_', str(s))[:120]
 
 
+LONE = re.compile(r'[\ud800-\udfff]')                     # a surrogate left alone (JSON's \ud800): text that cannot be encoded or printed
+
+
 def clean(s, n=80):
-    """A header value or a name as the hub records and shows it: no control characters, at most n characters."""
-    return re.sub(r'[\x00-\x1f\x7f]+', ' ', str(s or '')).strip()[:n]
+    """A header value or a name as the hub records and shows it: no control characters, U+FFFD for a lone surrogate, at
+    most n characters."""
+    return LONE.sub('\ufffd', re.sub(r'[\x00-\x1f\x7f]+', ' ', str(s or ''))).strip()[:n]
 
 
 MARK = '\x1f'                                             # around a project's name in recorded words (mark, shown, tidy)
@@ -143,7 +147,7 @@ def shown(words, show):
 def tidy(words, n):
     """Words to record, cleaned as clean() does but for the marks around projects' names, and cut at n characters, never
     inside a marked name."""
-    s = MARK.join(re.sub(r'[\x00-\x1e\x7f]+', ' ', p) for p in str(words or '').split(MARK)).strip(' ')
+    s = MARK.join(LONE.sub('\ufffd', re.sub(r'[\x00-\x1e\x7f]+', ' ', p)) for p in str(words or '').split(MARK)).strip(' ')
     if len(s) > n:
         s = s[:n]
         if s.count(MARK) % 2: s = s[:s.rindex(MARK)]
