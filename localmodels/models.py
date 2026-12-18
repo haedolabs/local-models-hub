@@ -211,6 +211,31 @@ def downloaded():
     except ValueError: return None
 
 
+def on_disk(key):
+    """This Mac's downloaded model under this key (lms ls; recycle.same_key, when that names only one), or why there is
+    none, in words."""
+    disk = downloaded()
+    if disk is None: return 'lms could not list the downloaded models'
+    local = [m for m in disk if isinstance(m, dict) and m.get('type') in ('llm', 'embedding') and isinstance(m.get('modelKey'), str)
+             and not m.get('deviceIdentifier') and recycle.same_key(m['modelKey'], key)]
+    exact = [m for m in local if m['modelKey'] == key]
+    if exact or len(local) == 1: return (exact or local)[0]
+    return f"{key} names {len(local)} downloaded models; name one by its full key" if local else f'{key} is not among the downloaded models'
+
+
+def replace_room(f, row, key, room, rows):
+    """Why the model `key` cannot take the place of the instance in `row` now, in words, or None: it must be a downloaded
+    model, and fit where that instance is (room_for: on a dedicated Mac the GPU's limit beside the others; elsewhere the
+    GiB it needs beyond what the unload frees)."""
+    m = on_disk(key)
+    if isinstance(m, str): return m
+    if not isinstance(m.get('sizeBytes'), int) or m['sizeBytes'] <= 0: return f'lms gives no size for {key}'
+    size, others = (m.get('sizeBytes') or 0) / 2**30, [r for r in rows if r['id'] != row['id']]
+    if isinstance(f, dict) and f.get('load_at_start'): return room_for(f, size, room, others)
+    extra = size - gb(row.get('size'))
+    return room_for(f, extra, room, others) if extra > 0 else None
+
+
 def mem_gb():
     """The Mac's memory in GB (0 when unreadable)."""
     try: return int(subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True, timeout=10).stdout.strip() or 0) / 2**30
@@ -316,7 +341,8 @@ def reset_start():
 
 
 def load(key, ident, context, parallel):
-    """Load one copy with lms and verify the exact instance and parameters in a fresh listing before reporting success."""
+    """Load one copy with lms and verify the exact instance, model key and parameters in a fresh listing before reporting
+    success (`lms load -y` takes the first model that matches a name it does not know exactly)."""
     if not (_ok_id(key) and _ok_id(ident)): return False, f'refused: {key!r} / {ident!r} is not a model id'
     f = (llmshare.settings().get('families') or {}).get(llmshare.family(ident))
     if isinstance(f, dict) and f.get('kind') == 'embedding':   # its own settings or LM Studio's defaults, never a chat model's 32,768 and 4
@@ -330,7 +356,7 @@ def load(key, ident, context, parallel):
     row = next((r for r in rows if r.get('id') == ident and r.get('state') != 'LOADING'), None)
     if not whole or row is None:
         return False, f'lms load returned success, but {ident} is not confirmed in LM Studio\'s fresh model listing'
-    drift = recycle.drift(row, dict(context=context, parallel=parallel))
+    drift = recycle.drift(row, dict(key=key, context=context, parallel=parallel))
     if drift: return False, f'lms load returned success, but {ident} has {drift}'
     crashes.loaded_now([ident]); crashes.load_ok(llmshare.family(ident))
     return True, out
@@ -471,7 +497,8 @@ def keep():
             why = room_for(f, gb(ids[base]['size']), room, list(ids.values()))
             if why: did.append(f"{c}: load deferred: {why}"); break
             first = ids[base]
-            ok, out = load(f.get('key') or first['key'], c, f.get('context') or first['context'], f.get('parallel') or first['parallel'])
+            key = first['key'] if recycle.new_key(first, f) else f.get('key') or first['key']   # a key change waiting: as its sibling
+            ok, out = load(key, c, f.get('context') or first['context'], f.get('parallel') or first['parallel'])
             did.append(f'{c} loaded' if ok else f'{c}: load failed: {refused(out) or out[-200:]}')
         if job and ready: did += _recycle(job, fams)
     llmshare.loaded(fresh=True)
@@ -827,23 +854,54 @@ def _again(job, room):
 
 
 def _recycle(job, fams):
-    """Unload a drained copy and load it again with its family's settings (under the swap lock). -> words."""
+    """Unload a drained copy and load it again with its family's settings (under the swap lock). A reload that changes its
+    model key is a swap: made under llmshare.swap_guard, so never while a run or a request uses its family; then a key
+    change (job 'change') is given up and tried later, and any other recycle reloads the copy with the key it has. -> words."""
     copy, base, t0 = job['copy'], job['family'], time.time()
     f = fams.get(base) or {}
     key, context, parallel = f.get('key') or base, f.get('context') or 32768, f.get('parallel') or 4
     recycle.reloading(copy)
     listed = _listed()
     if listed is not None and copy not in listed:          # resumed after a cut between the unload and the load: only the load is
-        ok, out = load(key, copy, context, parallel)       # left (an unload by its name would take a sibling of that model key)
+        key = job.get('key') or key                         # left (an unload by its name would take a sibling of that model key)
+        sib = next((r['key'] for r in llmshare.loaded(fresh=True) if llmshare.family(r['id']) == base and r['id'] != copy and r.get('key')), None)
+        with llmshare.swap_guard([copy]) as busy:          # held through the load: no run starts on a family changing model
+            if sib and busy and recycle.new_key(dict(key=sib), dict(key=key)): key = sib   # under a run: the model it has
+            ok, out = load(key, copy, context, parallel)
         ensure_server()
         recycle.done(copy, ok, time.time() - t0, '' if ok else refused(out) or out)
         return [f'{copy} loaded to finish its recycle in {time.time() - t0:.0f} s: {job["why"]}' if ok else f'{copy}: reload after recycle failed: {refused(out) or out[-200:]}']
+    rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+    row = next((r for r in rows if r['id'] == copy), None) if whole else None
+    now = (row or {}).get('key') or ((crashes._read(fresh=True).get('seen') or {}).get(copy) or {}).get('key')   # unread: the key last seen
+    if not now:
+        words = "recycle deferred: LM Studio's listing could not be read"
+        recycle.given_up(copy, words, retry=False)
+        return [f'{copy}: {words}']
+    if llmshare.family(copy) != base or not f.get('key'): key = now   # an instance of another family (oldest_first), or one named by no key: its own
+    elif recycle.new_key(dict(key=now), f):                   # the reload would change the model this copy serves
+        with llmshare.swap_guard([copy]) as busy:
+            why = (f'waits until nothing uses {base} (localmodels swapcheck names what does)' if busy else
+                   recycle.change_room(row, f, rows) if row else "deferred: LM Studio's listing could not be read")
+            if not why: return _reload(job, copy, base, key, context, parallel, t0)
+        if job.get('change') or not _ok_id(now):
+            words = f'model key change to {key} {why}'
+            recycle.given_up(copy, words, retry=False)            # plan holds it until it can go; other recycles are not held back
+            return [f'{copy}: {words}']
+        key = now                                            # meanwhile a recycle keeps the model the copy has
+    return _reload(job, copy, base, key, context, parallel, t0)
+
+
+def _reload(job, copy, base, key, context, parallel, t0):
+    """_recycle's unload and load under `key`, each checked in LM Studio's listing. -> words."""
+    recycle.reloading(copy, key)
     uok, uwords, gone = unload_exactly(copy)
     wrong = [i for i in gone if i != copy]
     if wrong or copy not in gone:                            # another instance went (its requests are resent), or none did
         back = []
-        for i in wrong:
-            ok, out = load(key, i, context, parallel)
+        seen = crashes._read(fresh=True).get('seen') or {}
+        for i in wrong:                                      # each under the model key it had
+            ok, out = load((seen.get(i) or {}).get('key') or key, i, context, parallel)
             back.append(f'{i} loaded again' if ok else f'{i} could not be loaded again: {refused(out) or out[-160:]}')
         ensure_server()
         why = (f"LM Studio unloaded {', '.join(wrong)} when asked to unload {copy}; " + '; '.join(back)) if wrong else f'{copy} was not unloaded ({uwords[-160:]})'
@@ -855,20 +913,21 @@ def _recycle(job, fams):
     return [f"{copy} recycled in {time.time() - t0:.0f} s: {job['why']}" if ok else f'{copy}: reload after recycle failed: {refused(out) or out[-200:]}']
 
 
-def plan(ident, context=None, parallel=None, rows=None):
-    """What a swap to this model would do, including context or slot-count drift: (copies wanted, models to unload)."""
+def plan(ident, context=None, parallel=None, rows=None, key=None):
+    """What a swap to this model would do, including model key, context or slot-count drift: (copies wanted, models to
+    unload). key: the model key it loads (by default its family's, when the settings name one)."""
     fams = llmshare.settings().get('families') or {}
     f = fams.get(llmshare.family(ident)) or {}
     want = llmshare.copy_ids(ident, f.get('copies', 1)) if f and llmshare.family(ident) == ident else [ident]
     if rows is None: rows = llmshare.loaded(fresh=True, force=True)
+    key = key or f.get('key')
     if f.get('kind') == 'embedding':                        # loading the embedding model unloads nothing else
         context, parallel = context or f.get('context'), parallel or f.get('parallel')
         return want, [r['id'] for r in rows if llmshare.family(r['id']) == llmshare.family(ident)
-                      and (r['id'] not in want or (context and r['context'] and r['context'] != int(context))
-                           or (parallel and r['parallel'] and r['parallel'] != int(parallel)))]
+                      and (r['id'] not in want or recycle.drift(r, dict(key=key, context=context, parallel=parallel)))]
     context, parallel = int(context or f.get('context') or 32768), int(parallel or f.get('parallel') or 4)
     drop = [r['id'] for r in llmshare.chat_rows(rows, fams)   # a peer-requested embedding also stays loaded through a chat swap
-            if r['id'] not in want or (r['context'] and r['context'] != context) or (r['parallel'] and r['parallel'] != parallel)]
+            if r['id'] not in want or recycle.drift(r, dict(key=key, context=context, parallel=parallel))]
     return want, drop
 
 
@@ -887,7 +946,10 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
         if not got: return 3, 'another swap is under way: try again in a moment'
         rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
         if not ok: return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
-        want, drop = plan(ident, context, parallel, rows)
+        want, drop = plan(ident, context, parallel, rows, key)
+        if any(recycle.new_key(r, dict(key=key)) for r in rows if r['id'] in drop and llmshare.family(r['id']) == llmshare.family(ident)):
+            m = on_disk(key)                                  # the family changes model: never unload it for a load that cannot follow
+            if isinstance(m, str): return 1, f'not swapping: {m}'
         with llmshare.swap_guard(drop, loading=want, project=project) as why:
             if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done.'
             stalled = set(crashes._read(fresh=True).get('stalled') or {})
@@ -1011,7 +1073,7 @@ def catalog():
         context = int((f or now).get('context') or 32768)
         if f is None and most: context = min(context, most)
         parallel = int((f or now).get('parallel') or 4)
-        want, drop = plan(ident, context, parallel, rows)
+        want, drop = plan(ident, context, parallel, rows, key)
         size = (m.get('sizeBytes') or 0) / 2**30
         need, limit = len(want) * (size + KV_ROOM) + beside, g.get('limit_gb')
         quant = m.get('quantization')

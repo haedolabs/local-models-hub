@@ -690,7 +690,9 @@ def swapcheck(models):
 def use(a):
     from . import models
     if not a or a[0].startswith('-'): print('localmodels use <model key or id> [--context N] [--parallel N] [--dry]'); return 2
-    code, words = models.use(a[0], None, opt(a, '--context'), opt(a, '--parallel'), dry='--dry' in a)
+    f = (llmshare.settings().get('families') or {}).get(llmshare.family(a[0]))
+    key = (f.get('key') if models._ok_id(f.get('key')) else llmshare.family(a[0])) if isinstance(f, dict) else a[0]   # a family or its replica: its model key
+    code, words = models.use(key, a[0] if key != a[0] else None, opt(a, '--context'), opt(a, '--parallel'), dry='--dry' in a)
     print(words)
     return code
 

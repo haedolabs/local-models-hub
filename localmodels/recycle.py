@@ -39,7 +39,11 @@ one copy drains the other takes every request, so it reaches its own threshold s
 minutes later (its sibling may be recycled meanwhile), and a copy the watchdog finds stalled (watchdog.py) is reloaded first
 without a drain (a stall job: its requests were cut and sent again; LM Studio never calls a stalled engine idle). A copy
 loaded with other settings than the family's (LM Studio's window, its just-in-time loading) is recycled the same way, so
-the family comes back to its settings.
+the family comes back to its settings. A copy listed under another model key than the family's settings name is a model
+change: it is reloaded under the new key only while nothing uses its family (llmshare.swap_blockers, checked again under
+llmshare.swap_guard just before the unload), the key is a downloaded model and it fits where the copy is (key_wait); then
+without GAP, since nothing is under load. Meanwhile a recycle of it reloads the key it has (models._recycle), and a
+missing sibling loads that key too (models.keep), so the family serves one model.
 
 State: keeper.json, under "recycle" (the job in progress, each family's last recycle, fresh-start requests), beside the
 crash state and under the same lock (crashes._state). The count starts at the copy's load as the hub saw it
@@ -131,12 +135,50 @@ def _work(c, th):
 
 
 def drift(row, f):
-    """Why a loaded copy does not match its family's settings, in words, or None."""
-    want_c, want_p = int(f.get('context') or 0), int(f.get('parallel') or 0)
+    """Why a loaded copy does not match its family's settings (or the options of a load: key, context, parallel), in
+    words, or None. Only what the settings name is compared."""
+    want_k, want_c, want_p = f.get('key'), int(f.get('context') or 0), int(f.get('parallel') or 0)
     bad = []
+    if want_k and row.get('key') and not same_key(row['key'], want_k): bad.append(f"model key {row['key']} instead of {want_k}")
     if want_c and row.get('context') and int(row['context']) != want_c: bad.append(f"context {row['context']:,} instead of {want_c:,}")
     if want_p and row.get('parallel') and int(row['parallel']) != want_p: bad.append(f"{row['parallel']} slots instead of {want_p}")
     return ' and '.join(bad) or None
+
+
+def same_key(have, want):
+    """Whether LM Studio's listed model key is the one asked for: exactly, or as lms resolves a name without its publisher."""
+    return have == want or have.endswith('/' + want)
+
+
+def new_key(row, f):
+    """The model key a reload of this copy would change it to (its family's, when the settings name another than the one it
+    is listed with), or None."""
+    k = f.get('key') if isinstance(f, dict) else None
+    return k if k and row.get('key') and not same_key(row['key'], k) else None
+
+
+def key_wait(row, f, rows):
+    """Why the model key change of this copy must wait, in words, or None when it may start now: never while a run or a
+    request uses its family (llmshare.swap_blockers, as `localmodels swapcheck` says), and never for a key that is not a
+    downloaded model or does not fit where the copy is (models.replace_room: an unload is made only for a load that can
+    follow)."""
+    k, base = f['key'], llmshare.family(row['id'])
+    if llmshare.swap_blockers([row['id']], note=False):
+        return f'model key change to {k} waits until nothing uses {base} (localmodels swapcheck names what does)'
+    why = change_room(row, f, rows)
+    return f'model key change to {k} {why}' if why else None
+
+
+def change_room(row, f, rows):
+    """Why this copy cannot be reloaded under its family's model key now (make before break), in words, or None: the key
+    must be a downloaded model that fits where the copy is (models.replace_room), and a lone copy changes model only while
+    LM Studio's loading guardrail is Off (a load of the family proves nothing about another model)."""
+    from . import models
+    if sum(llmshare.family(r['id']) == llmshare.family(row['id']) and r.get('state') != 'LOADING' for r in rows) < 2 and not guardrail_off():
+        return ("deferred: a lone instance changes model only while LM Studio's model-loading guardrail is Off; "
+                f"or switch it with `localmodels use {llmshare.family(row['id'])}`")
+    why = models.replace_room(f, row, f['key'], float(llmshare.settings().get('headroom_gb', 8)), rows)
+    return f'deferred: {why}' if why else None
 
 
 def _r(st):
@@ -208,11 +250,14 @@ def plan(rows, busy=None, flying=None):
             s, ahead = share(c, th), int(flying.get(i) or 0)
             sp = share(dict(c, tokens=c['tokens'] + ahead), th) if ahead else s
             idle = not busy.get(llmshare._safe(i)) and have[i].get('state') == 'IDLE'
-            wrong = drift(have[i], f)
+            wrong, other, k = drift(have[i], f), drift(have[i], dict(f, key=None)), new_key(have[i], f)
+            wait = key_wait(have[i], f, rows) if k and s < 1 and sp < 1 else None
+            if wait: held[base] = wait
             if s >= 1: why, rank = f"recycle threshold reached: {_work(c, th)}", 3 + s
             elif sp >= 1: why, rank = f"recycle threshold reached with the requests in flight: {_work(c, th)}, and ~{ahead:,} tokens in flight", 3 + sp
+            elif k and not wait: why, rank = f"model key changes to {k} in the family settings ({wrong})", 2.75   # nothing uses the family: no GAP to stagger
             elif after < GAP: continue                                    # two minutes after the family's last recycle: only a copy past its threshold
-            elif wrong and idle: why, rank = f'load parameters differ from the family settings ({wrong})', 2.5
+            elif other and idle: why, rank = f'load parameters differ from the family settings ({other})', 2.5   # a key change only as above
             elif fresh and s >= th['before_batch']: why, rank = f"batch starting at {int(s * 100)}% of its recycle threshold, past {int(th['before_batch'] * 100)}%: {_work(c, th)}", 2 + s
             elif idle and s >= th['soft'] / max(1, th['tokens']): why, rank = f"idle at {int(s * 100)}% of its recycle threshold, past the soft threshold ({int(100 * th['soft'] / max(1, th['tokens']))}%): {_work(c, th)}", 1 + s
             else: continue
@@ -221,20 +266,21 @@ def plan(rows, busy=None, flying=None):
                                "the instance manager here, guardrail not Off); set LM Studio's model-loading guardrail to Off, or load it once "
                                'through the instance manager (crash recovery, or `localmodels use` after an unload)')
                 continue
-            if best is None or rank > best[0]: best = (rank, i, base, c, round(s, 2), why)
+            if best is None or rank > best[0]: best = (rank, i, base, c, round(s, 2), why, bool(k) and not wait and s < 1 and sp < 1)
     _keep_held(r, held)
     if not best: return None
-    _, copy, base, c, s, why = best
+    _, copy, base, c, s, why, change = best                  # change: the job is the key change itself (given up under a run, never reloaded as it is)
     older = oldest_first(rows, copy)
     if older:                                                # LM Studio would unload `older` by this name: it goes first
-        th = thresholds((llmshare.settings().get('families') or {}).get(base)) or DEFAULT
+        f = (llmshare.settings().get('families') or {}).get(base)
+        th = thresholds(f) or DEFAULT
         why = f'{older} first, so that {copy} becomes the oldest instance of its model key (LM Studio unloads the oldest by that name); {copy} is due: {why}'
-        copy = older
+        copy, change = older, change and bool(new_key(have[older], f))
         c = counts(copy, _since(seen, copy)); s = round(share(c, th), 2)
     with crashes._state() as st2:
         rr = _r(st2)
         if rr['job']: return None
-        rr['job'] = dict(copy=copy, family=base, state='draining', since=time.time(), why=why, counts=c, share=s)
+        rr['job'] = dict(copy=copy, family=base, state='draining', since=time.time(), why=why, counts=c, share=s, **({'change': True} if change else {}))
     return f'{copy}: draining for recycle ({why})'
 
 
@@ -296,16 +342,17 @@ def ready(rows, busy):
     return j, held == 0 and (row is None or row['state'] == 'IDLE')
 
 
-def given_up(copy, why, states=('draining', 'reloading')):
+def given_up(copy, why, states=('draining', 'reloading'), retry=True):
     """The recycle of this copy ends without a reload (recorded as 'recycle given up', with why); that copy is tried again
-    after RETRY seconds, and meanwhile it serves as before (a stalled one stays out of routing). -> whether a job ended."""
+    after RETRY seconds (retry False: as soon as plan picks it again), and meanwhile it serves as before (a stalled one stays
+    out of routing). -> whether a job ended."""
     with crashes._state() as st:
         r = _r(st)
         j = r['job']
         if not j or j['copy'] != copy or j['state'] not in states: return False
         crashes._record(dict(event='recycle given up', family=j['family'], model=copy, why=str(why)[:300]))
-        r['job'], r['retry_after'] = None, time.time() + RETRY
-        r['retry'] = dict(_retry(r), **{copy: time.time() + RETRY})
+        r['job'] = None
+        if retry: r['retry_after'], r['retry'] = time.time() + RETRY, dict(_retry(r), **{copy: time.time() + RETRY})
     return True
 
 
@@ -317,11 +364,12 @@ def give_up_if_stuck():
     return f"{j['copy']}: still active after {DRAIN_MAX // 60} min of draining; recycle deferred {RETRY // 60} min"
 
 
-def reloading(copy):
-    """The keeper is about to unload and load this copy: the door keeps leaving it out."""
+def reloading(copy, key=None):
+    """The keeper is about to unload and load this copy (under `key`, kept so that a reload cut after its unload loads the
+    same model): the door keeps leaving it out."""
     with crashes._state() as st:
         r = _r(st)
-        if r['job'] and r['job']['copy'] == copy: r['job'].update(state='reloading', at=time.time())
+        if r['job'] and r['job']['copy'] == copy: r['job'].update(state='reloading', at=time.time(), **({'key': key} if key else {}))
 
 
 def done(copy, ok, seconds, words=''):

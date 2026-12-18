@@ -628,6 +628,141 @@ def test_recycle_resumed(box):
         L.api_models, L.loaded, models.load, models.unload, models.ensure_server, L.settings = real
 
 
+def test_key_drift(box):
+    print("a family's model key changed in its settings: its replicas are reloaded under the new key, never under a run")
+    from localmodels import llmshare as L, models
+    K2 = 'lmstudio-community/qwen3.6-35b-a3b-mlx'
+    real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
+            crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off)
+    fam = {B: dict(key=K2, copies=2, context=65536, parallel=4, recycle=dict(tokens=800000, soft=560000, before_batch=0.5))}
+    L.read_ok = lambda: True
+    L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
+    L.SWAP_LOCK = os.path.join(box, 'key-swap.lock'); crashes.MISS = 0.3
+    held = {B: B, C2: B}                                       # what LM Studio holds: identifier -> model key, oldest first
+    krow = lambda i: dict(row(i), key=held[i])
+    L.loaded = lambda fresh=False, force=False, sure=False: ([krow(i) for i in held], True) if sure else [krow(i) for i in held]
+    L.api_models = lambda timeout=3: {i: 65536 for i in held}
+    L.busy_slots = lambda: {}
+    using = {'why': []}
+    L.swap_blockers = lambda models_, note=True, project=None: list(using['why'])
+    disk = [dict(type='llm', modelKey=B, sizeBytes=int(35.2 * 2**30)), dict(type='llm', modelKey=K2, sizeBytes=int(35.2 * 2**30))]
+    models.downloaded = lambda: [dict(m) for m in disk]
+    recycle.guardrail_off = lambda: False
+    loads, unloads = [], []
+
+    def fake_load(key, ident, context, parallel):
+        loads.append((ident, key)); held[ident] = key; crashes.loaded_now([ident]); return True, 'ok'
+
+    def fake_unload(ident):
+        unloads.append(ident); held.pop(ident, None); return True, f'{ident} unloaded'
+    models.load, models.unload = fake_load, fake_unload
+    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    ps_ok, L._ps['ok'] = L._ps['ok'], True
+    try:
+        t('a replica listed under another model key drifts, and the words say which', 'model key' in (recycle.drift(krow(B), fam[B]) or '')
+          and K2 in recycle.drift(krow(B), fam[B]), recycle.drift(krow(B), fam[B]))
+        t('settings that name no key compare none (as with context and slots)', recycle.drift(krow(B), dict(context=65536, parallel=4)) is None)
+        want, drop = models.plan(B, 65536, 4, [krow(B), krow(C2)], key=K2)
+        t('a swap to the new key unloads the replicas held under the old one', want == [B, C2] and sorted(drop) == sorted([B, C2]), drop)
+        t('...and one to the key they hold unloads nothing', models.plan(B, 65536, 4, [krow(B), krow(C2)], key=B)[1] == [])
+        t('a name lms resolves by its publisher is the same model (no reload loop for a key without one)',
+          not recycle.drift(dict(krow(B), key='qwen/' + 'q'), dict(key='q')) and recycle.drift(dict(krow(B), key='other/x'), dict(key='q')))
+        from localmodels import demand
+        t('a switch request for the family is not ready while its replicas hold the old key', not demand._as_asked(B, K2, 65536, 4, [krow(B)])
+          and demand._as_asked(B, B, 65536, 4, [krow(B)]))
+        t('...nor while one of them still does (the family half way through its change)',
+          not demand._as_asked(B, K2, 65536, 4, [dict(krow(B), key=K2), krow(C2)]) and demand._as_asked(B, K2, 65536, 4, [dict(krow(B), key=K2), dict(krow(C2), key=K2)]))
+        import contextlib, io
+        from localmodels import cli
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said): code = cli.use([B, '--dry'])
+        words = said.getvalue()
+        t('`localmodels use` with the family id loads the key its settings name: both replicas would be reloaded',
+          code == 0 and (f'would unload {B}, {C2}' in words or f'would unload {C2}, {B}' in words), words)
+        t('...while a switch that names the old key keeps it (the dashboard\'s entry for the model loaded)', models.use(B, B, dry=True)[1].startswith('would unload nothing'),
+          models.use(B, B, dry=True))
+        said = io.StringIO(); fam[B]['key'] = B
+        with contextlib.redirect_stdout(said): cli.use([C2, '--dry'])
+        fam[B]['key'] = K2
+        t('`localmodels use` with a replica id keeps that replica and loads no model named by it', 'would load nothing' in said.getvalue() and C2 not in said.getvalue(), said.getvalue())
+        disk[1]['modelKey'] = K2 + '-typo'
+        code, words = models.use(K2, B)
+        t('a switch to a key that is not downloaded unloads nothing (a failure, so a switch request backs off)', code == 1 and 'not among the downloaded' in words and not unloads, (code, words, unloads))
+        disk[1]['modelKey'] = K2
+        disk.append(dict(type='embedding', modelKey='nomic/embed', sizeBytes=2**27))
+        t('an embedding model is on disk too, and a name without its publisher finds the one model it names',
+          models.on_disk('nomic/embed')['modelKey'] == 'nomic/embed' and models.on_disk('embed')['modelKey'] == 'nomic/embed')
+        disk.append(dict(type='llm', modelKey='other/embed', sizeBytes=2**27))
+        t('...but not when it names several', 'names 2' in models.on_disk('embed'), models.on_disk('embed'))
+        del disk[2:]
+        fam[B].pop('key'); held.clear(); held.update({B: K2, C2: K2})
+        t('a family that names no key reloads the model each replica has', recycle.new_key(krow(B), fam[B]) is None
+          and models._recycle(dict(copy=C2, family=B, why='test'), fam) is not None and loads[-1:] == [(C2, K2)], loads)
+        fam[B]['key'] = K2; held.clear(); held.update({B: B, C2: B}); unloads.clear(); loads.clear()
+
+        reset(time.time() - 600)
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + C2]
+        words = models.keep()
+        hb = recycle.held_back().get(B) or ''
+        t('a run uses the family: nothing is unloaded, and the change is said to wait', not unloads and not loads and recycle.job() is None
+          and K2 in hb and 'wait' in hb, (unloads, words, hb))
+        using['why'] = []
+        disk[1]['modelKey'] = K2 + '-typo'
+        words = models.keep()
+        hb = recycle.held_back().get(B) or ''
+        t('the new key is not a downloaded model: nothing is unloaded, and the words say so', not unloads and recycle.job() is None
+          and 'downloaded' in hb, (unloads, words, hb))
+        disk[1]['modelKey'] = K2
+        disk[1]['sizeBytes'] = int(160 * 2**30); models.free_gb = lambda: 20.0
+        words = models.keep()
+        hb = recycle.held_back().get(B) or ''
+        t('the new model does not fit where the old one was: nothing is unloaded', not unloads and recycle.job() is None and 'GiB' in hb, (unloads, words, hb))
+        disk[1]['sizeBytes'] = int(35.2 * 2**30); models.free_gb = lambda: 100.0
+        fam[B]['copies'] = 1; held.pop(C2); crashes.load_ok(B)
+        hb = (models.keep(), recycle.held_back().get(B) or '')[1]
+        t('a lone replica changes model only while the guardrail is Off (a load of the old model proves nothing)', not unloads and 'lone instance' in hb, hb)
+        fam[B]['copies'] = 2; held[C2] = B
+        disk[1]['modelKey'] = K2 + '-typo'; reset(time.time() - 3 * 3600); served(C2, 90, written_each=0, prompt_each=6500)   # 585,000 read, none written: past the soft limit only
+        words = models.keep()
+        t('an idle recycle while the new key cannot load reloads the key the replica has', unloads == [C2] and loads == [(C2, B)], (unloads, loads, words))
+        disk[1]['modelKey'] = K2; unloads.clear(); loads.clear(); reset(time.time() - 600)
+
+        words = models.keep()
+        t('nothing uses the family: one replica is unloaded and loaded under the new key, checked in the listing',
+          unloads == [B] and loads == [(B, K2)] and held.get(B) == K2 and recycle.job() is None and not recycle.held_back(), (unloads, loads, words))
+        rec = [r for r in crashes.records(1) if r.get('event') == 'recycled']
+        t('...recorded as a recycle that says the key changed', rec and K2 in (rec[-1].get('why') or ''), rec[-1:])
+        with crashes._state() as st: st['recycle']['last'][B] = time.time() - recycle.GAP_HARD - 1
+        unloads.clear(); loads.clear()
+        words = models.keep()
+        t('the other replica follows once GAP_HARD has passed (the family is unused: nothing to stagger)',
+          unloads == [C2] and loads == [(C2, K2)] and set(held.values()) == {K2}, (unloads, loads, words))
+        unloads.clear(); loads.clear()
+        t('then nothing drifts and nothing is done', models.keep() == [] and not unloads and not loads)
+
+        held.clear(); held.update({B: K2, C2: B}); reset(time.time() - 3 * 3600); served(C2, 130)   # copy 2 past its band, old key
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + B]
+        words = models.keep()
+        t('a recycle due under a run keeps the model it has (the key change waits for the family to be unused)',
+          unloads == [C2] and loads == [(C2, B)] and held[C2] == B, (unloads, loads, words))
+        held.clear(); held.update({B: B}); unloads.clear(); loads.clear(); reset(time.time() - 600); crashes.unloaded_now([C2])   # unloaded, not crashed
+        models.keep(); time.sleep(0.4); words = models.keep()
+        t('a missing replica loads under the key its sibling has while the change waits (the family serves one model)',
+          loads == [(C2, B)] and not unloads, (loads, unloads, words))
+        using['why'] = []
+
+        held.clear(); held.update({B: K2, C2: K2})
+        models.load = real[4]
+        models._lms = lambda *a, **k: (held.__setitem__(a[3], 'something/else') if a[:1] == ('load',) else None, (True, 'ok'))[1]
+        ok_, out = models.load(K2, C2, 65536, 4)
+        t('a load that LM Studio lists under another model key is not a success', not ok_ and 'model key' in out, out)
+    finally:
+        (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
+         crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off) = real
+        L._ps['ok'] = ps_ok
+        with crashes._state() as st: st['down'] = {}; st.get('recycle', {})['held'] = {}
+
+
 def test_swap_away(box):
     print('a swap to another model: the family it unloads is not read as crashed, and is not loaded back')
     from localmodels import llmshare as L, models
@@ -2687,6 +2822,7 @@ def main():
         test_swap_away(box)
         test_embedding(box)
         test_recycle_resumed(box)
+        test_key_drift(box)
         test_prune(box)
         test_settings(box)
         test_write_problem(box)

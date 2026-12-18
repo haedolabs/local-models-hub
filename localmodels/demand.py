@@ -158,19 +158,21 @@ def _prints(rec):
     return dict(requests={k: _print(r) for k, r in rec['requests'].items()}, wanted=(rec['switched'] or {}).get('wanted'))
 
 
-def _as_asked(model, context, parallel, chat):
-    """Whether `model` is loaded with these options: a family's first copy is enough (the instance manager adds the rest);
-    a copy LM Studio still lists as loading is not."""
-    fam = llmshare.family(model)
-    return any(llmshare.family(x['id']) == fam and x.get('state') != 'LOADING' and (not x.get('context') or x['context'] == context)
-               and (not x.get('parallel') or x['parallel'] == parallel) for x in chat)
+def _as_asked(model, key, context, parallel, chat):
+    """Whether `model` is loaded with these options (models.load's check, recycle.drift): a family's first copy is enough
+    (the instance manager adds the rest), unless another copy is listed under another model key (the family is changing
+    model); a copy LM Studio still lists as loading is not."""
+    from . import recycle
+    want, mine = dict(key=key, context=context, parallel=parallel), [x for x in chat if llmshare.family(x['id']) == llmshare.family(model)]
+    return (any(x.get('state') != 'LOADING' and not recycle.drift(x, want) for x in mine)
+            and not any(recycle.drift(x, dict(key=key)) for x in mine))
 
 
 def _left(before, loads, fams, rows):
     """How the models differ from before the requests' switches: (the entries of `before` not loaded with their options,
     the models loaded that are not in it)."""
     chat = llmshare.chat_rows(rows, fams)
-    missing = [b for b in before if not _as_asked(b, *_load_opts(b, loads[b], fams)[1:], chat)]
+    missing = [b for b in before if not _as_asked(b, *_load_opts(b, loads[b], fams), chat)]
     return missing, sorted({llmshare.family(x['id']) for x in chat} - set(before))
 
 
@@ -221,7 +223,7 @@ def _disturbs(first, loads, fams, rows):
     over, `first` included."""
     from . import models
     key, context, parallel = _load_opts(first, loads[first], fams)
-    drop = set(models.plan(first, context, parallel, rows)[1])
+    drop = set(models.plan(first, context, parallel, rows, key)[1])
     return sorted({llmshare.family(x['id']) for x in llmshare.chat_rows(rows, fams)
                    if x.get('state') == 'LOADING' and (x['id'] in drop or llmshare.family(x['id']) == first)})
 
@@ -305,7 +307,7 @@ def put(project, model, queued, why='', context=None, parallel=None, rid=None, p
             return 200, _answer(key, dict(r, state='waiting', words='another call for this request came while it was checked'), fams)
         s = rec['switching']
         if s: r.update(state='waiting', words=f"a switch to {s['model']} is under way")   # it may fail and load back what was there
-        elif _as_asked(model, *_opts(r, fams)[1:], llmshare.chat_rows(llmshare.loaded(), fams)): r.update(state='ready', words=f'{model} is loaded')
+        elif _as_asked(model, *_opts(r, fams), llmshare.chat_rows(llmshare.loaded(), fams)): r.update(state='ready', words=f'{model} is loaded')
         else: r.update(state='waiting', words='waiting for the instance manager')
         if old and old['model'] == model: r['at'] = old['at']
         rec['seq'] += 1; r['seq'] = rec['seq']
@@ -363,7 +365,7 @@ def _assess(rec, rows, last, now):
             sw = None                                    # switched away from it by other means (localmodels use, LM Studio)
     states, protect, pending, action = {}, {}, [], None
     for k, r in sorted(rec['requests'].items(), key=lambda kv: (-kv[1]['queued'], kv[1]['at'])):
-        if _as_asked(r['model'], *_opts(r, fams)[1:], chat):
+        if _as_asked(r['model'], *_opts(r, fams), chat):
             states[k] = ('ready', f"{r['model']} is loaded")
             protect.setdefault(llmshare.family(r['model']), r['project'])
         else: pending.append(k)
@@ -371,8 +373,8 @@ def _assess(rec, rows, last, now):
     if sw and rec['requests']: sw['wanted'] = max(sw['wanted'], now)
     if pending:
         top = rec['requests'][pending[0]]
-        want, fam = (top['model'], *_opts(top, fams)[1:]), llmshare.family(top['model'])
-        drop = models.plan(*want, rows)[1]
+        want, fam = (top['model'], *_opts(top, fams)), llmshare.family(top['model'])
+        drop = models.plan(want[0], *want[2:], rows, want[1])[1]
         kept = sorted({llmshare.family(d) for d in drop} & set(protect))
         loading = any(llmshare.family(x['id']) == fam and x.get('state') == 'LOADING' for x in chat)
         why = (hold or (f"{top['model']} is loading" if loading else '') or _failed(rec, top['model'])
@@ -382,7 +384,7 @@ def _assess(rec, rows, last, now):
         if not why: action = ('switch', pending[0], drop)
         for k in pending[1:]:
             r = rec['requests'][k]
-            same = (r['model'], *_opts(r, fams)[1:]) == want
+            same = (r['model'], *_opts(r, fams)) == want
             states[k] = states[pending[0]] if same else ('waiting', f"the switch request in the {llmshare.mark(top['project'])} project goes first")
     elif sw and not rec['requests'] and now - sw['wanted'] >= REVERT_AFTER:
         missing, extra = _left(sw['before'], sw['loads'], fams, rows)
@@ -594,7 +596,7 @@ def _back(sw, rows, now, seen, expect):
                 if bad: s.update(fails=1 if loaded else s['fails'] + 1, unsure=loaded is None, said=[], erred=True)   # in a row since it last loaded one
     if first in missing or extra:
         key, context, parallel = _load_opts(first, loads[first], fams)
-        drop = models.plan(first, context, parallel, rows)[1]
+        drop = models.plan(first, context, parallel, rows, key)[1]
         why = llmshare.swap_blockers(drop, note=False, project=llmshare.mark) if drop else []
         if why: note('; '.join(why)); return []
         with _marked(now, first, drop, expect) as ok:

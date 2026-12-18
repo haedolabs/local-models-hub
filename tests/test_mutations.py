@@ -17,7 +17,7 @@ def t(name, good, note=''):
 
 
 def row(ident=B, context=4096, parallel=4):
-    return dict(id=ident, key=B, state='IDLE', size='1 GB', context=context, parallel=parallel)
+    return dict(id=ident, key=llmshare.family(ident), state='IDLE', size='1 GB', context=context, parallel=parallel)
 
 
 def run(box):
