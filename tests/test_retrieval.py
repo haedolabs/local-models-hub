@@ -190,7 +190,7 @@ class Search(unittest.TestCase):
     def test_reject_chat_model(self):
         self.settings.return_value = {}
         row = dict(id='chat', type='llm', state='IDLE', bytes=1024, variant='chat@8bit')
-        with patch.object(llmshare, 'loaded', return_value=[row]), patch.object(llmshare, 'read_ok', return_value=True), \
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row])), patch.object(llmshare, 'read_ok', return_value=True), \
                 patch.object(batches, 'model_info', self.real_info):
             with self.assertRaisesRegex(ValueError, 'embedding'):
                 retrieval.index(self.root, 'chat')
@@ -202,7 +202,7 @@ class Search(unittest.TestCase):
         family = dict(match=True, kind='embedding', fingerprint=fingerprint, copies=[dict(context=2048, state='IDLE')])
         peer = dict(name='lab', state='up', batch_inference=1, families={'embed': family})
         self.spec = ('embed', batches.pin(fingerprint), 2048)
-        with patch.object(llmshare, 'loaded', return_value=[]), patch.object(llmshare, 'read_ok', return_value=False), \
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), patch.object(llmshare, 'read_ok', return_value=False), \
                 patch.object(peers, 'view', return_value=[peer]), patch.object(peers, 'configured', return_value={'lab': {}}), \
                 patch.object(batches, 'model_info', self.real_info):
             with self.assertRaises(ValueError):
@@ -302,7 +302,7 @@ class Search(unittest.TestCase):
             return io.BytesIO(body)
         with patch.object(llmshare, 'post', self.real_post), patch.object(agent, 'plan_run', self.real_plan), \
                 patch.object(batches, 'model_info', self.real_info), patch.object(llmshare, 'urlopen', side_effect=send), \
-                patch.object(llmshare, 'loaded', return_value=[row]), patch.object(llmshare, 'read_ok', return_value=True), \
+                patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row])), patch.object(llmshare, 'read_ok', return_value=True), \
                 patch.object(gateway.whois, 'peer_pid', return_value=0), patch.object(gateway, 'client_gone', return_value=False), \
                 patch.object(gateway.Door, 'forward', infer):
             result = retrieval.search(self.root, 'private-query', model='embed', project='sample')

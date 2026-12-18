@@ -1300,8 +1300,8 @@ def swap_blockers(models, note=True, project=None):
     project: how a run's project is written in the words (as seen when None; `mark` for words the hub records)."""
     ms, why, seen, name = set(models or []), [], set(), project or str
     fams = {family(m) for m in ms}                        # a run on one copy may be sent to any copy of it next
-    rows = loaded(fresh=True, force=True)
-    if not read_ok():
+    rows, ok = loaded(fresh=True, force=True, sure=True)
+    if not ok:
         return ["lms ps failed, so the loaded models are unknown; retry shortly"]
     for d in sorted(leases(), key=lambda d: d.get('since', 0)):
         hit = sorted({m for m in d.get('models') or [] if family(m) in fams})

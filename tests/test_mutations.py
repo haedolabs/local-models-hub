@@ -27,19 +27,19 @@ def run(box):
     with crashes._state() as st:
         st['stalled'] = {B: dict(why='silent'), other: dict(why='silent')}
     with patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
-         patch.object(llmshare, 'loaded', return_value=[row(sibling), row()]), patch.object(llmshare, 'read_ok', return_value=True), \
+         patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row(sibling), row()])), patch.object(llmshare, 'read_ok', return_value=True), \
          patch.object(models, 'unload') as unload, patch.object(models, 'load') as load, patch.object(models, 'ensure_server', return_value=True):
         code, words = models.use(B)
         t('use refuses a listed stalled target before touching its older sibling', code == 3 and 'stall' in words
           and not unload.called and not load.called and crashes.stalled_copies() == {B, other}, words)
         with crashes._state() as st: del st['stalled'][B]
-        with patch.object(llmshare, 'loaded', return_value=[row()]):
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row()])):
             code, words = models.use(B)
         t('an ordinary swap preserves an unrelated stall', code == 0 and crashes.stalled_copies() == {other}, words)
         def newly_stalled():
             with crashes._state() as st: st['stalled'][B] = dict(why='silent')
             return True
-        with patch.object(llmshare, 'loaded', return_value=[row()]), patch.object(models, 'ensure_server', side_effect=newly_stalled):
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row()])), patch.object(models, 'ensure_server', side_effect=newly_stalled):
             code, words = models.use(B)
         t('a stall detected during verification survives the swap, which counts as made and says so',
           code == 0 and 'stalled' in words and crashes.stalled_copies() == {B, other}, words)
@@ -49,7 +49,7 @@ def run(box):
           code == 3 and 'lease-holder' in words and not unload.called, words)
         with crashes._state() as st: del st['stalled'][B]
         with patch.object(llmshare, 'settings', return_value=dict(families={B: dict(fams[B], copies=2)})), \
-             patch.object(llmshare, 'loaded', return_value=[row(sibling), row(context=2048)]):
+             patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row(sibling), row(context=2048)])):
             code, words = models.use(B)
         t('a parameter change refuses a bare-key unload that would take the healthy sibling',
           code == 3 and sibling in words and not unload.called, words)
@@ -58,7 +58,7 @@ def run(box):
     with crashes._state() as st:
         st.update(down={other: pending}, seen={other: dict(key=other, loaded=False), B: dict(loaded=True)})
     prior = crashes._read(fresh=True)
-    with patch.object(llmshare, 'loaded', return_value=[]) as listing, patch.object(llmshare, 'read_ok', return_value=True):
+    with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])) as listing, patch.object(llmshare, 'read_ok', return_value=True):
         models.end_maintenance()
         t('ending nonexistent maintenance touches neither listing nor recovery state',
           not listing.called and crashes._read(fresh=True) == prior)
@@ -91,20 +91,20 @@ def run(box):
         t('concurrent ends keep the window active through restore and reconcile it once',
           active and restore.call_count == 1 and ['no maintenance was set'] in results)
     with patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
-         patch.object(llmshare, 'loaded', return_value=[row()]), patch.object(llmshare, 'read_ok', return_value=True):
+         patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row()])), patch.object(llmshare, 'read_ok', return_value=True):
         want, drop = models.plan(B, 4096, 8)
         t('a parallel-only change plans a reload of the already loaded instance', want == [B] and drop == [B], (want, drop))
 
     with patch.object(models, '_lms', return_value=(True, 'ok')), \
          patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
-         patch.object(llmshare, 'loaded', return_value=[]), patch.object(llmshare, 'read_ok', return_value=True), \
+         patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), patch.object(llmshare, 'read_ok', return_value=True), \
          patch.object(models.crashes, 'loaded_now') as marked:
         good, words = models.load(B, B, 4096, 4)
         t('exit zero without the exact instance in a fresh listing is failure, not recovery', not good and 'not confirmed' in words and not marked.called, words)
 
     with patch.object(models, '_lms', return_value=(True, 'ok')), \
          patch.object(llmshare, 'settings', return_value=dict(families=fams)), \
-         patch.object(llmshare, 'loaded', return_value=[row(parallel=2)]), patch.object(llmshare, 'read_ok', return_value=True):
+         patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row(parallel=2)])), patch.object(llmshare, 'read_ok', return_value=True):
         good, words = models.load(B, B, 4096, 4)
         t('exit zero with the wrong slot count is failure with the drift named', not good and '2 slots instead of 4' in words, words)
 
@@ -135,7 +135,7 @@ def run(box):
         with guard: active[0] -= 1
         return [f'{B} reloaded after switch-off']
 
-    with patch.object(llmshare, 'loaded', return_value=[]), patch.object(models, '_load_back', side_effect=restore):
+    with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), patch.object(models, '_load_back', side_effect=restore):
         first = threading.Thread(target=models.switch_on); first.start()
         assert entered.wait(5)
         second = threading.Thread(target=models.switch_on); second.start()
@@ -144,7 +144,7 @@ def run(box):
       len(calls) == 1 and most[0] == 1 and maint.switched_off() is None, (len(calls), most[0]))
 
     off = maint.switch_off([])
-    with patch.object(llmshare, 'settings', return_value=dict(families=fams)), patch.object(llmshare, 'loaded', return_value=[]), \
+    with patch.object(llmshare, 'settings', return_value=dict(families=fams)), patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), \
          patch.object(models, 'ensure_server'), patch.object(models, 'load', return_value=(True, 'loaded')) as load:
         models.switch_on()
         t('switch-on preserves an explicitly empty pre-switch listing', not load.called and maint.switched_off() is None)
@@ -153,7 +153,7 @@ def run(box):
         models.off_pass(off)
         t('a delayed off pass cannot unload or cancel recovery after switch-on', not unload.called and not cancel.called)
 
-    with patch.object(llmshare, 'loaded', return_value=[]), patch.object(llmshare, 'read_ok', return_value=False), \
+    with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), patch.object(llmshare, 'read_ok', return_value=False), \
          patch.object(models, 'server_up', return_value=True):
         t('an unreadable listing cannot be saved as an empty pre-switch snapshot',
           models.switch_off()[0] == 503 and maint.switched_off() is None)
@@ -166,7 +166,7 @@ def run(box):
       not maint.tick([], FinishingBatch()) and maint.read() is None)
 
     maint.switch_off([B])
-    with patch.object(llmshare, 'loaded', return_value=[]), patch.object(models, '_load_back', return_value=[f'{B}: reload after switch-off failed: test']):
+    with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), patch.object(models, '_load_back', return_value=[f'{B}: reload after switch-off failed: test']):
         words = models.switch_on()
     failure = maint.switching(now=time.time() + maint.SHOWN_FOR + 1000)
     t('a failed restore stays off, says so, and keeps its failure visible for a later retry',
@@ -228,7 +228,7 @@ def switching(box):
     conf = dict(families={B: dict(key=B, copies=2, context=4096, parallel=4, recycle=False)})
     here = [row(), row(B + ':2')]
     with models.crashes._state() as st: st['stalled'], st['down'] = {}, {}
-    with patch.object(llmshare, 'settings', return_value=conf), patch.object(llmshare, 'loaded', side_effect=lambda *a, **k: list(here)), \
+    with patch.object(llmshare, 'settings', return_value=conf), patch.object(llmshare, 'loaded', side_effect=_sandbox.listing(lambda **k: list(here))), \
          patch.object(llmshare, 'read_ok', return_value=True), patch.object(models, 'downloaded', return_value=disk) as listing, \
          patch.object(models, 'gpu', return_value=dict(limit_gb=100)), patch.object(models, 'free_gb', return_value=60), \
          patch.object(models, '_listed', side_effect=lambda: {r['id'] for r in here}), patch.object(models, 'ensure_server', return_value=True), \
@@ -1899,11 +1899,57 @@ def switch_request_client(box):
       [b.get('queued') for b in bodies] == [0] and sr.queued == 0, (bodies, sr.queued))
 
 
+def own_listing():
+    """A decision on LM Studio's listing goes by whether its own read answered whole, whatever another thread's read
+    leaves behind as the caller looks (read_ok() is the process's last read: in the gateway, often another thread's)."""
+    from localmodels import batches
+    saved, real, me, reads, landed = dict(llmshare._ps), llmshare.loaded, threading.current_thread(), {}, []
+    listed = dict(row(), variant='test-q4', bytes=2**30)
+    def ps(): return reads['own' if threading.current_thread() is me else 'other']
+    def loaded(*a, **k):
+        """The real listing, and another thread's forced read landing just after it, before its caller decides."""
+        got = real(*a, **k)
+        other = threading.Thread(target=real, kwargs=dict(fresh=True, force=True)); other.start(); other.join(5)
+        landed.append(not other.is_alive() and llmshare._ps['ok'] is reads['other'][1])
+        return got
+    def reset(own_ok):
+        llmshare._ps.clear(); llmshare._ps.update(at=0.0, rows=[dict(listed)], ok=True, good_at=time.time() - 100, tried=0.0)
+        whole, failed = ([dict(listed)], True), ([], False)
+        reads.update(own=whole if own_ok else failed, other=failed if own_ok else whole)
+    def outcome(fn):
+        try: return fn()
+        except ValueError as e: return f'ValueError: {e}'
+    cases = [('a swap check (rule 3)', lambda: llmshare.swap_blockers([B]), lambda g: any('lms ps failed' in w for w in g), lambda g: g == []),
+             ('a load confirmed in the listing', lambda: models.load(B, B, 4096, 4), lambda g: g[0] is False and 'not confirmed' in g[1],
+              lambda g: g == (True, 'loaded')),
+             ('the instances an unload is checked against', models._listed, lambda g: g is None, lambda g: g == {B}),
+             ('the switch catalog', models.catalog, lambda g: 'error' in g, lambda g: g == dict(models=[], off=False, peers=[])),
+             ('a batch pinned to a loaded model', lambda: batches.model_info(None, set()), lambda g: 'no chat model loaded' in str(g),
+              lambda g: isinstance(g, tuple) and g[0] == B and g[2] == 4096),
+             ('a model switch', lambda: models.use(B, context=4096, parallel=4, wait=0), lambda g: g[0] == 3 and 'did not say' in g[1], None)]
+    fams = {B: dict(key=B, copies=1, context=4096, parallel=4, recycle=False)}
+    with patch.object(llmshare, 'loaded', side_effect=loaded), patch.object(llmshare, '_lms_ps', side_effect=ps), \
+         patch.object(llmshare, '_publish_listing'), patch.object(llmshare, '_adopt'), patch.object(llmshare, 'api_models', return_value=None), \
+         patch.object(llmshare, 'settings', return_value=dict(families=fams)), patch.object(llmshare, 'leases', return_value=[]), \
+         patch.object(llmshare, 'busy_slots', return_value={}), patch.object(models, '_lms', return_value=(True, 'loaded')), \
+         patch.object(models, 'downloaded', return_value=[]), patch.object(models, 'unload', return_value=(False, 'test')), \
+         patch.object(models.crashes, 'loaded_now'), patch.object(models.crashes, 'load_ok'), patch.object(batches.peers, 'view', return_value=[]):
+        for name, call, refused, went in cases:
+            reset(own_ok=False); landed.clear(); unread = outcome(call)
+            t(f"{name}: its own listing read failed, so it does not decide on the last one, though another thread's read answered whole just after",
+              refused(unread) and landed and all(landed), (unread, landed))
+            if went is None: continue
+            reset(own_ok=True); landed.clear(); whole = outcome(call)
+            t(f"{name}: its own listing read whole, so it goes ahead, though another thread's read failed just after",
+              went(whole) and landed and all(landed), (whole, landed))
+    llmshare._ps.clear(); llmshare._ps.update(saved)
+
+
 def main():
     box = tempfile.mkdtemp(prefix='localmodels-mutationtest-')
     try:
         run(box); switching(box); switch_requests(box); switch_request_review(box); switch_request_races(box)
-        switch_request_hazards(box); switch_request_fences(box); switch_request_client(box)
+        switch_request_hazards(box); switch_request_fences(box); switch_request_client(box); own_listing()
     finally: shutil.rmtree(box, ignore_errors=True)
     print(f'{sum(ok)} of {len(ok)} ok')
     return 0 if all(ok) else 1

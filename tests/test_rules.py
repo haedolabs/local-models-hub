@@ -243,7 +243,7 @@ def test_admission_sample(box):
              patch.object(admission, 'engines', return_value={}), patch.object(llmshare, 'recent_requests', return_value=[]):
             sample = admission.refresh_sample()
         admission._sample, admission._checked = {}, 0         # another worker reads the published sample
-        with patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected admission probe')), patch.object(llmshare, 'loaded', return_value=[]), \
+        with patch.object(subprocess, 'Popen', side_effect=AssertionError('unexpected admission probe')), patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), \
              patch.object(models, 'gpu', return_value={}), patch.object(dash, 'soc', return_value={}), patch.object(dash, 'sh', return_value=''):
             # On macOS Python 3.9 the monotonic clock starts with the process. The first disk read can be one tick away.
             t('a busy replica takes a fitting request when the shared sample is read, without a host probe',
@@ -417,7 +417,7 @@ def test_keep(box):
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
     L.SWAP_LOCK = os.path.join(box, 'swap.lock'); crashes.MISS = 0.3
     listings, api, busy = [[row(B), row(C2)]], {'ids': {B: 65536, C2: 65536}}, {'held': {}}
-    L.loaded = lambda fresh=False, force=False: list(listings[-1] if len(listings) == 1 else listings.pop(0))
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: list(listings[-1] if len(listings) == 1 else listings.pop(0)))
     L.api_models = lambda timeout=3: api['ids']
     L.busy_slots = lambda: dict(busy['held'])
     loads, unloads = [], []
@@ -506,8 +506,8 @@ def test_embedding(box):
     L.SWAP_LOCK = os.path.join(box, 'swap-embed.lock'); crashes.MISS = 0.3
     erow = lambda: dict(id=E, key=E, state='IDLE', size='0.08 GB', context=2048, parallel=None, type='embedding')
     api, loads, unloads, fail = {'ids': {B: 65536, C2: 65536}}, [], [], {'n': 0}
-    L.loaded = lambda fresh=False, force=False: [erow() if i == E else dict(row(i, context=ctx), key=L.family(i))
-                                                 for i, ctx in api['ids'].items()]
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [erow() if i == E else dict(row(i, context=ctx), key=L.family(i))
+                                                 for i, ctx in api['ids'].items()])
     L.api_models = lambda timeout=3: dict(api['ids'])
     L.busy_slots, L.swap_blockers = (lambda: {}), (lambda ids, **k: [])
     def fake_load(key, ident, context, parallel):
@@ -614,7 +614,7 @@ def test_recycle_resumed(box):
     real = L.api_models, L.loaded, models.load, models.unload, models.ensure_server, L.settings
     api, loads, unloads = {'ids': {B: 65536}}, [], []
     L.api_models = lambda timeout=3: dict(api['ids'])
-    L.loaded = lambda fresh=False, force=False: [row(i) for i in api['ids']]
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i) for i in api['ids']])
     L.settings = lambda: dict(families={B: dict(key=B, copies=2, context=65536, parallel=4)}, batch_at_once=8, headroom_gb=8)
     models.load = lambda key, ident, context, parallel: (loads.append(ident), api['ids'].update({ident: context}), (True, 'ok'))[2]
     models.unload = lambda ident: (unloads.append(ident), api['ids'].pop(B, None), (True, ''))[2]     # a missing copy's name takes the key's instance
@@ -638,7 +638,7 @@ def test_swap_away(box):
     L.SWAP_LOCK = os.path.join(box, 'swap-away.lock'); crashes.MISS = 0.3
     api = {'ids': {B: 65536, C2: 65536}}
     L.api_models = lambda timeout=3: dict(api['ids'])
-    L.loaded = lambda fresh=False, force=False: [dict(row(i), key=B if L.family(i) == B else i) for i in api['ids']]
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [dict(row(i), key=B if L.family(i) == B else i) for i in api['ids']])
     L.busy_slots = lambda: {}
     loads = []
     models.load = lambda key, ident, context, parallel: (loads.append(ident), crashes.loaded_now([ident]), api['ids'].update({ident: context}), (True, 'ok'))[3]
@@ -1246,7 +1246,7 @@ def test_maintenance(box):
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
     L.SWAP_LOCK = os.path.join(box, 'swap2.lock'); crashes.MISS = 0.3
     listing = [[row(B), row(C2)]]
-    L.loaded = lambda fresh=False, force=False: list(listing[0])
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: list(listing[0]))
     L.api_models = lambda timeout=3: {r['id']: 65536 for r in listing[0]}
     L.busy_slots = lambda: {}
     loads, starts = [], []
@@ -1282,7 +1282,7 @@ def test_switch_off(box):
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
     L.SWAP_LOCK = os.path.join(box, 'swap3.lock'); crashes.MISS = 0.3
     api = {'ids': {B: 65536, C2: 65536}}
-    L.loaded = lambda fresh=False, force=False: [row(i) for i in api['ids']]
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i) for i in api['ids']])
     L.api_models = lambda timeout=3: dict(api['ids'])
     L.busy_slots = lambda: {}
     flight, held = [dict(kind='batch', since=time.time())], {'by': []}
@@ -1402,7 +1402,7 @@ def test_stalls(box):
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
     L.SWAP_LOCK = os.path.join(box, 'swap4.lock')
     order, busy, flight, stuck = [B, C2], {'held': {}}, [], set()     # stuck: what LM Studio still calls GENERATING (a stalled engine)
-    L.loaded = lambda fresh=False, force=False: [row(i, state='GENERATING' if i in stuck else 'IDLE') for i in order]
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i, state='GENERATING' if i in stuck else 'IDLE') for i in order])
     L.api_models = lambda timeout=3: {i: 65536 for i in order}
     L.busy_slots = lambda: dict(busy['held'])
     L.inflight = lambda: list(flight)
@@ -1497,7 +1497,7 @@ def test_peers_only(box):
     L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
     L.SWAP_LOCK = os.path.join(box, 'swap5.lock')
     api = {'ids': {B: 65536, C2: 65536}}
-    L.loaded = lambda fresh=False, force=False: [row(i) for i in api['ids']]
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i) for i in api['ids']])
     L.api_models = lambda timeout=3: dict(api['ids'])
     L.parallel_of = lambda m: 4
     held, flight = {'slots': {}}, []

@@ -209,7 +209,7 @@ def test_units(box):
       peers.capacity_for(dict(slots=4, busy=2, answering={'front': 3}), 'front') == 4)
     t('a garbled report counts as none', peers.capacity_for(dict(slots='x'), 'front') == 0 and peers.capacity_for(None, 'front') == 0)
     marks = [dict(copy=F, state='answering', ctx=50, **{'from': 'front'})]
-    with patch.object(llmshare, 'loaded', return_value=rows), patch.object(llmshare, 'inflight', return_value=marks), \
+    with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing(rows)), patch.object(llmshare, 'inflight', return_value=marks), \
          patch.object(crashes, 'stalled_copies', return_value={F}):
         fam = peers.report()['families'][F]
     t('a stalled copy is listed but contributes no admission slots or context to a front',
@@ -238,7 +238,7 @@ def test_keeper(box):
     with crashes._state() as st:
         st.clear(); st['down'] = {F: dict(crashed=time.time() - 60, models=[F], state='loading again', keeper=True, gone=True)}
         st['seen'] = {F: dict(key=F, context=4096, parallel=2, size='1 GB', loaded=False, since=time.time() - 600, at=time.time() - 60)}
-    L.loaded = lambda fresh=False, force=False: []
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [])
     w1 = models.keep()
     t('a crashed model whose reload LM Studio refuses: the keeper says why in words a person can act on, once', any('Load anyway' in x for x in w1) and len([c for c in calls if c[0] == 'load']) == 1, w1)
     blocked = crashes.load_blocked(F, cond['v'])
@@ -256,7 +256,7 @@ def test_keeper(box):
         if a and a[0] == 'load': loaded_now['ok'] = True
         return True, 'loaded'
     models._lms = successful_load
-    L.loaded = lambda fresh=False, force=False: [dict(id=F, key=F, state='IDLE', size='1 GB', context=4096, parallel=2)] if loaded_now['ok'] else []
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: [dict(id=F, key=F, state='IDLE', size='1 GB', context=4096, parallel=2)] if loaded_now['ok'] else [])
     with crashes._state() as st: st['down'][F]['next_try'] = 0
     cond['v'] = (3.0, 0); calls.clear(); models.keep()
     t('a load that works clears the refusal', crashes.load_blocked(F, cond['v']) is None and crashes.reload_proven(F), crashes._read(fresh=True).get('loads'))
@@ -308,7 +308,7 @@ def test_keeper(box):
     fams = {F: dict(key=F, copies=1, context=65536, parallel=4, recycle=False, load_at_start=True)}
     L.settings = lambda: dict(families=fams, batch_at_once=4, headroom_gb=4)
     L.read_ok, L.busy_slots, L.api_models = (lambda: True), (lambda: {}), (lambda timeout=3: {})
-    L.loaded = lambda fresh=False, force=False: list(state['rows'])
+    L.loaded = _sandbox.listing(lambda fresh=False, force=False: list(state['rows']))
     models.free_gb, models.ensure_server, models.conditions = (lambda: 30.0), (lambda *a, **k: True), (lambda: (1.0, 40960))   # less than its weights and headroom_gb
     models.downloaded = lambda: [dict(modelKey=F, sizeBytes=int(37.75 * 2**30), type='llm')]
     models.LOADER = os.path.join(box, 'no-such-agent.plist')
@@ -738,7 +738,7 @@ def test_two_doors(box):
     peers.route_of = lambda host: ('lo0', 'Loopback')
     row = lambda i: dict(id=i, key=F, state='IDLE', size='1 GB', context=4096, parallel=1, variant='test/family@8bit', bytes=1000, format='safetensors')
     rows = [row(F), row(F2)]
-    llmshare.loaded, llmshare.parallel_of, llmshare.read_ok = (lambda fresh=False, force=False: list(rows)), (lambda m: 1), (lambda: True)
+    llmshare.loaded, llmshare.parallel_of, llmshare.read_ok = (_sandbox.listing(lambda fresh=False, force=False: list(rows))), (lambda m: 1), (lambda: True)
     llmshare.api_models = lambda timeout=3: {r['id']: 4096 for r in rows}
     conf = dict(name='front', families={F: dict(key=F, copies=2, context=4096, parallel=1, recycle=False)},
                 peers={'peer': dict(url=f'http://127.0.0.1:{link_port}')}, batch_at_once=2, headroom_gb=1)

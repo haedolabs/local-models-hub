@@ -560,7 +560,7 @@ def report(front=None):
     {front: tokens}}}}, keeper, memory, soc, cpu: {at, busy, saturated, since} (routing.py), claims (claims.for_peer)}: ctx is the context its usable copies may hold in flight (admission.budget), what they hold,
     and how much of it each front sent, so a front sends only what fits. Never content."""
     from . import admission, claims, crashes, models, recycle
-    rows, busy, fams = llmshare.loaded(), llmshare.busy_slots(), {}
+    (rows, listing_ok), busy, fams = llmshare.loaded(sure=True), llmshare.busy_slots(), {}
     draining, stalled, conf = recycle.draining(), crashes.stalled_copies(), llmshare.settings().get('families') or {}
     marks = llmshare.inflight()
     loads = admission.in_flight(marks)
@@ -614,7 +614,7 @@ def report(front=None):
     try: chip = {k: v for k, v in dash.every('soc', 2, dash.soc).items() if k != 'cpu'}   # the front shows this host's chip at work
     except Exception as e: chip = None; errors.record('peer report: soc', e)
     return dict(hub='local-models', version=VERSION, batch_inference=1, batch_context=1, ensure_embeddings=1, name=me(), time=round(time.time(), 1), maintenance=maint.view(), switching=maint.switching(),
-                listing_ok=llmshare.read_ok(), families={b: dict(f, answering=dict(f['answering']), holders=dict(f['holders'])) for b, f in fams.items()},
+                listing_ok=listing_ok, families={b: dict(f, answering=dict(f['answering']), holders=dict(f['holders'])) for b, f in fams.items()},
                 conversation_host=ownership.host(), keeper=keeper, memory=mem, soc=chip, cpu=cpu, claims=claims.for_peer())
 
 

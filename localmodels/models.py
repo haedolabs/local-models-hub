@@ -326,9 +326,9 @@ def load(key, ident, context, parallel):
     if not ok:
         if refused(out): crashes.load_refused(llmshare.family(ident), refused(out), conditions())
         return False, out
-    rows = llmshare.loaded(fresh=True, force=True)
+    rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
     row = next((r for r in rows if r.get('id') == ident and r.get('state') != 'LOADING'), None)
-    if not llmshare.read_ok() or row is None:
+    if not whole or row is None:
         return False, f'lms load returned success, but {ident} is not confirmed in LM Studio\'s fresh model listing'
     drift = recycle.drift(row, dict(context=context, parallel=parallel))
     if drift: return False, f'lms load returned success, but {ident} has {drift}'
@@ -369,8 +369,8 @@ def _listed():
     llmshare._api['at'] = 0.0
     ids = llmshare.api_models()
     if ids is not None: return set(ids)
-    rows = llmshare.loaded(fresh=True, force=True)
-    return {r['id'] for r in rows} if llmshare.read_ok() else None
+    rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+    return {r['id'] for r in rows} if ok else None
 
 
 def unload_exactly(ident, wait=15):
@@ -398,24 +398,24 @@ def keep():
     off = maint.switched_off()
     if off: return did + off_pass(off)                       # switched off: unload once, then nothing at all
     if maint.on():                                           # the person is working on LM Studio: note what is loaded, do nothing
-        rows = llmshare.loaded(fresh=True)
-        if llmshare.read_ok(): maint.freeze(llmshare.family(r['id']) for r in rows)
+        rows, ok = llmshare.loaded(fresh=True, sure=True)
+        if ok: maint.freeze(llmshare.family(r['id']) for r in rows)
         return did + ['maintenance: instance manager paused (no loads, reloads, recycles or server starts)']
     try: did += crashes.reset_changed(fams)                 # a reboot or new load settings: the reload count and a give-up end, so a
                                                              # family left down loads at once (before the listing, which may not answer yet)
     except Exception as e: did.append(f'crash recovery reset failed: {type(e).__name__}: {e}'); errors.record('instance manager: crash recovery reset', e)
     began = time.time()
-    rows = llmshare.loaded(fresh=True)
-    if not llmshare.read_ok():                              # the listing failed or is unsure: nothing to decide on, except
+    rows, ok = llmshare.loaded(fresh=True, sure=True)
+    if not ok:                                              # the listing failed or is unsure: nothing to decide on, except
         w = wake(fams)                                       # a dedicated Mac whose LM Studio is not running at all
         return did + ([w] if w else [])
     busy = llmshare.busy_slots()
     try:
-        back = crashes.watch(rows, listed_at=began, busy=busy)
+        back = crashes.watch(rows, listed_at=began, busy=busy, whole=ok)
         if crashes.stale_down(began):                       # a crash newer than the listing in hand: list again, then decide
-            time.sleep(1); began = time.time(); rows = llmshare.loaded(fresh=True, force=True)
-            if not llmshare.read_ok(): return did
-            busy = llmshare.busy_slots(); back = crashes.watch(rows, listed_at=began, busy=busy)
+            time.sleep(1); began = time.time(); rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+            if not ok: return did
+            busy = llmshare.busy_slots(); back = crashes.watch(rows, listed_at=began, busy=busy, whole=ok)
     except Exception as e: back = []; did.append(f'crash watcher failed: {type(e).__name__}: {e}'); errors.record('instance manager: crash watcher', e)
     try: did += watchdog.check(rows, fams)                  # an instance still listed whose engine stopped: out of routing, reloaded below
     except Exception as e: did.append(f'watchdog failed: {type(e).__name__}: {e}'); errors.record('instance manager: watchdog', e)
@@ -430,7 +430,7 @@ def keep():
                                                              # has the family, or it is an embedding family (loaded below, every copy)
         want = [c for c in llmshare.copy_ids(b, f.get('copies', 1)) if c not in have]
         if want:
-            gone = crashes.confirm_missing(want, rows, busy)
+            gone = crashes.confirm_missing(want, rows, busy, whole=ok)
             todo += [(b, f, c) for c in want if c in gone]
     boot = []                                                # a dedicated Mac: families to load at start, now
     for b, f in fams.items():
@@ -449,7 +449,7 @@ def keep():
             if embed_state(b).get('fails') or embed_state(b).get('words'): _embed_update(b, fails=0, next=0.0, words=None)
             continue
         if time.time() < embed_state(b).get('next', 0): continue          # the pause after a failed load
-        gone = crashes.confirm_missing(want, rows, busy)
+        gone = crashes.confirm_missing(want, rows, busy, whole=ok)
         embeds += [(b, f, c) for c in want if c in gone]
     try:
         w = recycle.give_up_if_stuck() or recycle.plan(rows, busy)
@@ -524,7 +524,9 @@ def request_embeddings(names):
 def _load_embedding(b, f, c):
     """Load a missing instance of an embedding family (under the swap lock): its own settings, or LM Studio's defaults. A
     failed load pauses 1, 2, then 5 minutes before the next. -> words."""
-    if maint.on() or c in {r['id'] for r in llmshare.loaded(fresh=True)} or not llmshare.read_ok(): return []
+    if maint.on(): return []
+    rows, ok = llmshare.loaded(fresh=True, sure=True)
+    if not ok or c in {r['id'] for r in rows}: return []
     blocked = crashes.load_blocked(b, conditions())
     if blocked: return [f'{c}: embedding model load skipped: {blocked}']
     key = f.get('key') or b
@@ -544,8 +546,8 @@ def _load_embedding(b, f, c):
     ok, out = load(key, c, None, None)
     if ok:
         ensure_server()                                    # LM Studio may turn its server off when a model changes
-        listed = llmshare.loaded(fresh=True, force=True)
-        ok = llmshare.read_ok() and any(r['id'] == c for r in listed)
+        listed, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+        ok = whole and any(r['id'] == c for r in listed)
         if not ok: out = 'could not verify the loaded embedding in LM Studio'
     if ok:
         _embed_update(b, fails=0, next=0.0, words=None, at=time.time())
@@ -637,11 +639,11 @@ def end_maintenance():
         if not prev: return ['no maintenance was set']
         if maint.switched_off(): return ['maintenance ended; local models remain switched off']
         if prev.get('start') is None or prev['start'] > time.time(): return ['scheduled maintenance cancelled']
-        rows = llmshare.loaded(fresh=True, force=True)
-        if not llmshare.read_ok():
+        rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+        if not ok:
             ensure_server('after maintenance')
-            rows = llmshare.loaded(fresh=True, force=True)
-            if not llmshare.read_ok(): return ['maintenance ended; could not verify the loaded instances for restore']
+            rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+            if not ok: return ['maintenance ended; could not verify the loaded instances for restore']
         crashes.after_maintenance(rows)
         return _load_back(prev.get('before') or [], {r['id'] for r in rows}, 'maintenance')
 
@@ -692,8 +694,8 @@ def _switch_off(force, why, peers_only):
         w = _peer_words() if peers_only else ''
         return 200, dict(ok=True, note=('requests now go to peers only' if peers_only else 'requests now get 503; peers are no longer used') + (f'; {w}' if w else ''),
                          maintenance=maint.view())
-    rows = llmshare.loaded(fresh=True, force=True)
-    if not llmshare.read_ok() and server_up():
+    rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+    if not ok and server_up():
         return 503, dict(ok=False, error='switch-off deferred: the loaded instances could not be read')
     _remember(rows)
     ids = [r['id'] for r in rows]
@@ -883,8 +885,8 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
     else: context, parallel = int(context or f.get('context') or 32768), int(parallel or f.get('parallel') or 4)
     with llmshare.swapping(wait=wait) as got:
         if not got: return 3, 'another swap is under way: try again in a moment'
-        rows = llmshare.loaded(fresh=True, force=True)
-        if not llmshare.read_ok(): return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
+        rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+        if not ok: return 3, "LM Studio did not say which models it holds (lms ps failed): not swapping; try again in a moment"
         want, drop = plan(ident, context, parallel, rows)
         with llmshare.swap_guard(drop, loading=want, project=project) as why:
             if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done.'
@@ -917,8 +919,8 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
                 return (3, why) if why else (1, words)
             for _ in range(2):
                 for i in remaining:
-                    rows = llmshare.loaded(fresh=True, force=True)
-                    if not llmshare.read_ok(): return failed('could not verify the loaded instances before unload')
+                    rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+                    if not ok: return failed('could not verify the loaded instances before unload')
                     if not any(r['id'] == i for r in rows): continue
                     older = recycle.oldest_first(rows, i)
                     if older: return failed(f'cannot unload {i}: LM Studio would unload {older}')
@@ -989,11 +991,12 @@ def catalog():
     """The downloaded chat models, each with what a switch to it would load and unload: {models: [...], off, peers}, or
     {models: [], error}. A family keeps its settings; another model keeps the context and slots it is loaded with, else
     those it was last loaded with (_remember), else 32,768 (or its maximum) and 4. `refused` says why it cannot be loaded on this Mac at all."""
-    disk, rows = downloaded(), llmshare.loaded(fresh=True, force=True)
+    disk = downloaded()
+    rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
     conf, off = llmshare.settings(), maint.switched_off()
     out = dict(models=[], off=bool(off), peers=sorted(conf.get('peers') or {}))
     if disk is None: return dict(out, error='lms could not list the downloaded models')
-    if not llmshare.read_ok(): return dict(out, error='the loaded instances could not be read')
+    if not whole: return dict(out, error='the loaded instances could not be read')
     fams, g, last = conf.get('families') or {}, gpu(), _last_used()
     chat = {r['id'] for r in llmshare.chat_rows(rows, fams)}
     beside = sum(gb(r.get('size')) for r in rows if r['id'] not in chat)

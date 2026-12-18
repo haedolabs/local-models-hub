@@ -264,26 +264,28 @@ def _how(base, d, seen):
     return list(d['models']), s.get('key'), s.get('context'), s.get('parallel'), s.get('size')
 
 
-def _confirm_missing(st, ids, have, api, busy, now):
+def _confirm_missing(st, ids, have, api, busy, now, whole):
     """Of these ids, the ones that are gone for sure: not in the listing, not listed by LM Studio's own server (when it
-    answered), no slot held on them, and missing for MISS seconds (two looks). The listing must be whole. -> set."""
+    answered), no slot held on them, and missing for MISS seconds (two looks). The listing must be whole (whole: the read
+    that gave it answered whole). -> set."""
     missing, gone = st.setdefault('missing', {}), set()
     for i in ids:
-        if i in have or (api is not None and i in api) or busy.get(llmshare._safe(i)) or not llmshare.read_ok():
+        if not whole or i in have or (api is not None and i in api) or busy.get(llmshare._safe(i)):
             missing.pop(i, None); continue
         missing.setdefault(i, now)
         if now - missing[i] >= MISS: gone.add(i)
     return gone
 
 
-def confirm_missing(ids, rows, busy=None):
+def confirm_missing(ids, rows, busy=None, whole=True):
     """For the keeper's other jobs: which of these ids are gone for sure (see _confirm_missing)."""
     with _state() as st:
-        return _confirm_missing(st, ids, {r['id'] for r in rows}, llmshare.api_models(), busy or {}, time.time())
+        return _confirm_missing(st, ids, {r['id'] for r in rows}, llmshare.api_models(), busy or {}, time.time(), whole)
 
 
-def watch(rows, listed_at=None, busy=None, now=None):
-    """One look. rows: what LM Studio holds now (`lms ps`, read just before; listed_at: when that read began); busy: the
+def watch(rows, listed_at=None, busy=None, now=None, whole=True):
+    """One look. rows: what LM Studio holds now (`lms ps`, read just before; listed_at: when that read began; whole: whether
+    it answered whole, from loaded(..., sure=True), since only a whole listing shows a copy missing); busy: the
     slots held per copy; now: the time of the look (a test moves it). -> the models to load again now: [{base, ids, key,
     context, parallel, size}] (models.keep loads them under the swap lock)."""
     now, have, busy = now or time.time(), {r['id']: r for r in rows}, busy or {}
@@ -325,7 +327,7 @@ def watch(rows, listed_at=None, busy=None, now=None):
             st.get('missing', {}).pop(c['model'], None)
         # a copy that went away with no request on it: gone for sure only when the server agrees and two looks agree
         was = [i for i, s in seen.items() if s.get('loaded')]
-        for i in _confirm_missing(st, was, have, api, busy, now):
+        for i in _confirm_missing(st, was, have, api, busy, now, whole):
             base = llmshare.family(i)
             seen[i]['loaded'] = False
             if i in unloaded or i in last and last[i] >= (seen[i].get('since') or 0): continue       # unloaded on purpose, or its crash is recorded

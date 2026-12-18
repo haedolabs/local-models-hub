@@ -171,7 +171,7 @@ def run(box, transport_only=False):
     crashes._seen_state.update(at=0.0, st={})
     row = lambda i: dict(id=i, key=F, state='IDLE', size='1 GB', bytes=2**30, context=4096, parallel=1)
     rows = [row(F), row(F2)]
-    llmshare.loaded, llmshare.parallel_of, llmshare.read_ok = (lambda fresh=False, force=False: list(rows)), (lambda m: 1), (lambda: True)
+    llmshare.loaded, llmshare.parallel_of, llmshare.read_ok = (_sandbox.listing(lambda fresh=False, force=False: list(rows))), (lambda m: 1), (lambda: True)
     llmshare.api_models = lambda timeout=3: {r['id']: 4096 for r in rows}
     llmshare._ps['good_at'] = time.time()                     # this gateway has had a model listing (the stub above is it)
     llmshare.settings = lambda: dict(families={F: dict(key=F, copies=2, context=4096, parallel=1, recycle=False)}, batch_at_once=2, headroom_gb=1)

@@ -41,3 +41,13 @@ def stray():
             vs = v if isinstance(v, (tuple, list)) else (v,)
             if any(isinstance(x, str) and x.startswith(LIVE) for x in vs): out.append(f'{name}.{k}')
     return out
+
+
+def listing(rows):
+    """A stand-in for llmshare.loaded: rows, or rows(fresh=, force=) at each call, and with sure=True whether they read
+    whole, as the test has set llmshare.read_ok."""
+    def loaded(fresh=False, force=False, sure=False):
+        from localmodels import llmshare
+        got = rows(fresh=fresh, force=force) if callable(rows) else rows
+        return (got, bool(llmshare.read_ok())) if sure else got
+    return loaded

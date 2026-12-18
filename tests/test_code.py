@@ -74,6 +74,30 @@ def unimported_siblings():
     return sorted(set(out))
 
 
+SCREENS = {'cli.py:status', 'web.py:_snapshot', 'llmshare.py:main'}   # they show the listing's state and decide nothing
+
+
+def unsure_reads():
+    """read_ok() named outside SCREENS (called, aliased or imported): it is the process's last `lms ps`, in the gateway often another thread's, so a decision
+    takes whether its own listing read whole from llmshare.loaded(..., sure=True). -> ['file:function: line']."""
+    import ast
+    pkg, out = os.path.join(ROOT, 'localmodels'), []
+
+    def visit(node, where, f):
+        for n in ast.iter_child_nodes(node):
+            w = f'{where}.{n.name}' if where and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else \
+                n.name if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else where
+            named = getattr(n, 'attr', None) if isinstance(n, ast.Attribute) else getattr(n, 'id', None) if isinstance(n, ast.Name) else \
+                'read_ok' if isinstance(n, ast.ImportFrom) and any(a.name == 'read_ok' for a in n.names) else None
+            if named == 'read_ok' and f'{f}:{w}' not in SCREENS:
+                out.append(f'{f}:{w}: {n.lineno}')
+            visit(n, w, f)
+
+    for f in sorted(os.listdir(pkg)):
+        if f.endswith('.py'): visit(ast.parse(open(os.path.join(pkg, f)).read()), '', f)
+    return out
+
+
 # ---------------------------------------------------------------- the dashboard's script: nothing called that is not defined
 KEYWORDS = {'if', 'for', 'while', 'switch', 'catch', 'function', 'return', 'typeof', 'new', 'await', 'async', 'do', 'else', 'in',
             'of', 'instanceof', 'void', 'delete', 'throw', 'yield', 'super', 'import', 'case'}
@@ -501,6 +525,8 @@ def main():
         t('every broad handler records the error in the error record, or says why not (# not recorded: ...)', not bad, '; '.join(bad))
         bad = unimported_siblings()
         t("every sibling module a function uses (name.attr) is imported where that function can see it", not bad, '; '.join(bad))
+        bad = unsure_reads()
+        t("a decision on LM Studio's listing takes its own read's outcome (loaded(..., sure=True)); read_ok() only on the screens", not bad, '; '.join(bad))
         reuse = [f for f in os.listdir(os.path.join(ROOT, 'localmodels')) if f.endswith('.py') and 'SO_REUSEPORT' in open(os.path.join(ROOT, 'localmodels', f)).read()]
         t('no SO_REUSEPORT anywhere: one listening socket per address, shared by inheritance', not reuse, reuse)
         py39 = '/usr/bin/python3'

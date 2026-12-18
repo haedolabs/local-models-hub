@@ -47,7 +47,7 @@ class Durable(unittest.TestCase):
         self.env = dict(os.environ, BATCH_FIXTURE=self.project)
 
     def submit(self, items, parallel=4, folder=None):
-        with patch.object(llmshare, 'loaded', return_value=[ROW]), patch.object(llmshare, 'read_ok', return_value=True):
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([ROW])), patch.object(llmshare, 'read_ok', return_value=True):
             return mcp_server.start('batch', items, parallel=parallel, folder=folder or self.project, within=self.scope)
 
     def test_recovery(self):
@@ -473,7 +473,7 @@ class Durable(unittest.TestCase):
                     families={MODEL: dict(match=True, fingerprint=fingerprint,
                                           copies=[dict(context=65536, state='IDLE'), dict(context=16384, state='IDLE'),
                                                   dict(context=4096, state='IDLE', stalled=True)])})
-        with patch.object(llmshare, 'loaded', return_value=[]), patch.object(llmshare, 'read_ok', return_value=False), \
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([])), patch.object(llmshare, 'read_ok', return_value=False), \
              patch.object(batches.peers, 'view', return_value=[peer]):
             _, _, context = batches.model_info(MODEL, ['peer'])
             self.assertEqual(context, 16384)
@@ -529,7 +529,7 @@ class Durable(unittest.TestCase):
         project = batches.status(folder)['project']
         with patch.object(llmshare, 'HUB', 'http://127.0.0.1:%d' % server.server_port), \
              patch.object(gateway, 'PORT', server.server_port), patch.object(gateway.whois, 'peer_pid', return_value=0), \
-             patch.object(llmshare, 'loaded', return_value=[dict(ROW, parallel=1)]), patch.object(llmshare, 'read_ok', return_value=True), \
+             patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([dict(ROW, parallel=1)])), patch.object(llmshare, 'read_ok', return_value=True), \
              patch.object(gateway.Door, 'forward', infer):
             with patch.object(gateway.admission, 'fits', side_effect=fits):
                 runner = threading.Thread(target=batches.run, args=(folder,), daemon=True)
@@ -664,7 +664,7 @@ class Durable(unittest.TestCase):
             return (*door._send(200, dict(choices=[dict(message=dict(content='done'))])), None)
         with patch.object(llmshare, 'HUB', 'http://127.0.0.1:%d' % server.server_port), \
              patch.object(gateway, 'PORT', server.server_port), patch.object(gateway.whois, 'peer_pid', return_value=0), \
-             patch.object(llmshare, 'loaded', return_value=rows), patch.object(llmshare, 'read_ok', return_value=True), \
+             patch.object(llmshare, 'loaded', side_effect=_sandbox.listing(rows)), patch.object(llmshare, 'read_ok', return_value=True), \
              patch.object(gateway.Door, 'forward', infer):
             batches.run(folder)
             self.assertEqual(seen, [rows[1]['id']])
@@ -682,7 +682,7 @@ class Durable(unittest.TestCase):
         door._batch_pin = batches.pin(peers.fingerprint(ROW))
         small = dict(ROW, context=1024)
         large = dict(ROW, id=MODEL + ':2')
-        with patch.object(llmshare, 'loaded', return_value=[small, large]), patch.object(llmshare, 'read_ok', return_value=True), \
+        with patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([small, large])), patch.object(llmshare, 'read_ok', return_value=True), \
              patch.object(llmshare, 'copies', return_value=[small['id'], large['id']]), patch.object(peers.LINK, 'replicas', return_value=[]):
             door._batch_context = 4096
             self.assertEqual(door._candidates(MODEL), [large['id']])

@@ -119,7 +119,7 @@ def run(box):
     models.load = lambda key, ident, context, parallel: (done.append((ident, context, parallel)), (True, 'ok'))[1]
     models.free_gb, models._lms = lambda: free[0], lambda *a, **k: (True, '')
     real = llmshare.loaded, llmshare.parallel_of
-    llmshare.loaded = lambda fresh=False, force=False: [row(i) for i, _, _ in done]
+    llmshare.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i) for i, _, _ in done])
     with crashes._state() as st: st['logctx'] = {}
     fresh = lambda rows: crashes.watch(rows, listed_at=time.time() + 3)   # a listing taken after the crash just written
 
@@ -228,7 +228,7 @@ def run(box):
     crashes.booted = lambda: dict(boot['v'])
     solo = {B: dict(key=B, copies=1, context=65536, parallel=4, recycle=False, load_at_start=True)}   # the M4 Pro peer's family on 29 Nov
     llmshare.settings, models.gpu = (lambda: dict(families=solo, batch_at_once=4, headroom_gb=4)), (lambda: dict(limit_gb=40.0, set=True, total_gb=48.0, boot=True))
-    llmshare.loaded = lambda fresh=False, force=False: [dict(row(i), context=c, parallel=p) for i, c, p in done]   # listed as loaded
+    llmshare.loaded = _sandbox.listing(lambda fresh=False, force=False: [dict(row(i), context=c, parallel=p) for i, c, p in done])   # listed as loaded
     def crashed():                                           # LM Studio's crash lines, stamped 3 s back: the next listing postdates them
         time.sleep(1.1)
         open(log, 'a').write(f'[{stamp(-3)}][DEBUG] Fatal Python error: Segmentation fault\n[{stamp(-3)}][ERROR][{B}] Error: Channel Error\n'
@@ -362,7 +362,7 @@ def run(box):
     door = gateway.Server(('127.0.0.1', 0), gateway.Door); threading.Thread(target=door.serve_forever, daemon=True).start()
     gateway.UP, gateway.PORT = f'http://127.0.0.1:{up.server_address[1]}', door.server_address[1]
     M, rows = 'test/fake-model', []
-    llmshare.loaded, llmshare.parallel_of = (lambda fresh=False, force=False: list(rows)), (lambda m: 2)
+    llmshare.loaded, llmshare.parallel_of = (_sandbox.listing(lambda fresh=False, force=False: list(rows))), (lambda m: 2)
     def ask():
         req = urllib.request.Request(f'http://localhost:{gateway.PORT}/v1/chat/completions', data=json.dumps(dict(model=M, messages=[])).encode(),
                                      headers={'Content-Type': 'application/json', 'X-Project': 'local-models', 'X-Kind': 'test'})

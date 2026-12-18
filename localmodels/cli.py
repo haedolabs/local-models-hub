@@ -1368,8 +1368,8 @@ def maintenance_cmd(a):
         if m.get('start') and g.get('finish') and g['finish'] > m['start']:
             print(f"  note: {names.project(g['project'])} · {names.label(g['project'], g['name']) or 'a batch'} is due to finish about {finish_words(g['finish'])}, after it starts")
     if m['phase'] != 'on': return 0
-    rows = llmshare.loaded(fresh=True)
-    if llmshare.read_ok(): maint.freeze(llmshare.family(r['id']) for r in rows)
+    rows, ok = llmshare.loaded(fresh=True, sure=True)
+    if ok: maint.freeze(llmshare.family(r['id']) for r in rows)
     n = len(llmshare.inflight())
     if n: print(f'waiting for {n} active requests to complete (up to 10 min) ...')
     if quiet(wait=600, still=3): print('quiet: nothing is being answered. Go ahead. When done: localmodels maintenance off')
@@ -1926,9 +1926,9 @@ def check():
         try: models = json.load(llmshare.urlopen(llmshare.HUB + '/v1/models', timeout=5)).get('data', []); t('LM Studio reachable via the gateway', True, f'{len(models)} models listed')
         except OSError as e: t('LM Studio reachable via the gateway', False, str(e))
     t('the lms command is found', lms_found(), llmshare.LMS if lms_found() else f"not at {llmshare.LMS} and not on PATH: open LM Studio once and run ~/.lmstudio/bin/lms bootstrap, or set LMS; without it the instance manager cannot load, reload or recycle instances")
-    rows = llmshare.loaded(fresh=True)
+    rows, whole = llmshare.loaded(fresh=True, sure=True)
     ids = {r['id'] for r in rows}
-    t('the model listing reads whole', llmshare.read_ok(), f"{len(rows)} loaded" if llmshare.read_ok() else 'lms ps failed or partial: the instance manager waits for a complete listing')
+    t('the model listing reads whole', whole, f"{len(rows)} loaded" if whole else 'lms ps failed or partial: the instance manager waits for a complete listing')
     for base, f in (llmshare.settings().get('families') or {}).items():
         if base not in ids: continue                       # the keeper loads copies only while the first one is loaded
         want = llmshare.copy_ids(base, f.get('copies', 1))

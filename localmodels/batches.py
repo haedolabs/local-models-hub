@@ -50,8 +50,8 @@ def pin(fingerprint):
 
 
 def model_info(model, allowed):
-    rows = [r for r in llmshare.loaded() if r['state'] != 'LOADING']
-    if not llmshare.read_ok(): rows = []
+    rows, ok = llmshare.loaded(sure=True)
+    rows = [r for r in rows if r['state'] != 'LOADING'] if ok else []
     if not model:
         choices = llmshare.chat_rows(rows)
         if not choices: raise ValueError('no chat model loaded; specify a model offered by an approved peer')

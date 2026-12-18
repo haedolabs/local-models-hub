@@ -245,8 +245,7 @@ class Worker:
             return 'seeded'
         end = time.time() + WARM_LISTING
         while time.time() < end:
-            llmshare.loaded(fresh=True, force=True)
-            if llmshare.read_ok(): return 'fresh'
+            if llmshare.loaded(fresh=True, force=True, sure=True)[1]: return 'fresh'
             time.sleep(2)
         return 'seeded' if seeded else 'none'
 

@@ -829,8 +829,8 @@ class Door(http.server.BaseHTTPRequestHandler):
         with llmshare.swapping(wait=0) as got:
             if not got: return self._send(409, dict(error='another model change is in progress'))
             names = {str(j[k]) for k in ('model', 'identifier', 'instance_id') if j.get(k)}
-            rows = llmshare.loaded(fresh=True, force=True)
-            if not llmshare.read_ok(): return self._send(409, dict(error='swap refused: the loaded instances could not be read'))
+            rows, ok = llmshare.loaded(fresh=True, force=True, sure=True)
+            if not ok: return self._send(409, dict(error='swap refused: the loaded instances could not be read'))
             targets = names | {r['id'] for r in rows if not names or r.get('key') in names}
             with llmshare.swap_guard(targets) as why:
                 if why: return self._send(409, dict(error='swap refused: ' + '; '.join(why) + '. Retry when it finishes.'))
@@ -987,9 +987,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                 loaded = {r['id'] for r in llmshare.loaded() if r['state'] != 'LOADING'}
                 out = [c for c in out if c in loaded]
         if self._batch_pin and out:
-            ids = {r['id'] for r in llmshare.loaded() if r['state'] != 'LOADING' and r['id'] in out
+            rows, ok = llmshare.loaded(sure=True)
+            ids = {r['id'] for r in rows if ok and r['state'] != 'LOADING' and r['id'] in out
                    and (r.get('context') or 0) >= self._batch_context and batches.pin(peers.fingerprint(r)) == self._batch_pin}
-            out = [c for c in out if c in ids and llmshare.read_ok()]
+            out = [c for c in out if c in ids]
         there = []
         self._legacy_peers = False
         if self._owner and self._owner != ownership.host(): out = []

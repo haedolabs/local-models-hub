@@ -71,7 +71,7 @@ def service():
                parallel=2, format='test', state='IDLE')
     settings = dict(families={row['id']:dict(key=row['key'], copies=1, parallel=2, context=8192)}, performance_routing=True)
     with patch.object(gateway, 'Upstream', Engine), patch.object(gateway, 'client_gone', return_value=False), \
-            patch.object(gateway.whois, 'peer_pid', return_value=0), patch.object(llmshare, 'loaded', return_value=[row]), \
+            patch.object(gateway.whois, 'peer_pid', return_value=0), patch.object(llmshare, 'loaded', side_effect=_sandbox.listing([row])), \
             patch.object(llmshare, 'listed', return_value=[row]), patch.object(llmshare, 'read_ok', return_value=True), \
             patch.object(llmshare, 'settings', return_value=settings):
         yield
