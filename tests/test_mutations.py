@@ -1640,7 +1640,7 @@ def switch_request_fences(box):
         sw, tried = dict(demand._read()['switched'] or {}), unloads_of(other)
         demand.step(now=now0 + demand.FAILED_WAIT + 30)
         t("a switch back that leaves the requests' model loaded is a failed try: once its ten-minute wait is over it is tried again",
-          tried >= 1 and unloads_of(other) > tried and sw.get('phase') == 'switched' and sw.get('fails') == 1 and other in families(),
+          tried >= 1 and unloads_of(other) > tried and sw.get('unload') is True and sw.get('fails') == 1 and other in families(),
           (h.unload.call_args_list, sw, here))
 
         switched_due(demand.BACK_TRIES - 1)
@@ -1661,7 +1661,7 @@ def switch_request_fences(box):
         demand.put('proj-x6', other, 0, rid='x6', pid=me)
         demand.step(now=later(demand.REVERT_AFTER + demand.FAILED_WAIT + 5))
         t("a failed switch that leaves the requests' model loaded beside what it loaded back keeps it to unload: once the requests end, the switch back unloads it",
-          sw.get('phase') == 'switched' and other not in families() and B in ids(), (sw, here))
+          sw.get('unload') is True and other not in families() and B in ids(), (sw, here))
 
         back_due([B, small], 0)
         here[:] = [h.as_loaded(B), h.as_loaded(B + ':2')]
@@ -1712,6 +1712,82 @@ def switch_request_fences(box):
         with patch.object(models, 'use', side_effect=back_then_small_loading): demand.step()
         t("a failed switch loads back nothing LM Studio lists as loading: the load under way is left to finish",
           late.get('g9') and not [c for c in h.load.call_args_list if small in c.args[:2]], (h.load.call_args_list, here))
+
+        real_switch = models.switch_to
+        blind = lambda: (patch.object(llmshare, 'loaded', side_effect=lister(lambda **k: [] if late.get('blind') else list(here),
+                                                                             lambda **k: not late.get('blind'))),
+                         patch.object(llmshare, 'read_ok', side_effect=lambda: not late.get('blind')))
+        switched_due(0)
+        h.unload.reset_mock(); h.unload.side_effect = stays
+        def switch_then_blind(*a, **k):
+            out = real_switch(*a, **k); late['blind'] = True; return out
+        l1, l2 = blind()
+        with patch.object(models, 'switch_to', side_effect=switch_then_blind), l1, l2: demand.step(now=now0)
+        late['blind'] = False; tried = unloads_of(other)
+        demand.step(now=now0 + demand.FAILED_WAIT + 30)
+        sw = dict(demand._read()['switched'] or {})
+        t("a switch back whose unload failed while LM Studio's listing could not be read keeps the requests' model to unload: "
+          "once its ten-minute wait is over it is tried again",
+          tried >= 1 and unloads_of(other) > tried and sw.get('unload') is True and other in families(), (h.unload.call_args_list, sw, here))
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(other, 8192, 2))
+        with demand._record(now0) as rec:
+            rec['switched'] = dict(model=other, before=[B, small], loads={B: [B, 4096, 4], small: [small, 4096, 1]}, at=now0 - 600,
+                                   wanted=now0 - 600, phase='switched', left=[small], words='', fails=0)
+        h.unload.side_effect = stays
+        demand.step(now=now0)
+        h.unload.side_effect = unloading
+        here[:] = [x for x in here if llmshare.family(x['id']) != other]           # its unload finished late
+        demand.step(now=now0 + 30)
+        t("a switch back whose unload of the requests' model finishes after it failed still loads back the rest: "
+          "the model gone is not read as a switch made by other means",
+          small in ids(), (demand._read(), here))
+
+        back_due([B, small], 0)
+        def back_then_gone(*a, **k):
+            out = real_switch(*a, **k)
+            here[:] = [x for x in here if llmshare.family(x['id']) != B]
+            return out
+        with patch.object(models, 'switch_to', side_effect=back_then_gone): demand.step(now=now0)
+        h.load.reset_mock()
+        demand.step(now=now0 + 30)
+        failed = dict(demand._read()['failed'])
+        t("a load-back whose switch said it loaded the first model that LM Studio's listing then does not show is a failed try: "
+          "it waits its ten minutes, not a pass",
+          B in failed and not [c for c in h.load.call_args_list if llmshare.family(c.args[1]) == B], (failed, h.load.call_args_list))
+
+        back_due([B, small], 0)
+        here[:] = [h.as_loaded(B), h.as_loaded(B + ':2')]
+        def said_then_blind(k, i, c, p):
+            late['blind'] = True; return True, 'ok'                                # said loaded; LM Studio never lists it
+        h.load.side_effect = said_then_blind
+        l1, l2 = blind()
+        with l1, l2: demand.step(now=now0)
+        late['blind'] = False; h.load.side_effect = h.loading; h.load.reset_mock()
+        demand.step(now=now0 + 30)
+        failed = dict(demand._read()['failed'])
+        t("...and so is a model its load said loaded while the listing right after could not be read: the next listing settles it",
+          small in failed and not h.load.called, (failed, h.load.call_args_list))
+
+        back_due([B, small], 0)
+        here[:] = [h.as_loaded(B), h.as_loaded(B + ':2'), h.as_loaded(small, 4096, 1)]
+        with demand._record(now0) as rec:
+            rec['failed'][small] = dict(at=now0, words='engine refused', opts=[small, 2048, 1])   # a request's, with other options
+        demand.step(now=now0)
+        t("a model back with the options it had before keeps the failure of a request for it with other options",
+          small in demand._read()['failed'], demand._read())
+
+        fresh(h.as_loaded(B), h.as_loaded(B + ':2'))
+        demand.put('proj-l9', other, 3, rid='l9', pid=me)
+        def other_fails_small_loading(k, i, c, p):
+            if i == other: here.append(h.as_loaded(small, 4096, 1, state='LOADING')); return False, 'engine refused'
+            return h.loading(k, i, c, p)
+        h.load.side_effect = other_fails_small_loading
+        h.unload.reset_mock()
+        demand.step()
+        t("a failed switch loads back nothing over a model LM Studio lists as loading: what was there loads back on a later pass",
+          not [c for c in h.unload.call_args_list if llmshare.family(c.args[0]) == small], (h.unload.call_args_list, here))
+        demand.put('proj-l9', other, 0, rid='l9', pid=me)
 
         fresh()
         demand.put('proj-u5', other, 2, why='queued \ud800 work', rid='u5', pid=me)
