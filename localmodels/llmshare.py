@@ -1292,6 +1292,13 @@ def leases():
     return out
 
 
+def model_busy(row):
+    """Whether LM Studio reports this instance as busy (processing a prompt, generating, computing an embedding or
+    decision, or with work queued on it): any non-empty status other than IDLE and LOADING, or queued > 0."""
+    state = str((row or {}).get('state') or '').strip().upper()
+    return (bool(state) and state not in ('IDLE', 'LOADING')) or _int((row or {}).get('queued')) > 0
+
+
 # ---------------------------------------------------------------- rule 3: no swap under someone else's run
 def swap_blockers(models, note=True, project=None):
     """Why unloading or reloading these models must wait, in plain words; empty means the swap is safe. A run's own lease
@@ -1317,8 +1324,10 @@ def swap_blockers(models, note=True, project=None):
         for r in rows:
             if family(r['id']) not in fams: continue
             if busy.get(_safe(r['id'])): why.append(f"a prediction slot on {r['id']} is in use")
-            elif r['state'] in ('GENERATING', 'PROCESSING'):
-                why.append(f"{r['id']} is generating now (LM Studio's chat or another client, outside the gateway)")
+            elif model_busy(r):
+                st = str(r.get('state') or '').strip().upper()
+                what = 'generating' if st == 'GENERATING' else f'busy ({st.lower()})' if st not in ('', 'IDLE', 'LOADING') else 'busy (queued)'
+                why.append(f"{r['id']} is {what} now (LM Studio's chat or another client, outside the gateway)")
     if why and note: _note('swap refused', ','.join(sorted(ms)))
     return why
 

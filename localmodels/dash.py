@@ -172,12 +172,22 @@ def lmstudio():
     return dict(server=every('server', 3, server), models=models, families=families(models))
 
 
+def _chat_active(m):
+    """Whether a chat instance is actively running inference (generating, processing a prompt, etc.), excluding
+    embedding models, IDLE, LOADING, and UNLOADING."""
+    if not isinstance(m, dict) or m.get('type') == 'embedding' or llmshare.embedding(m.get('id')): return False
+    state = str(m.get('state') or '').strip().upper()
+    return bool(state) and state not in ('IDLE', 'LOADING', 'UNLOADING')
+
+
 def family_words(f):
     """A loaded model in a few plain words: 'qwen/qwen3.6-35b-a3b as 2 copies, 8 at once (3 busy, 75.5 GB)'."""
     m = f['copies'][0]
     if f.get('kind') == 'embedding':
         return f"{f['id']}: embedding model, {'kept loaded' if llmshare.embedding(f['id']) else 'loaded'} ({m['state'].lower()}, {m.get('size')})"
-    state = 'generating' if f['busy'] or any(c['state'] in ('GENERATING', 'PROCESSING') for c in f['copies']) else m['state'].lower()
+    if f['busy'] or any(_chat_active(c) for c in f['copies']): state = 'generating'
+    elif m.get('state') == 'IDLE' and any(c.get('state') == 'IDLE' and llmshare.model_busy(c) for c in f['copies']): state = 'queued'
+    else: state = m['state'].lower()
     if len(f['copies']) > 1: return f"{f['id']}: {len(f['copies'])} replicas, {f['at_once']} slots ({state}, {f['busy']} active, {f['size']:.1f} GB)"
     return f"{f['id']}: 1 instance, {f['at_once']} slots ({state}, {f['busy']} active, {m.get('size')})"
 
@@ -374,7 +384,7 @@ def users(shown=True):
         r['session_paused'] = names.pause(sp, hide=names.private(r['project']), quiet=()) if sp else None   # this row's own project decides
         out.append(r)
     models = lmstudio()['models']
-    busy = [m['id'] for m in models if m['state'] in ('GENERATING', 'PROCESSING')]
+    busy = [m['id'] for m in llmshare.chat_rows(models) if _chat_active(m)]
     if busy and not any(r['answering'] or r['direct'] for r in out):
         _cache.setdefault('own', (time.time(), None))           # LM Studio says "generating" a moment after a request ends:
         if time.time() - _cache['own'][0] >= 3:                  # name its own chat window only after 3 s of it
@@ -724,7 +734,9 @@ def show(s, w=80, h=24):
           (k(' · stale code: localmodels install', 'y') if dr['up'] and dr['stale'] else '')
     L = [f"  LM Studio server {srv} · gateway {hub}"]
     if s.get('maintenance'): L.append('  ' + k('⚠ ' + s['maintenance']['words'][:w - 6], 'r' if s['maintenance']['phase'] == 'on' else 'y', 'B'))
-    word = lambda m: k('generating', 'y', 'B') if m.get('busy') or m['state'] in ('GENERATING', 'PROCESSING') else k('idle', 'g') if m['state'] == 'IDLE' else k(m['state'].lower(), 'y')
+    word = lambda m: (k('generating', 'y', 'B') if m.get('busy') or _chat_active(m)
+                      else k('queued', 'y') if m.get('state') == 'IDLE' and llmshare.model_busy(m)
+                      else k('idle', 'g') if m.get('state') == 'IDLE' else k(str(m.get('state') or '').lower(), 'y'))
     for f in lm['families']:
         if len(f['copies']) == 1:
             m = f['copies'][0]

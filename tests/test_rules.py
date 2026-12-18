@@ -304,6 +304,67 @@ def test_listing(box):
     rows = L.loaded(fresh=True, force=True)
     t('JSON: every instance listed whatever its status, with its slots', [r['id'] for r in rows] == [B, C2] and rows[0]['state'] == 'PROCESSINGPROMPT' and rows[0]['parallel'] == 4
       and L.read_ok() and L.copies(B) == [B, C2] and L.at_once(B) == 8, rows)
+    from localmodels import dash
+    open(data, 'w').write(json.dumps([dict(js[0], queued=0), js[1]]))
+    w_pp = L.swap_blockers([B], note=False)
+    t('swap_blockers catches processingPrompt (prompt processing outside the gateway)',
+      bool(w_pp) and 'processingprompt' in w_pp[0], w_pp)
+    fam_pp = dash.families([dict(r, busy=0) for r in L.loaded(fresh=True, force=True)])[0]
+    t('dash.family_words treats processingPrompt as active',
+      '(generating,' in dash.family_words(fam_pp), dash.family_words(fam_pp))
+    t('dash.family_words reports loading and queued-only chat instances accurately',
+      '(loading,' in dash.family_words(dict(id=B, kind='llm', busy=0, at_once=4, size=40.0, copies=[dict(id=B, state='LOADING', queued=1, size='40 GB')]))
+      and '(queued,' in dash.family_words(dict(id=B, kind='llm', busy=0, at_once=4, size=40.0, copies=[dict(id=B, state='IDLE', queued=2, size='40 GB')])),
+      (dash.family_words(dict(id=B, kind='llm', busy=0, at_once=4, size=40.0, copies=[dict(id=B, state='LOADING', queued=1, size='40 GB')])),
+       dash.family_words(dict(id=B, kind='llm', busy=0, at_once=4, size=40.0, copies=[dict(id=B, state='IDLE', queued=2, size='40 GB')]))))
+    c_load = dict(id=B, kind='llm', state='LOADING', queued=1, busy=0, parallel=4, size='40 GB')
+    c_emb = dict(id='embed/test', type='embedding', state='COMPUTING', queued=0, busy=0, parallel=1, size='84 MB')
+    snap_base = dict(lmstudio=dict(server='on', models=[c_load, c_emb], families=[
+        dict(id=B, kind='llm', busy=0, at_once=4, size=40.0, copies=[c_load]),
+        dict(id='embed/test', kind='embedding', busy=0, at_once=0, size=0.1, copies=[c_emb]),
+    ]), door=dict(up=True, port=1235, stale=False), users=[], last_hour={}, top=[], time='00:00:00',
+       mac=dict(used=40.0, total=128.0, free=88.0, load=[1.0]))
+    shown = dash.show(snap_base, 100, 30)
+    t('dash.show keeps loading and embedding computing states distinct from generating',
+      'loading' in shown and 'computing' in shown and 'generating' not in shown, shown)
+    from unittest.mock import patch as _patch
+    dash._cache.pop('own', None); dash._cache.pop('direct', None)
+    with _patch.object(dash, 'lmstudio', return_value=dict(models=[dict(id='embed/test', type='embedding', state='COMPUTING', queued=0), dict(id=B, type='llm', state='IDLE', queued=2)])), \
+         _patch.object(L, 'leases', return_value=[]), _patch.object(L, 'inflight', return_value=[]), \
+         _patch.object(dash.whois, 'clients_of', return_value={}), _patch.object(dash.claims, 'current', return_value=[]):
+        dash.users(shown=False)
+        if 'own' in dash._cache: dash._cache['own'] = (time.time() - 10, None)
+        u_none = dash.users(shown=False)
+    dash._cache.pop('own', None)
+    t('dash.users does not attribute LM Studio chat to embedding activity or queued-only idle models',
+      not any(r.get('app') == 'LM Studio' for r in u_none), u_none)
+    with _patch.object(dash, 'lmstudio', return_value=dict(models=[dict(id=B, type='llm', state='PROCESSINGPROMPT', queued=0)])), \
+         _patch.object(L, 'leases', return_value=[]), _patch.object(L, 'inflight', return_value=[]), \
+         _patch.object(dash.whois, 'clients_of', return_value={}), _patch.object(dash.claims, 'current', return_value=[]):
+        dash.users(shown=False)
+        if 'own' in dash._cache: dash._cache['own'] = (time.time() - 10, None)
+        u_pp = dash.users(shown=False)
+    dash._cache.pop('own', None); dash._cache.pop('direct', None)
+    t('dash.users attributes LM Studio chat when a chat model is processing a prompt outside the gateway',
+      any(r.get('app') == 'LM Studio' and r.get('models') == [B] for r in u_pp), u_pp)
+    open(data, 'w').write(json.dumps([dict(js[0], status='idle', queued=2), js[1]]))
+    w_q = L.swap_blockers([B], note=False)
+    t('swap_blockers catches queued work even while status is idle',
+      bool(w_q) and 'queued' in w_q[0], w_q)
+    open(data, 'w').write(json.dumps([dict(js[0], status='generating', queued=0), js[1]]))
+    w_gen = L.swap_blockers([B], note=False)
+    t('swap_blockers still names generating when status is generating',
+      bool(w_gen) and 'is generating now' in w_gen[0], w_gen)
+    open(data, 'w').write(json.dumps([dict(js[0], status='loading', queued=0), js[1]]))
+    w_load = L.swap_blockers([B], note=False)
+    t('swap_blockers does not treat idle or loading with no queued work as busy',
+      w_load == [], w_load)
+    open(data, 'w').write(json.dumps([dict(js[0], status='computing', queued=0), js[1]]))
+    w_other = L.swap_blockers([B], note=False)
+    t('swap_blockers catches any other non-idle/non-loading engine status',
+      bool(w_other) and 'busy (computing)' in w_other[0], w_other)
+    open(data, 'w').write(json.dumps(js))
+    L.loaded(fresh=True, force=True)
     real_api = L.api_models
     try:
         open(data, 'w').write(json.dumps(js[:1]))                      # a partial listing under load: only the first instance
