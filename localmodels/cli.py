@@ -1313,7 +1313,8 @@ def present_cmd(a):
               'every other project as "other", no session titles, no error details (localmodels present off ends it)')
         return 0
     d = names.presenting()
-    print(f"screenshot mode on until {time.strftime('%H:%M', time.localtime(d['until']))}, showing {', '.join(d['keep'])}" if d else 'screenshot mode off')
+    print('screenshot mode on: present.json cannot be read, so every project shows as "other" until it can' if d and d.get('unread')
+          else f"screenshot mode on until {time.strftime('%H:%M', time.localtime(d['until']))}, showing {', '.join(d['keep'])}" if d else 'screenshot mode off')
     return 0
 
 

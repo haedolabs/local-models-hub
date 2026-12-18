@@ -84,15 +84,15 @@ def colors(names=()):
 
 def _cached(key, seconds, fn, screens=False):
     """fn()'s value for `seconds`; while one thread computes it, the others wait for that value instead of computing too.
-    screens: the value shows what the screens show (names.screen_key, looked at before fn runs), so it is used only while
-    that is as it was, and a newer one takes its place."""
-    tag = names.screen_key() if screens else None
+    screens: the value shows what the screens show, so a caller takes it only while that is as it was when it was computed
+    (names.screen_key, looked at as the caller takes it), and it is computed while that holds still (names.steady)."""
+    look = names.screen_key if screens else lambda: None
     hit = _cache.get(key)
-    if hit and time.time() - hit[0] < seconds and hit[2] == tag: return hit[1]
+    if hit and time.time() - hit[0] < seconds and hit[2] == look(): return hit[1]
     with _locks[key]:
         hit = _cache.get(key)
-        if hit and time.time() - hit[0] < seconds and hit[2] == tag: return hit[1]
-        val = fn()
+        if hit and time.time() - hit[0] < seconds and hit[2] == look(): return hit[1]
+        val, tag = names.steady(fn) if screens else (fn(), None)
         _cache[key] = (time.time(), val, tag)
         return val
 

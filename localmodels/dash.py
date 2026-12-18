@@ -57,11 +57,14 @@ def sh(cmd, timeout=10):
     except (OSError, subprocess.SubprocessError): return ''
 
 
-def every(key, seconds, fn):
-    """fn(), reused for `seconds` (the dash refreshes every second; some readings need not)."""
+def every(key, seconds, fn, screens=False):
+    """fn(), reused for `seconds` (the dash refreshes every second; some readings need not). screens: the value shows what
+    the screens show, so it is reused only while that holds (names.screen_key) and computed while it holds still (names.steady)."""
+    look = names.screen_key if screens else lambda: None
     hit = _cache.get(key)
-    if hit and time.time() - hit[0] < seconds: return hit[1]
-    val = fn(); _cache[key] = (time.time(), val)
+    if hit and time.time() - hit[0] < seconds and hit[2] == look(): return hit[1]
+    val, tag = names.steady(fn) if screens else (fn(), None)
+    _cache[key] = (time.time(), val, tag)
     return val
 
 
@@ -487,7 +490,7 @@ def claude(hours=3):
 
 
 def last_hour():
-    return every('lasthour', 10, lambda: llmshare.by_project([names.request(r) for r in llmshare.requests_log(1)]))
+    return every('lasthour', 10, lambda: llmshare.by_project([names.request(r) for r in llmshare.requests_log(1)]), screens=True)
 
 
 NAMES = {'LM Studio': 'LM Studio (the local models)', 'WindowServer': 'the screen', 'kernel_task': 'macOS itself', 'claude': 'Claude Code',

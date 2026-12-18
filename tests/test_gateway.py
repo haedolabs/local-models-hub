@@ -1140,14 +1140,14 @@ def run(box, transport_only=False):
                 return dict(overlapped=went_in and met and bool(held.get('released')), ended=not older.is_alive() and not newer.is_alive(),
                             newer=done.get('newer'), last=state())
         try:
-            _names._present.update(mtime=None, data=None)
+            _names._present.update(rev=None, data={})
             screen = slow_look(lambda: as_another_process(['music'], time.time() + 3), lambda: as_another_process([], time.time() + 4),
                                lambda: (_names.presenting() or {}).get('keep'), lambda: (_names._present.get('data') or {}).get('keep'))
         finally: _names.present_off(); web._cache.clear()
         t('a slow look at screenshot mode never puts back what it read over a newer look: the projects named are the newest',
           screen['overlapped'] and screen['ended'] and screen['last'] == [] and screen['newer'] == [], screen)
         try:
-            _names._cache.update(mtime=None, data={})
+            _names._cache.update(rev=None, data={})
             marked = lambda: bool((((_names._cache.get('data') or {}).get('projects') or {}).get('alpha') or {}).get('private'))
             shown = slow_look(lambda: names_as_another_process({}, time.time() + 5),
                               lambda: names_as_another_process({'alpha': {'private': True}}, time.time() + 6),
@@ -1155,6 +1155,64 @@ def run(box, transport_only=False):
         finally: web._cache.clear()
         t('...nor one at the display settings: a project another process makes private stays private',
           shown['overlapped'] and shown['ended'] and shown['last'] is True and shown['newer'] is True, shown)
+        real_open, broke = open, {}
+        def breaks_once(target):
+            """open, as names reads its settings with it, failing once for `target` as a busy process can (no file descriptor left)."""
+            def opening(path, *a, **k):
+                if path == target() and not broke.get(path): broke[path] = True; raise OSError(24, 'Too many open files')
+                return real_open(path, *a, **k)
+            return patch.object(_names, 'open', side_effect=opening, create=True)
+        names_as_another_process({'alpha': {'name': 'Alpha', 'private': True}}, time.time() + 60)
+        with breaks_once(lambda: _names.FILE): during = (_names.project('alpha'), _names.private('alpha'))
+        after = (_names.project('alpha'), _names.private('alpha'))
+        t("display settings that cannot be read for a moment show no project's name meanwhile, and are read again at the next look: a private project never shows",
+          during == ('other', True) and after == ('Alpha', True), (during, after))
+        names_as_another_process({'alpha': {'name': 'Alpha'}}, time.time() + 70)
+        shown_first = _names.private('alpha')
+        st = os.stat(_names.FILE)
+        with open(_names.FILE, 'w') as f: json.dump({'projects': {'alpha': {'name': 'Alpha', 'private': True}}}, f)
+        os.utime(_names.FILE, ns=(st.st_atime_ns, st.st_mtime_ns))               # copied with its timestamps kept, as cp -p does
+        t("display settings written with their old timestamps kept are read again: a project made private is hidden",
+          shown_first is False and _names.private('alpha') is True, shown_first)
+        as_another_process(['music'], time.time() + 80)
+        try:
+            with breaks_once(_names._present_file): during = _names.presenting()
+            after = _names.presenting()
+        finally: _names.present_off()
+        t("screenshot mode that cannot be read for a moment counts as on, with no project kept, and is read again at the next look",
+          during is not None and during.get('keep') == [] and (after or {}).get('keep') == ['music'], (during, after))
+        began, gate, calls, out, lock = threading.Event(), threading.Event(), [], {}, Waited()
+        def probe():
+            calls.append(1)
+            keep = (_names.presenting() or {}).get('keep')
+            if len(calls) == 1: began.set(); gate.wait(5)
+            return keep
+        with patch.dict(web._locks, {'probe': lock}):
+            first = threading.Thread(target=lambda: out.update(first=web._cached('probe', 60, probe, screens=True))); first.start()
+            began.wait(5)
+            second = threading.Thread(target=lambda: out.update(waiting=web._cached('probe', 60, probe, screens=True))); second.start()
+            lock.waiting.wait(5)                                                 # it looked before the mode came on, and waits
+            as_another_process(['music'], time.time() + 90)
+            gate.set(); first.join(5); second.join(5)
+        _names.present_off(); web._cache.pop('probe', None)
+        t("a cached view computed while screenshot mode comes on is computed again before anyone gets it: the caller computing it and one waiting for it both get the mode's view",
+          out == dict(first=['music'], waiting=['music']), out)
+        from localmodels import dash
+        dash._cache.pop('lasthour', None)
+        with patch('localmodels.llmshare.requests_log', return_value=[dict(project='alpha')]), \
+             patch('localmodels.llmshare.by_project', side_effect=lambda rows: [r.get('project') for r in rows]):
+            try:
+                hour_before = dash.last_hour()
+                as_another_process([], time.time() + 100)
+                hour_during = dash.last_hour()
+            finally: _names.present_off(); dash._cache.pop('lasthour', None)
+        t("the terminal dashboard's and MCP status's last hour follow screenshot mode at once: no project shows by name once it is on",
+          hour_before == ['Alpha'] and hour_during == ['other'], (hour_before, hour_during))
+        names_as_another_process({'alpha': {'name': 'Alpha', 'private': True}}, time.time() + 110)
+        job = _names.user(dict(project='alpha', batch=dict(name='nightly', now=[dict(job='extract', step='extract 3 of 9', since=time.time(), pct=10, left=60)])))
+        jobs = [j.get('job') for j in (job.get('batch') or {}).get('now') or []]
+        t("a private project's job with no label shows under a generic name: every screen gets text for it",
+          bool(jobs) and all(isinstance(j, str) and j and 'extract' not in j for j in jobs), job)
         if kept_on is None: os.remove(maint.SWITCHING)
         else:
             with open(maint.SWITCHING, 'w') as f: f.write(kept_on)

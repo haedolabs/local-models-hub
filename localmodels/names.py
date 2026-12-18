@@ -34,8 +34,8 @@ def _state_paths(root):
     FILE = os.path.join(root, 'names.json')
 
 
-_cache = {'mtime': None, 'data': {}}                      # names.json as last looked at
-_present = {'mtime': None, 'data': None}                  # present.json likewise
+_cache = {'rev': None, 'data': {}}                        # names.json as last read
+_present = {'rev': None, 'data': {}}                      # present.json likewise ({}: screenshot mode off)
 _look_lock = threading.Lock()                            # one look at a time: a slower one never puts back what it read over a newer one
 OTHER = 'other'                                          # what a project not kept is called in screenshot mode
 
@@ -43,34 +43,60 @@ OTHER = 'other'                                          # what a project not ke
 def _present_file(): return os.path.join(os.path.dirname(FILE), 'present.json')
 
 
+def _rev(st):
+    """A settings file's revision: a write through a new file (os.replace) gives it another inode, and any write its change
+    time, which a copy that keeps the old timestamps cannot set back."""
+    return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
 def _look(path, seen, empty):
-    """Look at a settings file now; its JSON object is read again only when its modification time changed (seen: the state
-    of the last look). -> {mtime, data}, as this one look saw them; data is `empty` when the file is missing or holds none."""
+    """Look at a settings file now; it is read again only when its revision changed (seen: the last look that read it).
+    -> {rev, data} as this one look saw them: data is `empty` when the file is missing, and None when it is there but could
+    not be read or holds no JSON object. A read that failed is not kept, so the next look reads it again."""
     with _look_lock:
-        try: m = os.path.getmtime(path)
-        except OSError: m = None
-        if m is None: seen.update(mtime=None, data=empty)
-        elif m != seen['mtime']:
-            try: d = json.load(open(path))
-            except (OSError, ValueError): d = None
-            seen.update(mtime=m, data=d if isinstance(d, dict) else empty)
-        return dict(mtime=seen['mtime'], data=seen['data'])
+        try:
+            rev = _rev(os.stat(path))
+            if rev != seen['rev']:
+                with open(path) as f:
+                    rev = _rev(os.fstat(f.fileno()))
+                    try: d = json.load(f)
+                    except ValueError: d = None
+                seen.update(rev=rev, data=d if isinstance(d, dict) else None)
+        except FileNotFoundError: seen.update(rev=None, data=empty)
+        except OSError: return dict(rev='unread', data=None)
+        return dict(seen)
+
+
+def _shot(d):
+    """Screenshot mode as present.json's data says it is now (presenting); data None, the file there but not read: on, with
+    no project kept."""
+    if d is None: return dict(until=time.time() + 60, keep=[], unread=True)
+    return d if float(d.get('until') or 0) > time.time() else None
 
 
 def presenting():
     """Screenshot mode while it is on: {until, keep: [project names shown as they are]}, else None. Looked at on every call
     (a stat), since another process can turn it on at any moment."""
-    d = _look(_present_file(), _present, None)['data']
-    return d if d and float(d.get('until') or 0) > time.time() else None
+    return _shot(_look(_present_file(), _present, {})['data'])
 
 
 def screen_key():
     """What the screens show, looked at now, as a key for the views cached for them: the display settings as last written
     (names.json) and screenshot mode while it is on. It changes with every write of either, since another process can make
     a project private, or turn the mode on, at any moment."""
-    shown, shot = _look(FILE, _cache, {}), _look(_present_file(), _present, None)
-    on = shot['data'] and float(shot['data'].get('until') or 0) > time.time()
-    return json.dumps([shown['mtime'], [shot['mtime'], shot['data']] if on else 'off'], sort_keys=True)
+    shown, shot = _look(FILE, _cache, {}), _look(_present_file(), _present, {})
+    return json.dumps([shown['rev'], [shot['rev'], shot['data']] if _shot(shot['data']) else 'off'], sort_keys=True)
+
+
+def steady(fn, tries=4):
+    """fn()'s value for the screens, computed while what they show held still: screen_key, looked at before and after, and
+    fn computed again when it changed meanwhile (at most `tries` times). -> (value, the key it was computed under)."""
+    key = screen_key()
+    for _ in range(tries):
+        val, was = fn(), key
+        key = screen_key()
+        if key == was: break
+    return val, was
 
 
 def set_present(minutes, keep):
@@ -88,11 +114,13 @@ def present_off():
     except OSError: pass
 
 
-def _load(): return _look(FILE, _cache, {})['data']
+def _load():
+    """names.json's data: {} when it is missing, None when it is there but could not be read."""
+    return _look(FILE, _cache, {})['data']
 
 
 def _entry(key):
-    v = (_load().get('projects') or {}).get(key)
+    v = ((_load() or {}).get('projects') or {}).get(key)
     if isinstance(v, str): return dict(name=v, private=False, labels={})
     if isinstance(v, dict):
         return dict(name=v.get('name') if isinstance(v.get('name'), str) else None, private=bool(v.get('private')),
@@ -101,8 +129,10 @@ def _entry(key):
 
 
 def _resolve(raw):
-    """-> (shown name, private, labels): the entry for what is seen, then the one for the name it shows as."""
+    """-> (shown name, private, labels): the entry for what is seen, then the one for the name it shows as; while names.json
+    is there but cannot be read, no project's name, as screenshot mode shows a project it does not keep."""
     raw = raw or '?'
+    if _load() is None: return OTHER, True, {}
     a = _entry(raw)
     shown = a['name'] or raw
     b = _entry(shown) if shown != raw else dict(name=None, private=False, labels={})
@@ -201,7 +231,7 @@ def user(r):
         b = dict(r['batch'], name=label(raw, r['batch'].get('name')), phase=label(raw, r['batch'].get('phase')))
         if isinstance(b.get('job'), dict): b['job'] = dict(b['job'], name=label(raw, b['job'].get('name')))
         if 'project' in b: b['project'] = out['project']
-        if b.get('now'): b['now'] = [dict(j, job=label(raw, j.get('job')), step=step(raw, j.get('step'))) for j in b['now']]
+        if b.get('now'): b['now'] = [dict(j, job=label(raw, j.get('job')) or 'job', step=step(raw, j.get('step'))) for j in b['now']]
         if b.get('phases'): b['phases'] = phases(raw, b['phases'])
         out['batch'] = b
     if isinstance(r.get('job'), dict):
