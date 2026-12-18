@@ -390,7 +390,7 @@ def load(key, ident, context, parallel):
     args = ['load', key, '--identifier', ident] + (['-c', str(int(context))] if context else []) + (['--parallel', str(int(parallel))] if parallel else [])
     ok, out = _lms(*args, '-y')
     if not ok:
-        if refused(out): crashes.load_refused(llmshare.family(ident), refused(out), conditions())
+        if refused(out): crashes.load_refused(llmshare.family(ident), refused(out), conditions(), key=key)
         return False, out
     rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
     row = next((r for r in rows if r.get('id') == ident and r.get('state') != 'LOADING'), None)
@@ -398,7 +398,7 @@ def load(key, ident, context, parallel):
         return False, f'lms load returned success, but {ident} is not confirmed in LM Studio\'s fresh model listing'
     drift = recycle.drift(row, dict(key=key, context=context, parallel=parallel))
     if drift: return False, f'lms load returned success, but {ident} has {drift}'
-    crashes.loaded_now([ident]); crashes.load_ok(llmshare.family(ident))
+    crashes.loaded_now([ident], key=row.get('key')); crashes.load_ok(llmshare.family(ident), key=key)
     return True, out
 
 
@@ -532,12 +532,12 @@ def keep():
         for base, f, c in todo:
             ids = {r['id']: r for r in llmshare.loaded(fresh=True)}
             if base not in ids or c in ids: continue        # it changed meanwhile
-            blocked = crashes.load_blocked(base, conditions())
-            if blocked: did.append(f'{c}: load skipped: {blocked}'); break
-            why = room_for(f, gb(ids[base]['size']), room, list(ids.values()))
-            if why: did.append(f"{c}: load deferred: {why}"); break
             first = ids[base]
             key = first['key'] if recycle.new_key(first, f) else f.get('key') or first['key']   # a key change waiting: as its sibling
+            blocked = crashes.load_blocked(base, conditions(), key=key)
+            if blocked: did.append(f'{c}: load skipped: {blocked}'); break
+            why = room_for(f, gb(first['size']), room, list(ids.values()))
+            if why: did.append(f"{c}: load deferred: {why}"); break
             ok, out = load(key, c, f.get('context') or first['context'], f.get('parallel') or first['parallel'])
             did.append(f'{c} loaded' if ok else f'{c}: load failed: {refused(out) or out[-200:]}')
         if job and ready: did += _recycle(job, fams)
@@ -866,31 +866,174 @@ def switch_on(hold=None):
 
 
 def _again(job, room):
-    """Load a crashed model again, every copy it should have, the way it was loaded (under the swap lock). -> words."""
+    """Load a crashed model again, every copy it should have, the way it was loaded (under the swap lock). A family whose
+    configured model key changed keeps its prior or sibling key while a run uses the family, while a sibling holds the old
+    key with recycling off, or when the new key cannot load; only when unused and change_room passes does it load the new
+    key, falling back to the prior key and deferring the key change if that load fails. -> words."""
     base, did, t0, tried = job['base'], [], time.time(), False
-    blocked = crashes.load_blocked(base, conditions())
-    if blocked: return [f'{base}: crash recovery reload skipped: {blocked}']     # it would be refused again: nothing has changed
     f = (llmshare.settings().get('families') or {}).get(base)
     context, parallel = job['context'], job['parallel']
     if f is None and embed_state(base).get('requested_until'):
         f = dict(kind='embedding')                          # a peer-requested embedding uses its observed settings or engine defaults
     if (f or {}).get('kind') != 'embedding': context, parallel = context or 32768, parallel or 4
+    prev_keys = job.get('prev_keys') or {}
+    crashed_old = next((k for k in prev_keys.values() if f and recycle.new_key(dict(key=k), f)), None)
     for c in job['ids']:
-        rows = llmshare.loaded(fresh=True)
+        rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+        if not whole:
+            why = "LM Studio's listing could not be read"
+            crashes.waiting(base, why); did.append(f'{c} crashed; reload deferred: {why}'); return did
         if c in {r['id'] for r in rows}: continue
-        why = room_for(f, gb(job['size']), room, rows)     # a dedicated Mac's reload waits only for the GPU's wired limit
+        sibs = [r['key'] for r in rows if llmshare.family(r['id']) == base and r['id'] != c and r.get('key')]
+        sib_old = [k for k in sibs if f and recycle.new_key(dict(key=k), f)]
+        if f and not f.get('key'):
+            key, prior, changing = prev_keys.get(c) or (sibs[0] if sibs else job['key']), None, False
+        else:
+            key = f['key'] if f and f.get('key') else job['key']
+            prior = prev_keys.get(c) or (sib_old[0] if sib_old else crashed_old)
+            sib_same = bool(sibs) and all(recycle.same_key(k, key) for k in sibs)
+            changing = bool(f and f.get('key') and prior and recycle.new_key(dict(key=prior), f) and not sib_same)
+        if not changing:
+            blocked = crashes.load_blocked(base, conditions(), key=key)
+            if blocked: return did + [f'{base}: crash recovery reload skipped: {blocked}']
+            same_sib = next((gb(r.get('size')) for r in rows if llmshare.family(r['id']) == base and r.get('key')
+                             and recycle.same_key(r['key'], key) and gb(r.get('size'))), 0)
+            why = room_for(f, same_sib or gb(job['size']), room, rows)   # a dedicated Mac's reload waits only for the GPU's wired limit
+            if why:
+                crashes.waiting(base, why); did.append(f'{c} crashed; reload deferred: {why}'); return did
+            if not tried: crashes.trying(base); tried = True
+            t1 = time.time()
+            ok, out = load(key, c, context, parallel)
+            if not ok:
+                crashes.loaded(base, [c], False, time.time() - t0, refused(out) or out)
+                did.append(f'{c}: crash recovery reload failed: {refused(out) or out[-200:]}'); return did
+            ensure_server()                                    # LM Studio may turn its server off when a model changes
+            crashes.loaded(base, [c], True, time.time() - t1)   # each copy serves as soon as it is back, whatever its siblings do
+            did.append(f'{c} reloaded after the crash in {time.time() - t1:.0f} s')
+            continue
+        chg_why, tried_new_err = None, None
+        if not recycle.thresholds(f) and sib_old:
+            chg_why = f'model key change to {key} waits for `localmodels use {base}` while a sibling holds {sib_old[0]}'
+        else:
+            with llmshare.swap_guard([c]) as busy:
+                if busy: chg_why = f'model key change to {key} waits until nothing uses {base}'
+                else: chg_why = recycle.change_room(dict(id=c, key=prior, size=''), f, rows)
+                if not chg_why:
+                    if not tried: crashes.trying(base); tried = True
+                    t1 = time.time()
+                    ok, out = load(key, c, context, parallel)
+                    if ok:
+                        ensure_server()
+                        crashes.loaded(base, [c], True, time.time() - t1)
+                        did.append(f'{c} reloaded under {key} after the crash in {time.time() - t1:.0f} s')
+                        continue
+                    tried_new_err = refused(out) or out
+                    recycle.defer_key_change(base, key, tried_new_err)
+        if tried_new_err is not None:
+            rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+            if not whole or c in {r['id'] for r in rows}:
+                crashes.loaded(base, [c], False, time.time() - t0, tried_new_err)
+                did.append(f'{c}: crash recovery reload failed: {tried_new_err[-200:]}'); return did
+        blocked = crashes.load_blocked(base, conditions(), key=prior)
+        if blocked:
+            if tried_new_err is not None:
+                crashes.loaded(base, [c], False, time.time() - t0, f'{tried_new_err}; prior key {prior} blocked: {blocked}')
+            return did + [f'{base}: crash recovery reload skipped: {blocked}']
+        m = on_disk(prior)
+        if isinstance(m, str):
+            if tried_new_err is not None:
+                err = f'{tried_new_err}; fallback to {prior} skipped: {m}'
+                crashes.loaded(base, [c], False, time.time() - t0, err)
+                did.append(f'{c}: crash recovery reload failed: {err[-200:]}'); return did
+            why = f'{chg_why}; prior key {prior}: {m}'
+            crashes.waiting(base, why); did.append(f'{c} crashed; reload deferred: {why}'); return did
+        why = room_for(f, gb(job['size']) or _size_gb(m), room, rows)
         if why:
+            if tried_new_err is not None:
+                err = f'{tried_new_err}; fallback to {prior} deferred: {why}'
+                crashes.loaded(base, [c], False, time.time() - t0, err)
+                did.append(f'{c}: crash recovery reload failed: {err[-200:]}'); return did
             crashes.waiting(base, why); did.append(f'{c} crashed; reload deferred: {why}'); return did
         if not tried: crashes.trying(base); tried = True
         t1 = time.time()
-        ok, out = load(job['key'], c, context, parallel)
+        ok, out = load(prior, c, context, parallel)
         if not ok:
-            crashes.loaded(base, [c], False, time.time() - t0, refused(out) or out)
-            did.append(f'{c}: crash recovery reload failed: {refused(out) or out[-200:]}'); return did
-        ensure_server()                                    # LM Studio may turn its server off when a model changes
-        crashes.loaded(base, [c], True, time.time() - t1)   # each copy serves as soon as it is back, whatever its siblings do
-        did.append(f'{c} reloaded after the crash in {time.time() - t1:.0f} s')
+            err = refused(out) or out
+            if tried_new_err is not None: err = f'{key} failed ({tried_new_err}); fallback to {prior} failed ({err})'
+            crashes.loaded(base, [c], False, time.time() - t0, err)
+            did.append(f'{c}: crash recovery reload failed: {err[-200:]}'); return did
+        ensure_server()
+        crashes.loaded(base, [c], True, time.time() - t1)
+        did.append(f'{c} reloaded under {prior} after the crash in {time.time() - t1:.0f} s')
     return did
+
+
+def _resume_recycle(job, copy, base, f, key, context, parallel, t0):
+    """Finish a recycle cut between its unload and its load (copy is no longer listed). -> words."""
+    rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+    if not whole:
+        return [f"{copy}: resumed recycle deferred: LM Studio's listing could not be read"]
+    if copy in {r['id'] for r in rows}:
+        recycle.given_up(copy, 'already loaded while resuming recycle', retry=False)
+        return [f'{copy}: already listed when resuming recycle']
+    seen = (crashes._read(fresh=True).get('seen') or {}).get(copy) or {}
+    sibs = [r['key'] for r in rows if llmshare.family(r['id']) == base and r['id'] != copy and r.get('key')]
+    sib_old = [k for k in sibs if f and recycle.new_key(dict(key=k), f)]
+    prior = job.get('prev_key') or seen.get('key') or (sib_old[0] if sib_old else None)
+    if llmshare.family(copy) != base or not f.get('key'):
+        target = job.get('prev_key') or job.get('key') or seen.get('key') or key
+    elif sibs and all(recycle.same_key(k, f['key']) for k in sibs):
+        target = f['key']                                     # surviving siblings already serve the configured key
+    elif job.get('key') and prior and recycle.same_key(prior, job['key']):
+        target = job['key']                                   # interrupted recycle deliberately kept the prior key
+    else:
+        target = f['key']                                     # follow current family settings, not an obsolete target
+    sib_same = bool(sibs) and all(recycle.same_key(k, target) for k in sibs)
+    changing = bool(llmshare.family(copy) == base and prior and not recycle.same_key(prior, target) and not sib_same)
+    if not changing:
+        with llmshare.swap_guard([copy]):
+            ok, out = load(target, copy, context, parallel)
+        ensure_server()
+        recycle.done(copy, ok, time.time() - t0, '' if ok else refused(out) or out, key_failed=False, loaded_key=target)
+        return [f'{copy} loaded to finish its recycle in {time.time() - t0:.0f} s: {job["why"]}' if ok else f'{copy}: reload after recycle failed: {refused(out) or out[-200:]}']
+    chg_why, tried_new_err = None, None
+    if not recycle.thresholds(f) and sib_old:
+        chg_why = f'waits for `localmodels use {base}` while a sibling holds {sib_old[0]}'
+    else:
+        with llmshare.swap_guard([copy]) as busy:
+            chg_why = (f'waits until nothing uses {base}' if busy else
+                       recycle.change_room(dict(id=copy, key=prior, size=''), dict(f, key=target), rows))
+            if not chg_why:
+                ok, out = load(target, copy, context, parallel)
+                if ok:
+                    ensure_server()
+                    recycle.done(copy, True, time.time() - t0, loaded_key=target)
+                    return [f'{copy} loaded to finish its recycle in {time.time() - t0:.0f} s: {job["why"]}']
+                tried_new_err = refused(out) or out
+                recycle.defer_key_change(base, target, tried_new_err)
+    if tried_new_err is not None:
+        rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+        if not whole or copy in {r['id'] for r in rows}:
+            ensure_server()
+            recycle.done(copy, False, time.time() - t0, tried_new_err, key_failed=True, failed_key=target)
+            return [f'{copy}: reload after recycle failed: {tried_new_err[-200:]}']
+    room = float(llmshare.settings().get('headroom_gb', 8))
+    blocked = crashes.load_blocked(base, conditions(), key=prior)
+    m = None if blocked else on_disk(prior)
+    why = blocked or (f'prior key {prior}: {m}' if isinstance(m, str) else room_for(f, gb(seen.get('size')) or _size_gb(m), room, rows))
+    if why:
+        err = f'{tried_new_err}; fallback to {prior}: {why}' if tried_new_err else f'reload of {prior} deferred: {why}'
+        recycle.done(copy, False, time.time() - t0, err, key_failed=tried_new_err is not None, failed_key=target if tried_new_err is not None else None)
+        return [f'{copy}: {err[-200:]}']
+    ok, out = load(prior, copy, context, parallel)
+    ensure_server()
+    if ok and tried_new_err is not None:
+        words = f'model key change to {target} failed ({tried_new_err[-160:]}); reloaded {prior}'
+        recycle.given_up(copy, words, retry=False)
+        return [f'{copy}: {words}; retry in {recycle.RETRY // 60} min']
+    err = '' if ok else (f'{target} failed ({tried_new_err}); fallback to {prior} failed ({refused(out) or out})' if tried_new_err else refused(out) or out)
+    recycle.done(copy, ok, time.time() - t0, err, key_failed=tried_new_err is not None, loaded_key=prior, failed_key=target if tried_new_err is not None else None)
+    return [f'{copy} loaded to finish its recycle in {time.time() - t0:.0f} s: {job["why"]}' if ok else f'{copy}: reload after recycle failed: {err[-200:]}']
 
 
 def _recycle(job, fams):
@@ -903,14 +1046,7 @@ def _recycle(job, fams):
     recycle.reloading(copy)
     listed = _listed()
     if listed is not None and copy not in listed:          # resumed after a cut between the unload and the load: only the load is
-        key = job.get('key') or key                         # left (an unload by its name would take a sibling of that model key)
-        sib = next((r['key'] for r in llmshare.loaded(fresh=True) if llmshare.family(r['id']) == base and r['id'] != copy and r.get('key')), None)
-        with llmshare.swap_guard([copy]) as busy:          # held through the load: no run starts on a family changing model
-            if sib and busy and recycle.new_key(dict(key=sib), dict(key=key)): key = sib   # under a run: the model it has
-            ok, out = load(key, copy, context, parallel)
-        ensure_server()
-        recycle.done(copy, ok, time.time() - t0, '' if ok else refused(out) or out)
-        return [f'{copy} loaded to finish its recycle in {time.time() - t0:.0f} s: {job["why"]}' if ok else f'{copy}: reload after recycle failed: {refused(out) or out[-200:]}']
+        return _resume_recycle(job, copy, base, f, key, context, parallel, t0)
     rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
     row = next((r for r in rows if r['id'] == copy), None) if whole else None
     now = (row or {}).get('key') or ((crashes._read(fresh=True).get('seen') or {}).get(copy) or {}).get('key')   # unread: the key last seen
@@ -918,23 +1054,27 @@ def _recycle(job, fams):
         words = "recycle deferred: LM Studio's listing could not be read"
         recycle.given_up(copy, words, retry=False)
         return [f'{copy}: {words}']
+    sib_old = [r['key'] for r in rows if llmshare.family(r['id']) == base and r['id'] != copy and r.get('key') and f and recycle.new_key(r, f)] if whole else []
     if llmshare.family(copy) != base or not f.get('key'): key = now   # an instance of another family (oldest_first), or one named by no key: its own
     elif recycle.new_key(dict(key=now), f):                   # the reload would change the model this copy serves
-        with llmshare.swap_guard([copy]) as busy:
-            why = (f'waits until nothing uses {base} (localmodels swapcheck names what does)' if busy else
-                   recycle.change_room(row, f, rows) if row else "deferred: LM Studio's listing could not be read")
-            if not why: return _reload(job, copy, base, key, context, parallel, t0)
-        if job.get('change') or not _ok_id(now):
-            words = f'model key change to {key} {why}'
-            recycle.given_up(copy, words, retry=False)            # plan holds it until it can go; other recycles are not held back
-            return [f'{copy}: {words}']
-        key = now                                            # meanwhile a recycle keeps the model the copy has
-    return _reload(job, copy, base, key, context, parallel, t0)
+        if not recycle.thresholds(f) and sib_old:
+            key = now
+        else:
+            with llmshare.swap_guard([copy]) as busy:
+                why = (f'waits until nothing uses {base} (localmodels swapcheck names what does)' if busy else
+                       recycle.change_room(row, f, rows) if row else "deferred: LM Studio's listing could not be read")
+                if not why: return _reload(job, copy, base, key, context, parallel, t0, prev_key=now)
+            if job.get('change') or not _ok_id(now):
+                words = f'model key change to {key} {why}'
+                recycle.given_up(copy, words, retry=False)            # plan holds it until it can go; other recycles are not held back
+                return [f'{copy}: {words}']
+            key = now                                            # meanwhile a recycle keeps the model the copy has
+    return _reload(job, copy, base, key, context, parallel, t0, prev_key=now)
 
 
-def _reload(job, copy, base, key, context, parallel, t0):
+def _reload(job, copy, base, key, context, parallel, t0, prev_key=None):
     """_recycle's unload and load under `key`, each checked in LM Studio's listing. -> words."""
-    recycle.reloading(copy, key)
+    recycle.reloading(copy, key, prev_key=prev_key)
     uok, uwords, gone = unload_exactly(copy)
     wrong = [i for i in gone if i != copy]
     if wrong or copy not in gone:                            # another instance went (its requests are resent), or none did
@@ -948,8 +1088,25 @@ def _reload(job, copy, base, key, context, parallel, t0):
         recycle.given_up(copy, why)
         return [f'{copy}: recycle stopped: {why}; tried again in {recycle.RETRY // 60} min']
     ok, out = load(key, copy, context, parallel)
+    if not ok and prev_key and not recycle.same_key(prev_key, key):
+        err = refused(out) or out
+        recycle.defer_key_change(base, key, err)
+        rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
+        if whole and copy not in {r['id'] for r in rows} and _ok_id(prev_key):
+            ok2, out2 = load(prev_key, copy, context, parallel)
+            ensure_server()
+            if ok2:
+                words = f'model key change to {key} failed ({err[-160:]}); reloaded {prev_key}'
+                recycle.given_up(copy, words, retry=False)
+                return [f'{copy}: {words}; retry in {recycle.RETRY // 60} min']
+            msg = f'{err}; fallback to {prev_key} failed: {refused(out2) or out2}'
+        else:
+            ensure_server()
+            msg = err
+        recycle.done(copy, False, time.time() - t0, msg, key_failed=True, failed_key=key)
+        return [f'{copy}: reload after recycle failed: {msg[-200:]}']
     ensure_server()
-    recycle.done(copy, ok, time.time() - t0, '' if ok else refused(out) or out)
+    recycle.done(copy, ok, time.time() - t0, '' if ok else refused(out) or out, loaded_key=key, failed_key=key if not ok else None)
     return [f"{copy} recycled in {time.time() - t0:.0f} s: {job['why']}" if ok else f'{copy}: reload after recycle failed: {refused(out) or out[-200:]}']
 
 

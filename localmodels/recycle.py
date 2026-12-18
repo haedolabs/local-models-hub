@@ -169,21 +169,48 @@ def key_wait(row, f, rows):
     return f'model key change to {k} {why}' if why else None
 
 
+def defer_key_change(base, key, why='', seconds=RETRY):
+    """Pause model-key changes to `key` for `base` after a failed load, without blocking recycles under the current key."""
+    if not key: return
+    with crashes._state() as st:
+        _r(st)['key_retry'][base] = dict(key=key, until=time.time() + seconds, why=str(why)[:200])
+
+
+def key_deferred(base, key, now=None):
+    """Words when a recent load of `key` for `base` failed and its retry pause has not elapsed, else None."""
+    if not key: return None
+    now = now or time.time()
+    e = ((crashes._read(fresh=True).get('recycle') or {}).get('key_retry') or {}).get(base)
+    if not isinstance(e, dict) or e.get('until', 0) <= now or e.get('key') != key: return None
+    left = max(1, round((e['until'] - now) / 60))
+    why = f" ({e['why']})" if e.get('why') else ''
+    return f"deferred: last load failed{why}; retry in {left} min"
+
+
 def change_room(row, f, rows):
     """Why this copy cannot be reloaded under its family's model key now (make before break), in words, or None: the key
-    must be a downloaded model that fits where the copy is (models.replace_room), and a lone copy changes model only while
-    LM Studio's loading guardrail is Off (a load of the family proves nothing about another model)."""
+    must not be in its post-failure retry pause or refused by the guardrail, must be a downloaded model that fits where the
+    copy is (models.replace_room), and a lone copy changes model only while LM Studio's loading guardrail is Off (a load of
+    the family proves nothing about another model)."""
     from . import models
-    if sum(llmshare.family(r['id']) == llmshare.family(row['id']) and r.get('state') != 'LOADING' for r in rows) < 2 and not guardrail_off():
+    base = llmshare.family(row['id'])
+    paused = key_deferred(base, f['key'])
+    if paused: return paused
+    loads = (crashes._read(fresh=True).get('loads') or {}).get(base) or {}
+    if loads.get('refused') or (loads.get('refused_keys') or {}).get(f['key']):
+        blocked = crashes.load_blocked(base, models.conditions(), key=f['key'])
+        if blocked: return f'deferred: {blocked}'
+    loaded_here = any(r['id'] == row['id'] for r in rows)
+    if loaded_here and sum(llmshare.family(r['id']) == base and r['id'] != row['id'] and r.get('state') != 'LOADING' for r in rows) < 1 and not guardrail_off():
         return ("deferred: a lone instance changes model only while LM Studio's model-loading guardrail is Off; "
-                f"or switch it with `localmodels use {llmshare.family(row['id'])}`")
+                f"or switch it with `localmodels use {base}`")
     why = models.replace_room(f, row, f['key'], float(llmshare.settings().get('headroom_gb', 8)), rows)
     return f'deferred: {why}' if why else None
 
 
 def _r(st):
     r = st.setdefault('recycle', {})
-    for k, v in (('job', None), ('last', {}), ('fresh', {}), ('retry_after', 0), ('held', {}), ('retry', {})):
+    for k, v in (('job', None), ('last', {}), ('fresh', {}), ('retry_after', 0), ('held', {}), ('retry', {}), ('key_retry', {})):
         r.setdefault(k, v)
     return r
 
@@ -364,15 +391,17 @@ def give_up_if_stuck():
     return f"{j['copy']}: still active after {DRAIN_MAX // 60} min of draining; recycle deferred {RETRY // 60} min"
 
 
-def reloading(copy, key=None):
-    """The keeper is about to unload and load this copy (under `key`, kept so that a reload cut after its unload loads the
-    same model): the door keeps leaving it out."""
+def reloading(copy, key=None, prev_key=None):
+    """The keeper is about to unload and load this copy (under `key`, from `prev_key`, kept so that a reload cut after its
+    unload reloads safely): the door keeps leaving it out."""
     with crashes._state() as st:
         r = _r(st)
-        if r['job'] and r['job']['copy'] == copy: r['job'].update(state='reloading', at=time.time(), **({'key': key} if key else {}))
+        if r['job'] and r['job']['copy'] == copy:
+            extra = {k: v for k, v in (('key', key), ('prev_key', prev_key)) if v}
+            r['job'].update(state='reloading', at=time.time(), **extra)
 
 
-def done(copy, ok, seconds, words=''):
+def done(copy, ok, seconds, words='', key_failed=None, loaded_key=None, failed_key=None):
     """The recycle's outcome: back (the count starts again) or not (the crash machinery takes over and loads it again)."""
     with crashes._state() as st:
         r, j = _r(st), None
@@ -389,11 +418,26 @@ def done(copy, ok, seconds, words=''):
             st.setdefault('seen', {}).setdefault(copy, {}).update(loaded=True, since=time.time(), at=time.time())
             (st.get('stalled') or {}).pop(copy, None)
             (r.get('retry') or {}).pop(copy, None)
+            kr = r.get('key_retry') or {}
+            actual = loaded_key or (j or {}).get('key')
+            if base in kr and actual and kr[base].get('key') == actual: kr.pop(base, None)
             r['last'][base] = time.time()
             r['fresh'].pop(base, None)
         else:
             crashes._record(dict(event='could not load', family=base, models=[copy], words=str(words)[-200:], why='after a recycle'))
-            st.setdefault('down', {})[base] = dict(crashed=time.time(), models=[copy], state='loading again', keeper=True, why='its recycle did not load it back')
+            prev = (j or {}).get('prev_key') or ((st.get('seen') or {}).get(copy) or {}).get('key')
+            cur = (st.get('down') or {}).get(base)
+            models_down = list(cur.get('models') or []) if isinstance(cur, dict) else []
+            if copy not in models_down: models_down.append(copy)
+            pks = dict(cur.get('prev_keys') or {}) if isinstance(cur, dict) else {}
+            if prev: pks[copy] = prev
+            d = dict(crashed=time.time(), models=models_down, state='loading again', keeper=True, why='its recycle did not load it back')
+            if pks: d['prev_keys'] = pks
+            st.setdefault('down', {})[base] = d
+            changed = bool(j and (j.get('change') or (prev and j.get('key') and not same_key(prev, j['key']))))
+            if changed if key_failed is None else key_failed:
+                target = failed_key or (j or {}).get('key') or ((llmshare.settings().get('families') or {}).get(base) or {}).get('key')
+                if target: r['key_retry'][base] = dict(key=target, until=time.time() + RETRY, why=str(words)[:200])
         r['job'] = None
     _counts['by'].pop(copy, None)
 

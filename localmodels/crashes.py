@@ -323,6 +323,10 @@ def watch(rows, listed_at=None, busy=None, now=None, whole=True):
                          served=_served(c['model'], since or None), found='as it happened'))
             d = down.setdefault(base, dict(crashed=c['at'], models=[], state='loading again'))
             if c['model'] not in d['models']: d['models'].append(c['model'])
+            s = seen.get(c['model']) or {}
+            have_k = (have.get(c['model']) or {}).get('key') if listed_at >= (s.get('at') or 0) else None
+            pk = have_k or s.get('key') or (have.get(c['model']) or {}).get('key')
+            if pk: d.setdefault('prev_keys', {})[c['model']] = pk
             seen.setdefault(c['model'], {})['loaded'] = False
             st.get('missing', {}).pop(c['model'], None)
         # a copy that went away with no request on it: gone for sure only when the server agrees and two looks agree
@@ -341,12 +345,17 @@ def watch(rows, listed_at=None, busy=None, now=None, whole=True):
                 d = down.setdefault(base, dict(crashed=now, models=[], state='loading again'))
                 d['gone'] = True                                          # seen missing from this very listing: no newer one is needed
                 if i not in d['models']: d['models'].append(i)
+                if (seen.get(i) or {}).get('key'): d.setdefault('prev_keys', {})[i] = seen[i]['key']
         for i in unloaded:
             if i in seen and i not in have: seen[i]['loaded'] = False
         for i, r in have.items():
             s = seen.setdefault(i, {})
             if not s.get('loaded'): s['since'] = now                  # loaded since the last look (or first seen now)
-            s.update(key=r['key'], context=r['context'], parallel=r['parallel'], size=r['size'], loaded=True, at=now)
+            stale = listed_at < (s.get('at') or 0)
+            s.update(context=r['context'], parallel=r['parallel'], size=r['size'], loaded=True, at=max(listed_at, s.get('at') or 0))
+            if not stale or not s.get('key'): s['key'] = r['key']
+            bd = down.get(llmshare.family(i))
+            if not stale and bd and i in (bd.get('models') or ()) and r.get('key'): bd.setdefault('prev_keys', {})[i] = r['key']
         for i in [i for i, s in seen.items() if not s.get('loaded') and now - s.get('at', 0) > 86400]: del seen[i]
         for m in [m for m, t in last.items() if now - t > 86400]: del last[m]
         jobs = []
@@ -370,7 +379,10 @@ def watch(rows, listed_at=None, busy=None, now=None, whole=True):
                 d.update(state='left down', why=why, since=d.get('since', now), retry_at=now)     # since: when it was first left down
                 _record(dict(event='left down', family=base, why=why)); continue
             if d.get('next_try', 0) > now: continue                            # the last load failed: a pause before the next
-            jobs.append(dict(base=base, ids=[i for i in ids if i not in have], key=key, context=context, parallel=parallel, size=size))
+            todo = [i for i in ids if i not in have]
+            crashed = set(d.get('models') or ())
+            prev_keys = {i: pk for i in todo if i in crashed and (pk := (d.get('prev_keys') or {}).get(i) or (seen.get(i) or {}).get('key'))}
+            jobs.append(dict(base=base, ids=todo, key=key, context=context, parallel=parallel, size=size, prev_keys=prev_keys))
         st['reloads'] = {b: [t for t in ts if t > now - WINDOW] for b, ts in (st.get('reloads') or {}).items() if any(t > now - WINDOW for t in ts)}
         return jobs
 
@@ -424,7 +436,12 @@ def reset_changed(fams=None, now=None):
         new_boot = bool(boot) and st.get('boot') != boot['id']
         changed = {b: _changes(was[b], s) for b, s in sig.items() if isinstance(was.get(b), list) and len(was[b]) == len(s) and was[b] != s}
         reloads = st.get('reloads') or {}
-        if new_boot: reloads = {i: [t for t in ts if t >= boot['at']] for i, ts in reloads.items()}
+        if new_boot:
+            reloads = {i: [t for t in ts if t >= boot['at']] for i, ts in reloads.items()}
+            (st.get('recycle') or {}).pop('key_retry', None)
+        else:
+            kr = (st.get('recycle') or {}).get('key_retry') or {}
+            for b in changed: kr.pop(b, None)
         st['reloads'] = {i: ts for i, ts in reloads.items() if ts and llmshare.family(i) not in changed}
         for base, d in (st.get('down') or {}).items():
             why = (f'load settings changed: {changed[base]}' if base in changed else
@@ -472,6 +489,7 @@ def loaded(base, ids, ok, seconds, words=''):
             for i in ids: st.setdefault('reloads', {}).setdefault(i, []).append(time.time()); (st.get('stalled') or {}).pop(i, None)
             if d:                                            # the crash is over when every copy it took is back
                 d['models'] = [m for m in d.get('models') or [] if m not in ids]
+                for i in ids: (d.get('prev_keys') or {}).pop(i, None)
                 if not d['models']: del st['down'][base]
             for i in ids: st.setdefault('seen', {}).setdefault(i, {}).update(loaded=True, since=time.time(), at=time.time())
             st.get('missing', {}).pop(base, None)
@@ -490,28 +508,50 @@ def loaded(base, ids, ok, seconds, words=''):
                 d['why'] = 'last load failed: ' + str(words)[-120:]
 
 
-def load_ok(base):
+def load_ok(base, key=None):
     """A load of this family by the hub worked on this Mac: it can load it again (recycle.plan relies on it for a lone copy)."""
     with _state() as st:
         e = st.setdefault('loads', {}).setdefault(base, {})
-        e['ok'] = time.time()
+        now = time.time()
+        if e.get('refused') and e.get('key') and e['key'] != key:
+            e.setdefault('refused_keys', {}).setdefault(e['key'], dict(at=e['refused'], words=e.get('words'), cond=list(e.get('cond') or [])))
+        e['ok'] = now
+        if key:
+            e.setdefault('ok_keys', {})[key] = now
+            (e.get('refused_keys') or {}).pop(key, None)
+            if e.get('key') == key:
+                for k in ('refused', 'words', 'cond', 'key'): e.pop(k, None)
+        elif not e.get('key'):
+            for k in ('refused', 'words', 'cond', 'key'): e.pop(k, None)
 
 
-def load_refused(base, words, cond):
+def load_refused(base, words, cond, key=None):
     """LM Studio refused to load this family for the hub (its loading guardrail): the words for a person, and what it was
     refused under (cond: models.conditions(), the guardrail settings and the GPU's limit), so the keeper does not try
     again until one of them changes."""
     with _state() as st:
         e = st.setdefault('loads', {}).setdefault(base, {})
-        e.update(refused=time.time(), words=str(words)[:400], cond=list(cond))
+        now = time.time()
+        e.update(refused=now, words=str(words)[:400], cond=list(cond))
+        if key:
+            e['key'] = key
+            e.setdefault('refused_keys', {})[key] = dict(at=now, words=str(words)[:400], cond=list(cond))
+        else:
+            e.pop('key', None)
         _record(dict(event='load refused', family=base, words=str(words)[:200]))
 
 
-def load_blocked(base, cond):
+def load_blocked(base, cond, key=None):
     """Words when the hub's last load of this family was refused and nothing has changed since (cond, as load_refused
-    took it), else None: then a load would be refused again, so the keeper does not try."""
-    e = (_read().get('loads') or {}).get(base) or {}
+    took it; when `key` is given, only if that key or an unkeyed load was refused), else None: then a load would be
+    refused again, so the keeper does not try."""
+    e = (_read(fresh=True).get('loads') or {}).get(base) or {}
+    if key:
+        rk = (e.get('refused_keys') or {}).get(key)
+        if isinstance(rk, dict) and list(cond) == rk.get('cond') and ((e.get('ok_keys') or {}).get(key) or 0) <= (rk.get('at') or 0):
+            return rk.get('words') or 'load refused by LM Studio'
     if not e.get('refused') or (e.get('ok') or 0) > e['refused'] or list(cond) != e.get('cond'): return None
+    if key and e.get('key') and e['key'] != key: return None
     return e.get('words') or 'load refused by LM Studio'
 
 
@@ -521,12 +561,13 @@ def reload_proven(base):
     return bool(e.get('ok')) and (e.get('refused') or 0) < e['ok']
 
 
-def loaded_now(ids):
+def loaded_now(ids, key=None):
     """The hub loaded these copies this moment (a swap, a kept copy, a recycle, a stalled one's reload): their counts start
     again, and a stall is over."""
     with _state() as st:
         for i in ids:
-            st.setdefault('seen', {}).setdefault(i, {}).update(loaded=True, since=time.time(), at=time.time())
+            s = st.setdefault('seen', {}).setdefault(i, {})
+            s.update(loaded=True, since=time.time(), at=time.time(), **({'key': key} if key else {}))
             st.get('missing', {}).pop(i, None)
             (st.get('stalled') or {}).pop(i, None)
 
@@ -600,6 +641,7 @@ def swapped(to, wanted=()):
                 _record(dict(event='back', family=base, by='localmodels use'))
             else: _record(dict(event='cancelled', family=base, why=f'superseded by a swap to {to}'))
             del st['down'][base]
+        ((st.get('recycle') or {}).get('key_retry') or {}).pop(llmshare.family(to), None)
     return True
 
 

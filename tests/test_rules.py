@@ -674,10 +674,11 @@ def test_embedding(box):
 def test_recycle_resumed(box):
     print('a recycle cut between its unload and its load (the gateway stopped): resumed with the load, not another unload')
     from localmodels import llmshare as L, models
-    real = L.api_models, L.loaded, models.load, models.unload, models.ensure_server, L.settings
+    real = L.api_models, L.loaded, L.read_ok, models.load, models.unload, models.ensure_server, L.settings
     api, loads, unloads = {'ids': {B: 65536}}, [], []
     L.api_models = lambda timeout=3: dict(api['ids'])
     L.loaded = _sandbox.listing(lambda fresh=False, force=False: [row(i) for i in api['ids']])
+    L.read_ok = lambda: True
     L.settings = lambda: dict(families={B: dict(key=B, copies=2, context=65536, parallel=4)}, batch_at_once=8, headroom_gb=8)
     models.load = lambda key, ident, context, parallel: (loads.append(ident), api['ids'].update({ident: context}), (True, 'ok'))[2]
     models.unload = lambda ident: (unloads.append(ident), api['ids'].pop(B, None), (True, ''))[2]     # a missing copy's name takes the key's instance
@@ -688,7 +689,7 @@ def test_recycle_resumed(box):
         words = models._recycle(dict(copy=C2, family=B, why='test'), L.settings()['families'])
         t('its copy is not listed: it is loaded, and nothing is unloaded (by name, that would take its sibling)', unloads == [] and loads == [C2] and B in api['ids'], (unloads, loads, words))
     finally:
-        L.api_models, L.loaded, models.load, models.unload, models.ensure_server, L.settings = real
+        L.api_models, L.loaded, L.read_ok, models.load, models.unload, models.ensure_server, L.settings = real
 
 
 def test_key_drift(box):
@@ -854,6 +855,391 @@ def test_key_drift(box):
          crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off) = real
         L._ps['ok'] = ps_ok
         with crashes._state() as st: st['down'] = {}; st.get('recycle', {})['held'] = {}
+
+
+def test_crash_key_safety(box):
+    print('crash recovery, failed key changes, and cut recycles keep the family consistent under runs and failures')
+    from localmodels import llmshare as L, models
+    K2 = 'lmstudio-community/qwen3.6-35b-a3b-mlx'
+    K3 = 'lmstudio-community/qwen3.6-35b-a3b-v2'
+    real = (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
+            crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off)
+    fam = {B: dict(key=K2, copies=2, context=65536, parallel=4, recycle=dict(tokens=800000, soft=560000, before_batch=0.5))}
+    L.read_ok = lambda: True
+    L.settings = lambda: dict(families=fam, batch_at_once=8, headroom_gb=8)
+    L.SWAP_LOCK = os.path.join(box, 'crash-key-swap.lock'); crashes.MISS = 0.3
+    held = {B: B, C2: B}
+    listing_ok = {'v': True}
+    krow = lambda i: dict(row(i), key=held[i])
+    L.loaded = lambda fresh=False, force=False, sure=False: (([krow(i) for i in held] if listing_ok['v'] else []), listing_ok['v']) if sure else ([krow(i) for i in held] if listing_ok['v'] else [])
+    L.api_models = lambda timeout=3: {i: 65536 for i in held}
+    L.busy_slots = lambda: {}
+    using = {'why': []}
+    L.swap_blockers = lambda models_, note=True, project=None: list(using['why'])
+    disk = [dict(type='llm', modelKey=B, sizeBytes=int(35.2 * 2**30)),
+            dict(type='llm', modelKey=K2, sizeBytes=int(35.2 * 2**30)),
+            dict(type='llm', modelKey=K3, sizeBytes=int(35.2 * 2**30))]
+    models.downloaded = lambda: [dict(m) for m in disk]
+    recycle.guardrail_off = lambda: False
+    loads, unloads, fail_keys = [], [], {}
+
+    def fake_load(key, ident, context, parallel):
+        loads.append((ident, key))
+        if fail_keys.get(key):
+            err = fail_keys[key]
+            if callable(err): err = err(key, ident)
+            if err:
+                if models.refused(err): crashes.load_refused(L.family(ident), models.refused(err), models.conditions(), key=key)
+                return False, err
+        held[ident] = key
+        crashes.loaded_now([ident], key=key)
+        crashes.load_ok(L.family(ident), key=key)
+        return True, 'ok'
+
+    def fake_unload(ident):
+        unloads.append(ident); held.pop(ident, None); return True, f'{ident} unloaded'
+
+    models.load, models.unload = fake_load, fake_unload
+    models._lms, models.free_gb, models.ensure_server = (lambda *a, **k: (True, '')), (lambda: 100.0), (lambda *a, **k: True)
+    ps_ok, L._ps['ok'] = L._ps['ok'], True
+
+    def clear_state():
+        loads.clear(); unloads.clear(); fail_keys.clear(); listing_ok['v'] = True
+        if os.path.exists(llmshare.REQUESTS): os.remove(llmshare.REQUESTS)
+        recycle._counts.update(at=0.0, by={})
+        with crashes._state() as st:
+            st['down'], st['reloads'], st['stalled'], st['missing'], st['loads'] = {}, {}, {}, {}, {}
+            st['recycle'] = dict(job=None, last={}, fresh={}, retry_after=0, held={}, retry={})
+            st['seen'] = {i: dict(key=k, context=65536, parallel=4, size='37.75 GB', loaded=True, since=time.time() - 3 * 3600, at=time.time())
+                          for i, k in held.items()}
+
+    def mark_crashed(ids, prev=None):
+        prev = prev or {}
+        with crashes._state() as st:
+            for i in ids:
+                if i in prev: st.setdefault('seen', {}).setdefault(i, {})['key'] = prev[i]
+                st.setdefault('seen', {}).setdefault(i, {})['loaded'] = False
+            st['down'][B] = dict(crashed=time.time() - 10, models=list(ids), state='loading again', gone=True)
+
+    try:
+        # 1. Failed threshold recycle under a run hands C2 to crash recovery; recovery must keep K1, not switch to K2
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + B]
+        served(C2, 130)
+        attempts = {'n': 0}
+        fail_keys[B] = lambda k, i: (attempts.__setitem__('n', attempts['n'] + 1), 'transient load error' if attempts['n'] == 1 else '')[1]
+        models.keep()
+        t('failed threshold recycle under a run hands C2 to crash recovery after reloading K1',
+          unloads == [C2] and loads == [(C2, B)] and C2 not in held and B in (crashes._read(fresh=True).get('down') or {}),
+          (unloads, loads, held, crashes._read(fresh=True).get('down')))
+        with crashes._state() as st:
+            st['down'][B]['crashed'] = time.time() - 10
+            st['down'][B]['gone'] = True
+        loads.clear(); unloads.clear()
+        models.keep()
+        t('crash recovery under the same run reloads C2 under K1, keeping the family on one model',
+          loads == [(C2, B)] and held == {B: B, C2: B} and not crashes._read(fresh=True).get('down'),
+          (loads, held, crashes._read(fresh=True).get('down')))
+
+        # 2. Both replicas crash under a run (no sibling loaded): prev_keys keeps both on K1
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        held.clear(); mark_crashed([B, C2], {B: B, C2: B})
+        models.keep()
+        t('both replicas crashed under a run (no sibling loaded): both reload under K1 from prev_keys',
+          loads == [(B, B), (C2, B)] and held == {B: B, C2: B}, (loads, held))
+
+        # 3. Unused and K2 fits: crash recovery may load C2 under K2
+        using['why'] = []
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        held.pop(C2); mark_crashed([C2], {C2: B})
+        models.keep()
+        t('unused family where K2 fits: crash recovery loads C2 under K2',
+          loads == [(C2, K2)] and held == {B: B, C2: K2} and not crashes._read(fresh=True).get('down'),
+          (loads, held, crashes._read(fresh=True).get('down')))
+
+        # 4. Unused, K2 fails in crash recovery -> fallback to K1 + key_retry prevents unload loop
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        held.pop(C2); mark_crashed([C2], {C2: B})
+        fail_keys[K2] = 'load refused by LM Studio\'s model-loading guardrail (insufficient system resources)'
+        models.keep()
+        t('failed K2 load in crash recovery falls back to K1 and clears down',
+          loads == [(C2, K2), (C2, B)] and held == {B: B, C2: B} and not crashes._read(fresh=True).get('down'),
+          (loads, held, crashes._read(fresh=True).get('down')))
+        loads.clear(); unloads.clear()
+        models.keep()
+        hb = recycle.held_back().get(B) or ''
+        t('after K2 crash-recovery fallback, subsequent passes do not unload healthy K1 replicas to retry K2',
+          not unloads and not loads and K2 in hb and 'retry' in hb, (unloads, loads, hb))
+
+        # 5. Failed key-change recycle in _reload falls back to K1 and backs off instead of looping to left down
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        fail_keys[K2] = 'broken weights'
+        models.keep()
+        t('failed key-change recycle immediately reloads K1 and leaves neither replica down',
+          unloads == [B] and loads == [(B, K2), (B, B)] and held == {B: B, C2: B}
+          and not crashes._read(fresh=True).get('down'), (unloads, loads, held, crashes._read(fresh=True).get('down')))
+        loads.clear(); unloads.clear()
+        for _ in range(4): models.keep()
+        hb = recycle.held_back().get(B) or ''
+        t('repeated passes after a failed key-change recycle do not loop unloads or leave the family down',
+          not unloads and not loads and not crashes._read(fresh=True).get('down') and K2 in hb,
+          (unloads, loads, crashes._read(fresh=True).get('down'), hb))
+        # Direct recycle.done(ok=False) on a change job also backs off and preserves prev_keys
+        clear_state()
+        with crashes._state() as st:
+            st['recycle']['job'] = dict(copy=B, family=B, state='reloading', since=time.time() - 5, why='key change', counts={}, change=True, key=K2, prev_key=B)
+        recycle.done(B, False, 1.0, 'load failed')
+        st = crashes._read(fresh=True)
+        t('recycle.done(ok=False) on a key-change job records prev_keys and defers K2',
+          (st.get('down', {}).get(B, {}).get('prev_keys') or {}).get(B) == B and bool(recycle.key_deferred(B, K2)),
+          (st.get('down'), st.get('recycle', {}).get('key_retry')))
+        # Changing models.json to a working key K3 clears the backoff immediately
+        clear_state()
+        fail_keys[K2] = 'broken weights'
+        models.keep()
+        loads.clear(); unloads.clear()
+        fam[B]['key'] = K3
+        models.keep()
+        t('changing models.json to another key clears the failed-key backoff immediately',
+          unloads == [B] and loads == [(B, K3)] and held.get(B) == K3, (unloads, loads, held))
+        fam[B]['key'] = K2
+
+        # 6. recycle: False family with a loaded sibling on K1 must not split on crash recovery or stall reload
+        fam[B]['recycle'] = False
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        held.pop(C2); mark_crashed([C2], {C2: B})
+        models.keep()
+        t('recycle: false with a sibling on K1 reloads crashed C2 under K1 instead of splitting the family',
+          loads == [(C2, B)] and held == {B: B, C2: B}, (loads, held))
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        crashes.stall(C2, 'no engine output')
+        models.keep()
+        t('recycle: false with a sibling on K1 reloads stalled C2 under K1 instead of splitting the family',
+          unloads == [C2] and loads == [(C2, B)] and held == {B: B, C2: B}, (unloads, loads, held))
+        fam[B]['recycle'] = dict(tokens=800000, soft=560000, before_batch=0.5)
+
+        # 7. Prior key deleted from disk while run holds lease: defer cleanly via crashes.waiting (0 fails)
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + B]
+        held.pop(C2); mark_crashed([C2], {C2: B})
+        saved_b = disk.pop(0)
+        models.keep()
+        d = (crashes._read(fresh=True).get('down') or {}).get(B) or {}
+        t('missing prior key under a run defers via waiting without burning a crash-recovery strike',
+          not loads and d.get('state') == 'waiting for room' and not d.get('fails') and not d.get('next_try'),
+          (loads, d))
+        using['why'] = []
+        models.keep()
+        t('once the run finishes, crash recovery loads C2 under K2 immediately',
+          loads == [(C2, K2)] and held == {B: B, C2: K2} and not crashes._read(fresh=True).get('down'),
+          (loads, held, crashes._read(fresh=True).get('down')))
+        disk.insert(0, saved_b)
+
+        # 8. Unreadable lms ps (whole=False) inside _again defers cleanly without loading blind
+        held.clear(); held.update({B: B}); clear_state()
+        mark_crashed([C2], {C2: B})
+        job = dict(base=B, ids=[C2], key=K2, context=65536, parallel=4, size='37.75 GB', prev_keys={C2: B})
+        listing_ok['v'] = False
+        models._again(job, 8)
+        d = (crashes._read(fresh=True).get('down') or {}).get(B) or {}
+        t('unreadable listing inside _again defers via waiting without loading',
+          not loads and d.get('state') == 'waiting for room' and not d.get('fails'), (loads, d))
+        listing_ok['v'] = True
+
+        # 9. Resumed cut recycle of lone replica under a run keeps prev_key and checks room_for
+        held.clear(); clear_state()
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + B]
+        job = dict(copy=B, family=B, state='reloading', since=time.time() - 30, why='key change', counts={}, change=True, key=K2, prev_key=B)
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        models._recycle(job, fam)
+        t('resumed cut key-change recycle of a lone replica under a run reloads prev_key, not K2',
+          loads == [(B, B)] and held == {B: B}, (loads, held))
+        held.clear(); clear_state()
+        models.free_gb = lambda: 10.0
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        models._recycle(job, fam)
+        d = (crashes._read(fresh=True).get('down') or {}).get(B) or {}
+        t('resumed cut recycle fallback checks room_for and hands off to crash recovery without key_retry when busy',
+          not loads and d.get('models') == [B] and (d.get('prev_keys') or {}).get(B) == B and not recycle.key_deferred(B, K2),
+          (loads, d, recycle.key_deferred(B, K2)))
+        models.free_gb = lambda: 100.0
+        using['why'] = []
+
+        # 10. Family naming no key reloads crashed copy under its prev_key
+        fam[B].pop('key')
+        held.clear(); held.update({B: K2, C2: K2}); clear_state()
+        held.pop(C2); mark_crashed([C2], {C2: K2})
+        models.keep()
+        t('a family naming no key reloads a crashed replica under the key it had, not the family id',
+          loads == [(C2, K2)] and held == {B: K2, C2: K2}, (loads, held))
+        fam[B]['key'] = K2
+
+        # 11. Transient verification listing failure after a good load does not unload the healthy instance
+        held.clear(); held.update({B: B}); clear_state()
+        mark_crashed([C2], {C2: B})
+        models.load = real[4]
+        models._lms = lambda *a, **k: (held.__setitem__(a[3], a[1]) if a[:1] == ('load',) else None, (True, 'ok'))[1]
+        calls_l = {'n': 0}
+        def flaky_loaded(fresh=False, force=False, sure=False):
+            calls_l['n'] += 1
+            rows_ = [krow(i) for i in held]
+            if not sure: return rows_
+            # 1st call: _again start (whole); 2nd call: inside models.load (not whole); 3rd call: _again recheck (whole)
+            return ([], False) if calls_l['n'] == 2 else (rows_, True)
+        orig_loaded = L.loaded
+        L.loaded = flaky_loaded
+        models._again(dict(base=B, ids=[C2], key=K2, context=65536, parallel=4, size='37.75 GB', prev_keys={C2: B}), 8)
+        t('transient whole=False inside load() never unloads the healthy K2 instance or falls back on top of it',
+          held.get(C2) == K2 and not unloads, (held, unloads))
+        L.loaded, models.load, models._lms = orig_loaded, fake_load, (lambda *a, **k: (True, ''))
+
+        # 12. Deliberately unloaded replica's stale seen key does not split a family recovering under a run
+        held.clear(); held.update({B: B, C2: K2}); clear_state()
+        held.pop(C2); crashes.unloaded_now([C2])
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + B]
+        held.pop(B); mark_crashed([B], {B: B})
+        models.keep()
+        t('deliberately unloaded replica does not load stale K2 under a run when its K1 sibling crashes',
+          loads == [(B, B), (C2, B)] and held == {B: B, C2: B}, (loads, held))
+        using['why'] = []
+
+        # 13. Resumed recycle does not install an obsolete key removed from models.json
+        held.clear(); held.update({B: B}); clear_state()
+        fam[B]['key'] = B; fam[B]['recycle'] = False
+        job = dict(copy=C2, family=B, state='reloading', since=time.time() - 30, why='key change', counts={}, change=True, key=K2, prev_key=B)
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        models._recycle(job, fam)
+        t('resumed recycle follows current family settings instead of installing an obsolete target key',
+          loads == [(C2, B)] and held == {B: B, C2: B}, (loads, held))
+        fam[B]['key'] = K2; fam[B]['recycle'] = dict(tokens=800000, soft=560000, before_batch=0.5)
+
+        # 14. Resumed recycle where surviving sibling already serves K2 loads C2 as K2 even under a run
+        held.clear(); held.update({B: K2}); clear_state()
+        using['why'] = ['a batch in the proj project (since 12:00) is using ' + B]
+        job = dict(copy=C2, family=B, state='reloading', since=time.time() - 30, why='key change', counts={}, change=True, key=K2, prev_key=B)
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        models._recycle(job, fam)
+        t('resumed recycle loads C2 under K2 when surviving sibling already serves K2 under a run',
+          loads == [(C2, K2)] and held == {B: K2, C2: K2}, (loads, held))
+        # Interrupted ordinary recycle (key=prev_key=B) also follows surviving sibling on K2
+        held.clear(); held.update({B: K2}); clear_state()
+        job = dict(copy=C2, family=B, state='reloading', since=time.time() - 30, why='token threshold', counts={}, key=B, prev_key=B)
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        models._recycle(job, fam)
+        t('interrupted ordinary recycle follows surviving sibling already serving K2 instead of reintroducing K1',
+          loads == [(C2, K2)] and held == {B: K2, C2: K2}, (loads, held))
+        using['why'] = []
+
+        # 15. Resumed recycle reloading prior key during key_retry does not erase K2's retry pause,
+        # and failing a new target K3 records key_retry against K3, not obsolete job['key'] K2
+        held.clear(); held.update({B: B}); clear_state()
+        job = dict(copy=C2, family=B, state='reloading', since=time.time() - 30, why='key change', counts={}, change=True, key=K2, prev_key=B)
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        recycle.defer_key_change(B, K2, 'broken weights')
+        models._recycle(job, fam)
+        t('resumed recycle fallback loading prior key preserves K2 key_retry pause',
+          loads == [(C2, B)] and held == {B: B, C2: B} and bool(recycle.key_deferred(B, K2)),
+          (loads, held, recycle.key_deferred(B, K2)))
+        held.clear(); held.update({B: B}); clear_state()
+        fam[B]['key'] = K3; fail_keys[K3] = 'broken weights'
+        saved_b = disk.pop(0)
+        with crashes._state() as st: st['recycle']['job'] = dict(job)
+        models._recycle(job, fam)
+        t('failed resumed recycle targeting updated K3 keeps K3 deferred, not obsolete K2',
+          bool(recycle.key_deferred(B, K3)) and recycle.key_deferred(B, K2) is None,
+          (recycle.key_deferred(B, K3), recycle.key_deferred(B, K2)))
+        disk.insert(0, saved_b); fam[B]['key'] = K2
+
+        # 16. Guardrail refusal for K2 survives successful fallback load of K1 until conditions change
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        cond = models.conditions()
+        fail_keys[K2] = 'load refused by LM Studio\'s model-loading guardrail (insufficient system resources)'
+        models.keep()
+        with crashes._state() as st:
+            st['recycle']['key_retry'][B]['until'] = time.time() - 10
+        loads.clear(); unloads.clear()
+        models.keep()
+        t('guardrail refusal for K2 remains blocked after K1 fallback and key_retry expiry under unchanged conditions',
+          not unloads and not loads and bool(crashes.load_blocked(B, cond, key=K2)) and crashes.load_blocked(B, cond, key=B) is None
+          and crashes.reload_proven(B), (unloads, loads, crashes.load_blocked(B, cond, key=K2), crashes.reload_proven(B)))
+        crashes.load_ok(B)
+        t('unkeyed load_ok(B) does not erase a keyed guardrail refusal for K2',
+          bool(crashes.load_blocked(B, cond, key=K2)), crashes.load_blocked(B, cond, key=K2))
+        with crashes._state() as st:
+            st['loads'][B] = dict(refused=time.time() - 10, key=K2, words='guardrail refusal', cond=list(cond))
+        crashes.load_ok(B, key=B)
+        t('legacy keyed refusal without refused_keys survives load_ok for another key',
+          bool(crashes.load_blocked(B, cond, key=K2)), crashes.load_blocked(B, cond, key=K2))
+
+        # 17. Down lone instance (or all replicas crashed) is not blocked by lone-instance guardrail rule
+        fam[B]['copies'] = 1
+        held.clear(); clear_state()
+        mark_crashed([B], {B: B})
+        models.keep()
+        t('crashed lone instance with guardrail on still tries newly configured K2 (no working copy to protect)',
+          loads == [(B, K2)] and held == {B: K2} and not crashes._read(fresh=True).get('down'),
+          (loads, held, crashes._read(fresh=True).get('down')))
+        held.clear(); clear_state()
+        mark_crashed([B], {B: B})
+        saved_b = disk.pop(0)
+        models.keep()
+        t('crashed lone instance with prior key deleted from disk loads newly configured K2',
+          loads == [(B, K2)] and held == {B: K2}, (loads, held))
+        disk.insert(0, saved_b)
+        fam[B]['copies'] = 2
+
+        # 18. Crash log observation prefers fresher have[i]['key'] over stale seen[i]['key'],
+        # but never lets an older listing overwrite a newer loaded_now observation
+        held.clear(); held.update({B: B, C2: B}); clear_state()
+        log_path = os.path.join(crashes.LOGS, '2026-11', '2026-11-08.1.log')
+        open(log_path, 'w').write('')
+        t_crash = time.time()
+        with crashes._state() as st:
+            st['log'] = dict(file=log_path, pos=0, at=t_crash - 60)
+            st['logctx'] = {}
+            st['last'] = {}
+            st['seen'][C2]['at'] = t_crash - 60
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t_crash))
+        open(log_path, 'a').write(f'[{stamp}][ERROR][{C2}] Error: Channel Error\n- Caused By: Error: The model has crashed.\n')
+        crashes.watch([krow(B), dict(row(C2), key=K2)], listed_at=t_crash - 1, now=t_crash)
+        jobs = crashes.watch([krow(B)], listed_at=t_crash + 10, now=t_crash + 10)
+        t('crash recorded while C2 was listed with fresher K2 preserves K2 in prev_keys, not stale K1',
+          jobs and (jobs[0].get('prev_keys') or {}).get(C2) == K2, jobs)
+        clear_state()
+        t0 = time.time()
+        open(log_path, 'w').write('')
+        with crashes._state() as st:
+            st['log'] = dict(file=log_path, pos=0, at=t0)
+            st['logctx'] = {}
+            st['last'] = {}
+        crashes.loaded_now([C2], key=K2)
+        t_now = time.time() + 1
+        stamp2 = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t_now))
+        open(log_path, 'a').write(f'[{stamp2}][ERROR][{C2}] Error: Channel Error\n- Caused By: Error: The model has crashed.\n')
+        crashes.watch([krow(B), dict(row(C2), key=B)], listed_at=t0 - 5, now=t_now)
+        jobs = crashes.watch([krow(B)], listed_at=t_now + 10, now=t_now + 10)
+        t('older listing predating loaded_now does not overwrite newer prev_keys K2 with stale K1',
+          jobs and (jobs[0].get('prev_keys') or {}).get(C2) == K2, jobs)
+        os.remove(log_path)
+
+        # 19. Same-key crash reload only borrows a sibling's size when the sibling runs the same key
+        held.clear(); held.update({B: B}); clear_state()
+        models.free_gb = lambda: 25.0
+        orig_loaded = L.loaded
+        L.loaded = lambda fresh=False, force=False, sure=False: (([dict(row(B), key=B, size='10 GB')], True) if sure else [dict(row(B), key=B, size='10 GB')])
+        mark_crashed([C2], {C2: K2})
+        models._again(dict(base=B, ids=[C2], key=K2, context=65536, parallel=4, size='60 GB', prev_keys={C2: K2}), 8)
+        t('crash reload of 60 GB K2 does not borrow 10 GB size from a K1 sibling',
+          not loads and (crashes._read(fresh=True).get('down') or {}).get(B, {}).get('state') == 'waiting for room',
+          (loads, crashes._read(fresh=True).get('down')))
+        L.loaded, models.free_gb = orig_loaded, (lambda: 100.0)
+    finally:
+        (L.loaded, L.api_models, L.busy_slots, L.settings, models.load, models.unload, models._lms, models.free_gb, models.ensure_server,
+         crashes.MISS, L.SWAP_LOCK, L.read_ok, L.swap_blockers, models.downloaded, recycle.guardrail_off) = real
+        L._ps['ok'] = ps_ok
+        with crashes._state() as st:
+            st['down'] = {}
+            st.get('recycle', {}).update(job=None, held={}, retry={}, key_retry={})
 
 
 def test_swap_away(box):
@@ -2917,6 +3303,7 @@ def main():
         test_embedding(box)
         test_recycle_resumed(box)
         test_key_drift(box)
+        test_crash_key_safety(box)
         test_prune(box)
         test_settings(box)
         test_write_problem(box)
