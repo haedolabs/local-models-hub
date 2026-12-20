@@ -620,7 +620,7 @@ def main():
           'and so is work screenshot mode hides',
           "const busy = u => u.answering || u.waiting || u.held || u.blocked || u.direct, n = rest.filter(busy).length;" in page
           and "'No run is going on.'" in page and 'with no named run (X-Run): Sessions and clients, below.`' in page
-          and "S.presenting && (S.users || []).some(u => unlisted(u.project) && busy(u)) ? 'No run of the projects screenshot mode shows.'" in page)
+          and "S.presenting && [...(S.users || []).filter(u => busy(u) || u.batch), ...(S.declared || [])].some(x => unlisted(x.project)) ? 'No run of the projects screenshot mode shows.'" in page)
         t("the heavy-run queue (the snapshot's heavy, heavy.queue) is drawn in the Runs panel: the run holding the turn with its project, start, "
           "time so far and estimate (or over it, or no earlier run), then each waiter in order with how long it has waited and when its turn comes; "
           "nothing when the queue is empty",

@@ -33,6 +33,7 @@ WINDOW, UNITS, FEW = 15 * 60, 20, 3
 STEP = re.compile(r'^(.*\S)\s+(\d+)\s+of\s+(\d+)\s*$')
 PLANS = os.path.join(llmshare.SHARED, 'runs')   # one plan per project and run (POST /hub/runs)
 KEEP = 2 * 86400     # a plan not updated for this long is no longer read; its run's requests renew it before then (from_headers)
+RENEW = 3600         # a plan not updated for this long is renewed by its run's next request
 MAX_PHASES = 100
 
 
@@ -61,7 +62,7 @@ def from_headers(h, project=None):
             plan = current(project, name)
             if not plan or plan.get('ended'):
                 plan = declare(project, name)
-        if plan and KEEP / 2 < time.time() - (plan.get('updated') or 0) <= KEEP:      # one already dropped stays dropped: its phases and
+        if plan and RENEW < time.time() - (plan.get('updated') or 0) <= KEEP:      # one already dropped stays dropped: its phases and
             plan = declare(project, name, run_id=plan['run_id'])                     # their counts are an earlier run's
     if not name: return {}
     out = dict(run=name)
@@ -737,6 +738,15 @@ def stats(rows, inflight, project, run, started, now=None, window=3600, run_id=N
                 where=dict(where))
 
 
+def _carried_id(key, started, rows, inflight):
+    """The ID a run with no plan in use here goes by: the one its requests in flight carry, else its latest request's, since
+    it started. None when those in flight carry several: their counts are then no single run's."""
+    mine = lambda rs: [r for r in rs if (r.get('project') or '?', r.get('run')) == key and _request_start(r) >= started]
+    live = mine(inflight)
+    ids = {r.get('run_id') for r in live or sorted(mine(rows), key=_request_start)[-1:]}
+    return ids.pop() if len(ids) == 1 else None
+
+
 def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
     """{(project, name): {name, project, kind ('run' or 'phase'), phase, done, total, pct, left, basis, started}} for each
     run going on now, with finish (now plus left, a time) and scope: kind "run" (the program said it with X-Run) covers the
@@ -791,12 +801,9 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
         if not live and (now - last > ACTIVE or (plan and plan.get('ended'))): continue
         if evs or (plan and plan['phases']) or key not in out:
             out[key] = phased(key[0], key[1], plan, evs, now, costs)
-    said = {}                                                 # a run with no plan in use here goes by the ID its latest request carries
-    for r in sorted((r for r in [*rows, *inflight] if r.get('run') and r.get('run_id')), key=_request_start):
-        said[r.get('project') or '?', r['run']] = r['run_id']
     for key, g in out.items():
         if g['kind'] != 'run': continue
-        rid = declared[key].get('run_id') if key in declared else said.get(key)
+        rid = declared[key].get('run_id') if key in declared else _carried_id(key, g.get('started') or 0, rows, inflight)
         if rid: g['run_id'] = rid
     return out
 

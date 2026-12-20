@@ -2774,6 +2774,22 @@ def test_run_plans(box):
         kept = next((p for p in runs.plans(t0 + 0.5 * runs.KEEP) if p['run'] == 'days long'), {})
         t(f'a run still sending requests by {how} keeps its plan past the age at which unused ones are dropped',
           got['run_id'] == rid == kept.get('run_id') and [x['name'] for x in kept.get('phases') or []] == ['one', 'two'], kept)
+    rid = runs.declare('proj', 'idle a day', [dict(name='one', items=3)], now=t0 - 23 * 3600)['run_id']
+    runs.from_headers({'X-Run-ID': rid}, 'proj')
+    t("a plan lasts from its run's last request, not from its declaration: idle for a day after one, it is still read",
+      rid in [p['run_id'] for p in runs.plans(t0 + 26 * 3600)])
+    rid = runs.declare('proj', 'over', now=t0 - 0.75 * runs.KEEP)['run_id']
+    runs.declare('proj', 'over', end=True, now=t0 - 0.75 * runs.KEEP + 1)
+    try: got = runs.from_headers({'X-Run-ID': rid}, 'proj')
+    except runs.InactiveRun as e: got = str(e)
+    t('a late request under the ID of a run that ended is refused; its plan stays ended', got == 'run has ended' and runs.resolve(rid)['ended'], got)
+    ask = lambda since, done, **kw: dict(project='proj', run='scan', since=since, kind='batch', run_total=40, run_done=done, **kw)
+    two = runs.progress([], [ask(t0 - 10, 5, run_id='aa' * 16, state='answering'), ask(t0 - 5, 6, run_id='bb' * 16, state='answering')], now=t0, plans=[], costs={})
+    t('two runs of one name at work with no plan here: their shared progress is given to neither', not two['proj', 'scan'].get('run_id'), two)
+    later = runs.progress([ask(t0 - 3604, 39, at=t0 - 3600, seconds=4, status=200, run_id='aa' * 16)], [ask(t0 - 5, 1, state='answering')], now=t0, plans=[], costs={})
+    t("a new run whose requests carry no ID does not take an earlier run's", not later['proj', 'scan'].get('run_id'), later)
+    again = runs.progress([ask(t0 - 60, 39, at=t0 - 50, seconds=10, status=200, run_id='aa' * 16)], [ask(t0 - 5, 1, state='answering', run_id='bb' * 16)], now=t0, plans=[], costs={})
+    t('a run started again right after one of its name: the ID of the requests at work now', again['proj', 'scan'].get('run_id') == 'bb' * 16, again)
     open(os.path.join(runs.PLANS, 'junk.json'), 'w').write('[1, 2]')
     try: n, err = len(runs.plans(now=now)), None
     except Exception as e: n, err = 0, e

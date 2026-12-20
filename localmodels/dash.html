@@ -1451,7 +1451,7 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   if (!out.length) {
     const busy = u => u.answering || u.waiting || u.held || u.blocked || u.direct, n = rest.filter(busy).length;
     out.push(el('div', {class: 'empty'}, n ? `${n} program${n === 1 ? '' : 's'} at work with no named run (X-Run): Sessions and clients, below.`
-      : S.presenting && (S.users || []).some(u => unlisted(u.project) && busy(u)) ? 'No run of the projects screenshot mode shows.' : 'No run is going on.'));
+      : S.presenting && [...(S.users || []).filter(u => busy(u) || u.batch), ...(S.declared || [])].some(x => unlisted(x.project)) ? 'No run of the projects screenshot mode shows.' : 'No run is going on.'));
   }
   keepButtons(box, () => box.replaceChildren(...out));
   $('runs-head').classList.toggle('bare', !runs.length);
