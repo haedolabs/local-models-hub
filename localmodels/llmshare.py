@@ -1301,19 +1301,21 @@ def model_busy(row):
 
 # ---------------------------------------------------------------- rule 3: no swap under someone else's run
 def _lease_users(fams):
-    """The programs with a live lease on these families, oldest first: [(lease, its models among them, whether a pause holds
-    it, its requests still finishing)] (runs.lease_held). Never this process's own lease."""
+    """The programs with live leases on these families, oldest first: [(a lease of it, the models its leases hold, those only
+    a paused run holds, its paused runs' requests still finishing)] (runs.lease_held). Never this process's own lease. The
+    requests are read before the leases, and one that ends refreshes its lease before its mark goes (gateway.generate), so
+    it is in one or the other."""
     from . import runs
-    held, out, seen = sorted(leases(), key=lambda d: d.get('since', 0)), [], set()
     marks = inflight() if runs.pauses() or runs.session_pauses() else None
-    for d in held:
-        hit = sorted({m for m in d.get('models') or [] if family(m) in fams})
+    every, out = sorted(leases(), key=lambda d: d.get('since', 0)), {}
+    for d in every:
+        hit = {m for m in d.get('models') or [] if family(m) in fams}
         if (d.get('pid') == os.getpid() and d.get('via') != 'hub') or not hit: continue
-        key = (d.get('project'), d.get('pid'), d.get('from'))
-        if key in seen: continue
-        seen.add(key)
-        out.append((d, hit, *(runs.lease_held(d, held, marks, fams) if marks is not None else (False, 0))))
-    return out
+        held, finishing = runs.lease_held(d, every, marks, {family(m) for m in hit}) if marks is not None else (False, 0)
+        u = out.setdefault((d.get('project'), d.get('pid'), d.get('from')), dict(lease=d, using=set(), paused=set(), finishing=0))
+        u['paused' if held else 'using'] |= hit
+        u['finishing'] = max(u['finishing'], finishing)
+    return [(u['lease'], sorted(u['using']), sorted(u['paused']), u['finishing']) for u in out.values()]
 
 
 def _lease_words(d, name):
@@ -1326,11 +1328,11 @@ def paused_words(models, project=None):
     """For a swap that unloads these models: the paused runs that use them, and what they need before they resume; '' when
     there are none. project: as swap_blockers's."""
     fams = {family(m) for m in models or []}
-    users = [(d, hit) for d, hit, held, _ in _lease_users(fams) if held]
+    users = [(d, hit) for d, _, hit, _ in _lease_users(fams) if hit]
     if not users: return ''
     from . import peers
     need = sorted({family(m) for _, hit in users for m in hit})
-    there = sorted({p['name'] for p in peers.view() for f in need if ((p.get('families') or {}).get(f) or {}).get('match')})
+    there = sorted(p['name'] for p in peers.view() if all(((p.get('families') or {}).get(f) or {}).get('match') for f in need))
     who = ', '.join(dict.fromkeys(_lease_words(d, project or str) for d, _ in users))
     return (f"paused: {who} uses {', '.join(need)}, so resume it after {', '.join(need)} is loaded again"
             + (f" (resumed before that, only {', '.join(there)} answers it)" if there else ''))
@@ -1347,8 +1349,8 @@ def swap_blockers(models, note=True, project=None):
     rows, ok = loaded(fresh=True, force=True, sure=True)
     if not ok:
         return ["lms ps failed, so the loaded models are unknown; retry shortly"]
-    for d, hit, held, finishing in _lease_users(fams):
-        if held: continue
+    for d, hit, _, finishing in _lease_users(fams):
+        if not hit: continue
         since = time.strftime('%H:%M', time.localtime(float(d.get('since') or 0)))
         doing = f"is paused, with {finishing} request{'s' if finishing != 1 else ''} still finishing on" if finishing else 'is using'
         why.append(f"{_lease_words(d, name)} (since {since}) {doing} {', '.join(hit)}")

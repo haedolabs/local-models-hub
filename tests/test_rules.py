@@ -415,7 +415,7 @@ def test_paused_swap(box):
         L._write(os.path.join(L.INFLIGHT, f'{os.getpid()}-{n}.json'), dict(dict(hub_pid=os.getpid(), pid=pid, project='survey', model=B, kind='batch', run='r1',
                                                                               state='paused', since=now, t0=now), **k))
 
-    def seen(run, at=None, **k): return dict(dict(run=run, run_id=None, sessions=[], at=at or time.time()), **k)
+    def seen(run, at=None, **k): return dict(dict(model=B, run=run, run_id=None, sessions=[], at=at or time.time()), **k)
     blockers = lambda: L.swap_blockers([B], note=False)
     slots = {}
     try:
@@ -464,6 +464,37 @@ def test_paused_swap(box):
             with patch.object(peers, 'view', return_value=[dict(name='peer-a', families={B: dict(match=True)})]):
                 t('...and which peer answers it meanwhile', L.paused_words([B]).endswith(f'(resumed before that, only peer-a answers it)'), L.paused_words([B]))
             t('nothing paused on another model: no words', L.paused_words(['other/model']) == '', L.paused_words(['other/model']))
+            other_ = 'other/model'
+            with patch.object(peers, 'view', return_value=[dict(name='peer-a', families={B: dict(match=True)})]):
+                lease('more', since=now + 1, via='hub', hub_pid=os.getpid(), models=[other_], lately=[seen('r1', model=other_)])
+                words = L.paused_words([B, other_])
+                t('two models of one paused program: both are named, whichever lease holds each, and no peer that has only one of them',
+                  f'uses {other_}, {B},' in words and 'peer-a' not in words, words)
+                os.remove(os.path.join(L.LEASES, 'more.json'))
+            for f in os.listdir(L.INFLIGHT): os.remove(os.path.join(L.INFLIGHT, f))
+            lease('hub', via='hub', hub_pid=os.getpid(), models=[other_], lately=[seen('r1', model=other_)])
+            t("a paused run on another model does not release the program's own lease on this one", bool(blockers()), blockers())
+            t('...nor when both models would go', 'survey' in ' '.join(L.swap_blockers([B, other_], note=False)), L.swap_blockers([B, other_], note=False))
+            lease('hub', via='hub', hub_pid=os.getpid(), models=[B, other_], lately=[seen('r1'), seen('r2', model=other_)])
+            t('...and a run that is not paused on another model does not hold this one', blockers() == [], blockers())
+            lease('hub', project='atlas', pid=os.getppid(), client=0, via='hub', hub_pid=os.getpid(), lately=[]); mark(1, pid=0)
+            t("a paused request of a client the gateway cannot name says nothing of a named program's lease",
+              any('survey' in w for w in blockers()), blockers())
+            os.remove(os.path.join(L.LEASES, 'own.json')); lease('hub', pid=os.getppid(), client=0, via='hub', hub_pid=os.getpid(), lately=[])
+            t("...and stands for its own hub lease, held under the gateway's pid", blockers() == [], blockers())
+
+            # A request that ends between the two reads: its mark was there at the first, or its lease names it at the second.
+            lease('own'); lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1')]); mark(1); mark(2, run='r2', state='answering', copy=f'{B} on peer-a')
+            real_marks, real_leases = L.inflight, L.leases
+            def ends():
+                lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1'), seen('r2')])
+                try: os.remove(os.path.join(L.INFLIGHT, f'{os.getpid()}-2.json'))
+                except FileNotFoundError: pass
+            def then_ends(read):
+                got = read(); ends(); return got
+            with patch.object(L, 'inflight', lambda: then_ends(real_marks)), patch.object(L, 'leases', lambda: then_ends(real_leases)):
+                t('a request of a run not paused that ends as the swap is checked still holds it', bool(blockers()), blockers())
+            lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1')]); mark(1)
             t('switched off: the unload waits for requests answering, never for those a pause holds', maint.in_flight() == []
               and len(maint.in_flight([dict(state='paused'), dict(state='answering'), dict(state='queued')])) == 2, maint.in_flight())
 

@@ -165,8 +165,8 @@ def log(rec):
 
 
 def _lease_run(rec, run):
-    """Keep in a hub lease (its `lately`) the run a request names ({run, run_id, sessions}), beside those of its last STALE
-    seconds, so a swap can tell a paused run's lease from another's (runs.lease_held)."""
+    """Keep in a hub lease (its `lately`) the model and run a request names ({model, run, run_id, sessions}), beside those of
+    its last STALE seconds, so a swap can tell a paused run's lease from another's (runs.lease_held)."""
     now = time.time()
     rec['lately'] = [r for r in rec.get('lately') or [] if now - r['at'] <= llmshare.STALE and any(r[k] != run[k] for k in run)] + [dict(run, at=now)]
 
@@ -180,10 +180,10 @@ def begin_lease(pid, project, kind, model, who, front=None, run=None, sessions=(
         holder = holder_pid(pid)
         path = llmshare.hub_lease_path(project, holder, front)
         e = _live.setdefault(path, dict(n=0, path=path, rec=dict(v=llmshare.VERSION, project=project, pid=holder, models=[], kind=kind, hub_pid=os.getpid(),
-                                                       since=time.time(), via='hub', app=who.get('app'), **({'from': front} if front else {}))))
+                                                       since=time.time(), via='hub', client=pid, app=who.get('app'), **({'from': front} if front else {}))))
         e['n'] += 1
         rec = e['rec']
-        run = dict(run=(run or {}).get('run'), run_id=(run or {}).get('run_id'), sessions=list(sessions))
+        run = dict(model=model, run=(run or {}).get('run'), run_id=(run or {}).get('run_id'), sessions=list(sessions))
         _lease_run(rec, run)
         if model and model not in rec['models']: rec['models'].append(model)
         for k in ('session', 'host_session', 'harness'):
@@ -1358,8 +1358,8 @@ class Door(http.server.BaseHTTPRequestHandler):
             code, _ = self._send(503, dict(error=str(e) + ('; the client X-Timeout budget expired' if until else '')),
                                  retry_after=60, admission='capacity' if capacity else None)
         finally:
+            if lease: end_lease(lease)                     # before its mark goes: a swap's check reads the marks, then the leases
             if mark: mark_done(mark)
-            if lease: end_lease(lease)
             if code >= 400 and code != 499 and note not in ('maintenance', runs.PAUSED) and not peers.split(chosen)[1]: crashes.nudge()   # maybe the model crashed: the keeper looks at once
             p, c = _usage(usage)
             cpu = routing.since(cpu0)

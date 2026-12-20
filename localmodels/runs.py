@@ -375,20 +375,25 @@ def resume_session(session):
 
 
 def lease_held(lease, leases, marks, fams):
-    """Whether a pause holds everything a lease stands for, so that its models are not in use, and how many of its requests
-    are still finishing here: -> (held, finishing). What it stands for: its program's requests now on these families
-    (marks: llmshare.inflight()) and the runs its hub leases (among leases) name in their last STALE seconds. With neither,
-    only a pause of its whole project holds it, since nothing ties the lease to a run."""
-    project, pid, front = lease.get('project'), lease.get('pid'), lease.get('from')
-    mine = [m for m in marks if m.get('project') == project and m.get('from') == front and m.get('pid') in (pid, 0, None)
-            and llmshare.family(m.get('model') or '') in fams]
-    lately = [r for d in leases if d.get('via') == 'hub' and (d.get('project'), d.get('pid'), d.get('from')) == (project, pid, front)
-              for r in d.get('lately') or [] if time.time() - r['at'] <= llmshare.STALE]
-    if not mine and not lately: return bool(paused_for(project)), 0
-    if not (all(paused_for(project, m.get('run'), m.get('run_id'), (m.get('session'), m.get('host_session'))) for m in mine)
+    """Whether a pause holds everything a lease stands for on these families, so that they are not in use, and how many of
+    its requests are still finishing here: -> (held, finishing). What it stands for: its program's requests now (marks:
+    llmshare.inflight()) and those its hub leases (among leases) name in their last STALE seconds. A family with neither is
+    held only by a pause of the whole project, since nothing ties the lease to a run there."""
+    project, pid, front = lease.get('project'), client(lease), lease.get('from')
+    mine = [m for m in marks if (m.get('project'), m.get('pid') or 0, m.get('from')) == (project, pid, front) and llmshare.family(m.get('model') or '') in fams]
+    lately = [r for d in leases if d.get('via') == 'hub' and (d.get('project'), client(d), d.get('from')) == (project, pid, front)
+              for r in d.get('lately') or [] if time.time() - r['at'] <= llmshare.STALE and llmshare.family(r['model']) in fams]
+    tied = {llmshare.family(r['model']) for r in mine + lately} == set(fams)
+    if not ((tied or paused_for(project))
+            and all(paused_for(project, m.get('run'), m.get('run_id'), (m.get('session'), m.get('host_session'))) for m in mine)
             and all(paused_for(project, r['run'], r['run_id'], r['sessions']) for r in lately)): return False, 0
-    here = [m for m in mine if m.get('state') != 'paused' and not (m.get('state') == 'answering' and ' on ' in str(m.get('copy')))]
-    return not here, len(here)
+    here = sum(1 for m in mine if m.get('state') != 'paused' and not (m.get('state') == 'answering' and ' on ' in str(m.get('copy'))))
+    return not here, here
+
+
+def client(lease):
+    """The program a lease is for: its pid, 0 for one the gateway could not name (its hub lease is under another pid)."""
+    return lease.get('client', lease.get('pid')) or 0
 
 
 def pause_key(project, run=None):
