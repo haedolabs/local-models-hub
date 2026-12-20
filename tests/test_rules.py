@@ -290,6 +290,25 @@ def test_shared_headroom(box):
             for h in first: L._release(h)
 
 
+def test_busy_slots(box):
+    print('busy slots: readers that test the same locks at once count only the slots requests hold')
+    import fcntl, threading
+    d = os.path.join(llmshare.SLOTS, 'busy-test'); os.makedirs(d)
+    for i in range(12): open(os.path.join(d, f'slot-{i}.lock'), 'a').close()
+    held = [open(os.path.join(d, f'slot-{i}.lock'), 'a+') for i in (0, 4, 11)]
+    for h in held: fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    seen, stop = set(), time.time() + 1.5
+    def read():
+        while time.time() < stop: seen.add(llmshare.busy_slots().get('busy-test', 0))
+    readers = [threading.Thread(target=read) for _ in range(3)]
+    for r in readers: r.start()
+    for r in readers: r.join()
+    t('three readers at once count the 3 held slots and no more', seen == {3}, f'counted {sorted(seen)}')
+    for h in held: h.close()
+    t('a slot is free again once its holder lets go', 'busy-test' not in llmshare.busy_slots())
+    shutil.rmtree(d)
+
+
 def test_listing(box):
     print('the model listing: lms ps --json, the text table, a slow or failed read')
     import stat
@@ -3451,6 +3470,7 @@ def main():
         test_admission(box)
         test_admission_sample(box)
         test_shared_headroom(box)
+        test_busy_slots(box)
         test_listing(box)
         test_server_probe(box)
         test_unload(box)

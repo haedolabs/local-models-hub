@@ -1174,16 +1174,10 @@ def slot(model, wait=3600):
 
 
 def busy_slots():
-    """{model: requests running now}, read by trying each slot lock."""
+    """{model: requests running now}, read by trying each slot lock (shared, so readers at once never count each other)."""
     out = {}
     for d in glob.glob(os.path.join(SLOTS, '*')):
-        n = 0
-        for f in glob.glob(os.path.join(d, 'slot-*.lock')):
-            h = open(f, 'a+')
-            try:
-                fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(h, fcntl.LOCK_UN)
-            except OSError: n += 1
-            finally: h.close()
+        n = sum(bool(_flock_test(f)) for f in glob.glob(os.path.join(d, 'slot-*.lock')))
         if n: out[os.path.basename(d)] = n
     return out
 
