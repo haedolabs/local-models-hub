@@ -575,6 +575,9 @@ def main():
         t("a run's figures are named once, in the Runs panel's head, on the run's own grid: each figure sits in the column of its name, and keeps the name for a screen reader",
           figures and drawn == figures and 'grid-column:${FIGURES.indexOf(k) + 1}' in page and '.runrow, #runs-head { display: grid; grid-template-columns:' in page
           and '<div class="rstats" id="runs-cols"' in page and "FIGURES.map(k => el('span', {}, k))" in page and "el('span', {class: 'k'}, k)" in page, (figures, drawn))
+        t('a SoC tile too narrow for the peers\' GPU and CPU shows each peer\'s GPU alone, the whole line on hover',
+          "if (c && away.length && f.scrollWidth > f.clientWidth + 1)" in page and "f.title = away.join(' · ')" in page
+          and "delete f.dataset.cut; f.removeAttribute('title');" in page)
         t('the Runs panel takes at most its share of the height under the tiles, so the models, the lists and the charts keep theirs: paused runs fold to one line, '
           'then the others from the last, then what is left out is counted and named in words; a page that scrolls folds nothing',
           'const RUNS_SHARE = 0.45;' in page and 'function fitRuns(card, box)' in page and "steady($('runs-card'), 'runs', fitRuns($('runs-card'), box));" in page
