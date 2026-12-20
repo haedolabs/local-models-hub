@@ -297,13 +297,17 @@ def test_busy_slots(box):
     for i in range(12): open(os.path.join(d, f'slot-{i}.lock'), 'a').close()
     held = [open(os.path.join(d, f'slot-{i}.lock'), 'a+') for i in (0, 4, 11)]
     for h in held: fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    seen, stop = set(), time.time() + 1.5
+    seen, errors, go = [], [], threading.Barrier(3)
     def read():
-        while time.time() < stop: seen.add(llmshare.busy_slots().get('busy-test', 0))
+        try:
+            go.wait()
+            for _ in range(400): seen.append(llmshare.busy_slots().get('busy-test', 0))
+        except Exception as e: errors.append(repr(e))
     readers = [threading.Thread(target=read) for _ in range(3)]
     for r in readers: r.start()
     for r in readers: r.join()
-    t('three readers at once count the 3 held slots and no more', seen == {3}, f'counted {sorted(seen)}')
+    t('three readers at once count the 3 held slots and no more', len(seen) == 1200 and set(seen) == {3} and not errors,
+      f'counted {sorted(set(seen))} in {len(seen)} reads; errors {errors[:2]}')
     for h in held: h.close()
     t('a slot is free again once its holder lets go', 'busy-test' not in llmshare.busy_slots())
     shutil.rmtree(d)
