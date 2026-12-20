@@ -32,7 +32,7 @@ ACTIVE = 15 * 60     # a run with no request for this long is no longer shown as
 WINDOW, UNITS, FEW = 15 * 60, 20, 3
 STEP = re.compile(r'^(.*\S)\s+(\d+)\s+of\s+(\d+)\s*$')
 PLANS = os.path.join(llmshare.SHARED, 'runs')   # one plan per project and run (POST /hub/runs)
-KEEP = 2 * 86400     # a plan not updated for this long is no longer read
+KEEP = 2 * 86400     # a plan not updated for this long is no longer read; its run's requests renew it before then (from_headers)
 MAX_PHASES = 100
 
 
@@ -61,6 +61,8 @@ def from_headers(h, project=None):
             plan = current(project, name)
             if not plan or plan.get('ended'):
                 plan = declare(project, name)
+        if plan and KEEP / 2 < time.time() - (plan.get('updated') or 0) <= KEEP:      # one already dropped stays dropped: its phases and
+            plan = declare(project, name, run_id=plan['run_id'])                     # their counts are an earlier run's
     if not name: return {}
     out = dict(run=name)
     if plan and not plan.get('ended'): out['run_id'] = plan['run_id']
@@ -789,8 +791,13 @@ def progress(rows, inflight=(), now=None, history=None, plans=None, costs=None):
         if not live and (now - last > ACTIVE or (plan and plan.get('ended'))): continue
         if evs or (plan and plan['phases']) or key not in out:
             out[key] = phased(key[0], key[1], plan, evs, now, costs)
+    said = {}                                                 # a run with no plan in use here goes by the ID its latest request carries
+    for r in sorted((r for r in [*rows, *inflight] if r.get('run') and r.get('run_id')), key=_request_start):
+        said[r.get('project') or '?', r['run']] = r['run_id']
     for key, g in out.items():
-        if key in declared and g['kind'] == 'run': g['run_id'] = declared[key].get('run_id')
+        if g['kind'] != 'run': continue
+        rid = declared[key].get('run_id') if key in declared else said.get(key)
+        if rid: g['run_id'] = rid
     return out
 
 

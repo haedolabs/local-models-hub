@@ -1448,7 +1448,11 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   if (others.length) out.push(el('div', {class: 'lines'}, ...others));
   const hq = heavyLines(S.heavy);
   if (hq) out.push(hq);
-  if (!out.length) out.push(el('div', {class: 'empty'}, 'No run is going on.'));
+  if (!out.length) {
+    const busy = u => u.answering || u.waiting || u.held || u.blocked || u.direct, n = rest.filter(busy).length;
+    out.push(el('div', {class: 'empty'}, n ? `${n} program${n === 1 ? '' : 's'} at work with no named run (X-Run): Sessions and clients, below.`
+      : S.presenting && (S.users || []).some(u => unlisted(u.project) && busy(u)) ? 'No run of the projects screenshot mode shows.' : 'No run is going on.'));
+  }
   keepButtons(box, () => box.replaceChildren(...out));
   $('runs-head').classList.toggle('bare', !runs.length);
   if (!$('runs-cols').children.length) $('runs-cols').append(...FIGURES.map(k => el('span', {}, k)));

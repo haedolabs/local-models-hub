@@ -2753,6 +2753,27 @@ def test_run_plans(box):
     with patch.object(web, 'pauses_view', return_value=rows):
         kept = [p['key'] for p in web.screen_pauses()]
     t('a screen lists a pause while it holds or finishes requests, or was just set', kept == ['holding', 'ending', 'new'], kept)
+    t0 = time.time()
+    def going_row(rid, name):                              # a program with one request answered and one in flight, as the gateway records them
+        rec = dict(at=t0 - 5, since=t0 - 9, project='proj', kind='batch', status=200, seconds=4, waited=0, run=name, run_id=rid, run_total=40, run_done=3)
+        mark = dict(since=t0 - 4, project='proj', kind='batch', state='answering', run=name, run_id=rid, run_total=40, run_done=4)
+        rows = [dict(project='proj', pid=1, runs=[name], run_ids=[rid], batch=None, since=t0 - 4)]
+        with patch.dict(dash._cache, clear=True), patch.object(llmshare, 'requests_log', return_value=[rec]), patch.object(llmshare, 'inflight', return_value=[mark]):
+            dash.attach_runs(rows)
+        return rows[0].get('batch') or {}
+    old = runs.declare('proj', 'used again', now=t0 - 2 * runs.KEEP)['run_id']
+    again = runs.from_headers({'X-Run': 'used again', 'X-Run-Total': '40'}, 'proj')
+    b = going_row(again['run_id'], 'used again')
+    t('a run whose name was last used longer ago than plans are read: shown, under the ID its requests carry',
+      again['run_id'] == old and (b.get('total'), b.get('run_id')) == (40, old), b)
+    b = going_row('ab' * 16, 'from a front')
+    t('a run with no plan on this host (a peer answering for a front): shown, under the ID its requests carry', (b.get('total'), b.get('run_id')) == (40, 'ab' * 16), b)
+    for how, headers in (('its name', lambda rid: {'X-Run': 'days long'}), ('its ID', lambda rid: {'X-Run-ID': rid})):
+        rid = runs.declare('proj', 'days long', [dict(name='one', items=3), dict(name='two', items=5)], now=t0 - 0.75 * runs.KEEP)['run_id']
+        got = runs.from_headers(headers(rid), 'proj')
+        kept = next((p for p in runs.plans(t0 + 0.5 * runs.KEEP) if p['run'] == 'days long'), {})
+        t(f'a run still sending requests by {how} keeps its plan past the age at which unused ones are dropped',
+          got['run_id'] == rid == kept.get('run_id') and [x['name'] for x in kept.get('phases') or []] == ['one', 'two'], kept)
     open(os.path.join(runs.PLANS, 'junk.json'), 'w').write('[1, 2]')
     try: n, err = len(runs.plans(now=now)), None
     except Exception as e: n, err = 0, e
