@@ -180,47 +180,61 @@ dialog#use h2 { font: 500 11px/1.5 "Libre Franklin", system-ui, sans-serif; text
 @media (max-width: 560px) { .use-mode { grid-template-columns: 1fr; } }
 .kpis { display: flex; gap: 6px; }
 .kpis > .card { flex: 1 1 0; min-width: 0; }   /* fixed shares of the row, as the two lines usually need: a value that changes never moves a tile */
-.kpis > :nth-child(1) { flex-grow: 1.4; } .kpis > :nth-child(2) { flex-grow: 1.05; } .kpis > :nth-child(4) { flex-grow: 1.15; } .kpis > :nth-child(5) { flex-grow: 1.6; }
-.kpis > .soc { flex-grow: 2.05; }             /* the chip, then "GPU 100%  CPU 100%  m4pro GPU 100% CPU 100%" */
-/* Runs: a block per run (who sent it | its progress by phase | its work lately), the other clients on a line each */
+.kpis > :nth-child(1) { flex-grow: 1.6; } .kpis > :nth-child(2) { flex-grow: 1.1; } .kpis > :nth-child(3) { flex-grow: 1.15; } .kpis > :nth-child(4) { flex-grow: .9; } .kpis > :nth-child(5) { flex-grow: 1.7; }
+.kpis > .soc { flex-grow: 2.15; }             /* the chip, then "GPU 100%  CPU 100%  m4pro GPU 100% CPU 100%" */
+/* Runs: three lines a run (who sent it | its progress | its work lately), the figures' labels once, in the panel's head */
 .runs { padding-bottom: 6px; }
-.card-head.inline > div { display: flex; align-items: baseline; gap: 12px; } .card-head.inline .hint { margin: 0 0 2px; min-width: 0; }   /* a wide card: its title and hint on one line */
 .runs .body { overflow: hidden; }
-.runrow { display: grid; grid-template-columns: minmax(0, 1.9fr) minmax(0, 3.3fr) minmax(0, 4.8fr); gap: 2px 20px; padding: 4px 0 3px; }
-.runrow + .runrow, .runrow + .others { border-top: 1px solid var(--ring); }
-.rwho { min-width: 0; line-height: 1.45; }
-.rwho .rname { font-size: 15px; color: var(--ink); display: flex; align-items: center; gap: 8px; min-width: 0; }
+.runrow, #runs-head { display: grid; grid-template-columns: minmax(0, 2.35fr) minmax(0, 3.4fr) minmax(0, 4.85fr); gap: 2px 20px; }
+#runs-head { align-items: baseline; } #runs-head .hint { margin: 0 0 2px; } #runs-head.bare { grid-template-columns: auto minmax(0, 1fr); } #runs-head.bare .rstats { display: none; }
+.runrow { padding: 4px 0 3px; }
+.runrow + .runrow, .runrow + .lines, .lines + .lines { border-top: 1px solid var(--ring); }
+.rwho { min-width: 0; line-height: 1.4; }
+.rwho .rname { font-size: 14px; color: var(--ink); display: flex; align-items: center; gap: 8px; min-width: 0; }
 .rwho .rname .rn { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rwho .rname .rrun { display: none; color: var(--ink-2); font-size: 11.5px; }   /* the run's name beside its project's, on a folded row */
 .btn.pz { flex: none; font-size: 11px; padding: 0 7px; line-height: 17px; }   /* pause / resume: an action, sized to the name beside it */
 .runrow.paused .rprog .segbar, .runrow.paused .spark { opacity: .45; }   /* a paused run: its progress dimmed, its words say so */
 .ptag { font: 500 10px/1 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .14em; color: var(--ink); box-shadow: 0 0 0 1px var(--pin); border-radius: 3px; padding: 2px 5px; margin-right: 7px; vertical-align: 1px; }
-.rwho .rname .dot { margin-right: 7px; }
+.rwho .rname .dot { margin-right: 0; flex: none; }
 .rsub { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rsub .k, .stat .k { color: var(--muted); font: 500 10px/1.4 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .14em; margin-right: 6px; }
-.rprog { min-width: 0; }
-.rprog .segbar { height: 10px; gap: 3px; margin: 3px 0 6px; }
-.rnums { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
-.rnums .big { font-size: 22px; color: var(--ink); font-weight: 400; margin-right: 5px; font-variant-numeric: tabular-nums; }
-.rwhen { font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 1px 0 3px; }
+.runs a { color: inherit; text-decoration: none; border-bottom: 1px dotted currentColor; } .runs a:hover { color: var(--ink); }
+.rprog { min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "nums when" "bar bar" "foot foot"; gap: 0 14px; align-content: start; align-items: baseline; }
+.rprog .segbar { grid-area: bar; height: 8px; gap: 3px; margin: 2px 0 4px; }
+.rnums { grid-area: nums; font-size: 12px; color: var(--ink-2); white-space: nowrap; line-height: 20px; }
+.rnums .big { font-size: 17px; color: var(--ink); font-weight: 400; margin-right: 5px; font-variant-numeric: tabular-nums; }
+.rwhen { grid-area: when; justify-self: end; max-width: 100%; padding: 0 1px; font-size: 12px; line-height: 20px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rwhen .ink2 { color: var(--ink-2); }
-.rprog .phwords { font-size: 11.5px; }
-.rstats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 3px 12px; align-content: start; min-width: 0; }
-.stat { display: flex; flex-direction: column; min-width: 0; padding-left: 8px; box-shadow: inset 1px 0 0 var(--ring); }
-.stat .k { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .stat.wide { grid-column: span 2; }
-.stat .v { font-size: 13.5px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; line-height: 1.35; }
-.stat .v small { font-size: 11px; color: var(--ink-2); margin-left: 3px; }
-.spark-cell { grid-column: 1 / -1; }
-.spark { display: block; width: 100%; height: 20px; margin-top: 2px; }
-.others { display: flex; flex-direction: column; gap: 1px; padding-top: 5px; }
-.others .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* room for a button's outline */
-.others .oth b { color: var(--ink); font-weight: 500; }
-.runrow + .heavyq, .others + .heavyq { border-top: 1px solid var(--ring); }   /* the heavy-run queue: CPU-heavy jobs, one at a time (heavy.py) */
-.heavyq { display: flex; flex-direction: column; gap: 1px; padding-top: 5px; }
-.heavyq .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.heavyq .oth b { color: var(--ink); font-weight: 500; }
+.rfoot { grid-area: foot; font-size: 11.5px; line-height: 16px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* one line: its phases, or when it started; the whole text is its tooltip */
+.rfoot .waits { color: var(--ink); margin-right: 14px; } .rfoot .phwords { display: inline; } .rfoot .phwords > span { margin-right: 14px; }
+.rprog > .oth { grid-column: 1 / -1; font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rstats { display: grid; grid-template-columns: 1fr 1.2fr 1.1fr 1.1fr .85fr 1.15fr 2.1fr 1.1fr; gap: 0 10px; align-content: start; min-width: 0; }
+.rstats > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#runs-head .rstats { color: var(--muted); font: 500 10px/1.5 "Libre Franklin", system-ui, sans-serif; text-transform: uppercase; letter-spacing: .05em; }
+.stat .k { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }   /* named in the panel's head; kept here for a screen reader */
+.stat .v { display: block; font-size: 13.5px; line-height: 20px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.stat small { display: block; font-size: 11px; line-height: 15px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; }
+.stat { grid-row: 1; } .stat.tall { grid-row: 1 / span 2; }   /* each figure in its own column (style: grid-column), under its label */
+.spark-cell { grid-column: 1 / 6; grid-row: 2; }
+.spark { display: block; width: 100%; height: 22px; margin-top: 5px; }
+.runrow.fold { padding: 2px 0; }           /* one line a run, when the panel has no room for three (fitRuns) */
+.runrow.fold .rsub, .runrow.fold .rfoot, .runrow.fold .rprog > .oth, .runrow.fold .spark-cell, .runrow.fold .stat small { display: none; }
+.runrow.fold .rname .rrun { display: inline; flex: 0 9 auto; } .runrow.fold .rprog { grid-template-columns: auto minmax(40px, 1fr) auto; grid-template-areas: "nums bar when"; align-items: center; }
+.runrow.fold .rprog .segbar { margin: 0; }
+.lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; padding-top: 4px; }   /* one line each, two to a row: batches and pauses, the heavy-run queue (heavy.py) */
+.lines .oth { font-size: 11.5px; line-height: 21px; padding-left: 2px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }   /* room for a button's outline */
+.lines .oth b { color: var(--ink); font-weight: 500; }
 .ptag.q { color: var(--ink-2); box-shadow: 0 0 0 1px var(--ring); }
+#runs [hidden] { display: none; }
 #sessions td:last-child .ptag { margin-right: 0; letter-spacing: .06em; }   /* the 75 px column holds the tag whole */
-@media (max-width: 1100px) { .runrow { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) {
+  .runrow { grid-template-columns: minmax(0, 1fr); } .lines { grid-template-columns: minmax(0, 1fr); }
+  #runs-head { grid-template-columns: auto minmax(0, 1fr); } #runs-head .rstats { display: none; }
+  .runrow .rstats { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 10px; }
+  .stat .k { position: static; clip-path: none; width: auto; height: auto; display: block; text-overflow: ellipsis; }
+  .stat, .stat.tall, .spark-cell { grid-row: auto; } .stat { grid-column: auto !important; } .spark-cell { grid-column: 1 / -1; }
+}
 .soc { container: soc / inline-size; }       /* the chip follows the tile's own width, so "GPU 100%" always fits on one line beside it */
 .soc .socbody { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .soc .socnums { min-width: 0; flex: 1; }
@@ -285,6 +299,7 @@ svg text { font: 11px "Libre Franklin", system-ui, -apple-system, "Segoe UI", sa
 .fam-meta { color: var(--ink-2); font-size: 11px; }
 .copy { display: grid; grid-template-columns: 62px minmax(0, 1fr) var(--right, auto); align-items: center; gap: calc(4px * var(--mk, 1)) calc(10px * var(--mk, 1)); margin-top: calc(6px * var(--mk, 1)); }
 .copy + .copy { margin-top: calc(6px * var(--mk, 1) + var(--gap, 0px)); }        /* room left over goes between rows, not under the name */
+#models-body.inline .fam-head { display: flex; align-items: baseline; gap: 10px; white-space: nowrap; } #models-body.inline .fam-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* a model's details beside its name */
 #models-body.compact .copy { display: inline-flex; align-items: center; gap: calc(6px * var(--mk, 1)); margin: calc(5px * var(--mk, 1)) calc(14px * var(--mk, 1)) 0 0; }
 #models-body.compact .copy .st, #models-body.compact .copy .band, #models-body.compact .copy .band-end { display: none; }
 #models-body.dense .fam-meta { display: none; }                  /* one line a model: its name, then its slot groups */
@@ -396,6 +411,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
 #about a { color: inherit; text-decoration: none; border-bottom: 1px dotted currentColor; }
 #about a:not(.maker):hover { color: var(--ink-2); }
 #about .maker { color: var(--maker-text); background: var(--plane); }
+@media (max-height: 900px) and (min-height: 701px) and (min-width: 1101px) { .row .hint { display: none; } }   /* a short window: a card's description is its title's tooltip (hintTips), its line goes to the content */
 /* Keep the narrow templates after the desktop rules they override. */
 @media (max-height: 700px), (max-width: 1100px) {
   body { overflow: auto; }
@@ -462,7 +478,7 @@ footer b { color: var(--ink-2); font-weight: 500; }
     <div class="card tile soc" id="soc-tile"><div class="socbody"><div class="pkg"><div class="die"><div class="cores cpu" id="k-soc-cpu"></div><div class="cores gpu" id="k-soc-gpu"></div></div></div><div class="socnums"><div class="label">SoC load</div><div class="vrow"><div class="value" id="k-soc">–</div><div class="minor" id="k-soc-c"></div><div class="foot" id="k-soc-f"></div></div></div></div></div>
   </section>
 
-  <section class="card runs" id="runs-card"><div class="card-head inline" id="runs-head"><div><h2>Runs</h2><div class="hint" id="runs-hint">programs using the models now</div></div></div>
+  <section class="card runs" id="runs-card"><div class="bare" id="runs-head"><h2>Runs</h2><div class="hint" id="runs-hint">programs using the models now</div><div class="rstats" id="runs-cols" aria-hidden="true"></div></div>
     <div class="body" id="runs"></div></section>
 
   <section class="row a">
@@ -548,6 +564,7 @@ function color(project) {
   return slot ? `var(--p${slot})` : 'var(--other)';         // projects: steps of sapphire, neighbours apart ("other" is a neutral)
 }
 function compact(n) { n = +n || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e4 ? Math.round(n / 1e3) + 'K' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(Math.round(n)); }
+function secs(n) { return n < 100 ? n.toFixed(1) : full(n); }   // tenths only while they say something: 1,291 fits a column 1290.5 does not
 function full(n) { return Math.round(+n || 0).toLocaleString(); }
 function clock(t) { return new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}); }        // 24-hour, as the
 function clockS(t) { return new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'}); }   // server's words
@@ -852,7 +869,7 @@ function renderCharts() {
     : H.unmeasured ? `${H.unmeasured} answering on an instance with no answer measured yet, not counted until they finish` : '';
   const Q = H.requests, reqTot = Array.from({length: Q.n}, (_, i) => Object.values(Q.by).reduce((s, v) => s + v[i], 0));
   $('k-req').textContent = full(reqTot.reduce((a, b) => a + b, 0));
-  $('k-req-f').textContent = `${rangeWords()}, all projects`;
+  $('k-req-f').textContent = rangeWords();
   const MM = H.memory, capNow = MM.cap && MM.cap.length ? MM.cap[MM.cap.length - 1] : MM.total;
   $('mem-hint').textContent = Object.keys(MM.hosts || {}).length ? `GB, every 15 s, stacked by host; dashed line: total memory, ${capNow} GB`
     : `GB, every 15 s; dashed line: this Mac's ${MM.total} GB`;
@@ -933,7 +950,7 @@ function renderNow() {
     ? P.hosts.flatMap((h, i) => [i ? ' · ' : '', el('span', {style: hue(fill(h)) ? `color:${hue(fill(h))}` : ''}, `${h.name} ${Math.round(h.used)}/${Math.round(h.total)}`)])
     : [(share > 0.92 ? 'almost full · ' : share > 0.85 ? 'getting full · ' : '') + `${Math.round(m.free)} GB free on disk`]));
   guard('SoC load', renderSoc); guard('Loaded models', renderModels); guard('Runs', renderRuns); guard('Coding sessions', renderSessions); guard('footer', renderAbout);
-  guard('alerts', renderAlerts); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); guard('tiles (cut lines)', tipCut);
+  guard('alerts', renderAlerts); guard('Loaded models (fit)', fitModels); guard('Loaded models (tips)', stateTips); guard('tiles (cut lines)', tipCut); guard('card descriptions', hintTips);
   guard('title', () => renderTitle(busy, cap, waiting)); guard('rects', writeRects);
 }
 
@@ -959,6 +976,9 @@ function writeRects() {          // ?rects (localmodels pictures): each card's b
   let pre = $('lm-rects'); if (!pre) { pre = el('pre', {id: 'lm-rects', hidden: ''}); document.body.append(pre); }
   pre.textContent = JSON.stringify(out);
 }
+function hintTips() {    // each card's description on its title too: a short window hides the line
+  for (const h of document.querySelectorAll('.row .hint')) { const t = h.parentElement.querySelector('h2'); if (t.title !== h.textContent) t.title = h.textContent; }
+}
 function tipCut() {      // a tile line too long for its column ends in an ellipsis (never a second line): its whole text is its tooltip
   for (const e of document.querySelectorAll('.kpis .value, .kpis .minor, .kpis .foot')) {
     const cut = e.scrollWidth > e.clientWidth + 1;
@@ -975,7 +995,8 @@ function slotEl(p, j) {        // a slot as a memory module; an active one carri
 }
 function fitModels() {   // any number of models: rows grow to fill the card (never cutting a line), else fold bands, then rows, then shrink
   const box = $('models-body'), set = k => box.style.setProperty('--mk', k.toFixed(3));   // layout only: text keeps its size
-  const over = () => box.scrollHeight > box.clientHeight + 1 || box.scrollWidth > box.clientWidth + 1;
+  const over = () => box.scrollHeight > box.clientHeight + 1 || box.scrollWidth > box.clientWidth + 1
+    || [...box.querySelectorAll('.slots')].some(e => e.scrollWidth > e.clientWidth + 1);   // modules at their least width, running into the state beside them
   const cut = () => [...box.querySelectorAll('.nm, .st, .band, .fam-meta')].filter(e => e.scrollWidth > e.clientWidth + 1).length;
   const search = (lo, hi, ok) => { for (let i = 0; i < 7; i++) { const k = (lo + hi) / 2; set(k); if (ok()) lo = k; else hi = k; } set(lo); return lo; };
   const right = () => {     // one right column for every row (state, recycle %), as wide as its widest label: modules and bars end together
@@ -984,8 +1005,8 @@ function fitModels() {   // any number of models: rows grow to fill the card (ne
     box.style.setProperty('--right', w ? Math.ceil((w + 2) / 10) * 10 + 'px' : 'auto');   // + 2: scrollWidth rounds a fractional text width down; in 10 px steps,
                                                                                 // so a count's changing digits never move the modules;
   };                                                                                // at most 42% of the card: a long state ends in an ellipsis
-  box.classList.remove('tight', 'compact', 'dense', 'cols'); box.style.setProperty('--gap', '0px'); box.style.setProperty('--lead', '0px'); set(1); right();
-  for (const fold of ['tight', 'compact', 'dense', 'cols']) { if (!over()) break; box.classList.add(fold); right(); }   // bands, rows, meta, then two columns
+  box.classList.remove('tight', 'inline', 'compact', 'dense', 'cols'); box.style.setProperty('--gap', '0px'); box.style.setProperty('--lead', '0px'); set(1); right();
+  for (const fold of ['tight', 'inline', 'compact', 'dense', 'cols']) { if (!over()) break; box.classList.add(fold); right(); }   // bands, the meta's line, rows, meta, then two columns
   if (over()) { search(0.8, 1, () => !over()); return; }
   const base = cut();
   search(1, 2.2, () => !over() && cut() <= base);
@@ -1261,8 +1282,9 @@ function dayClock(t) {              // a time behind: the clock today, else its 
   return d.toDateString() === new Date().toDateString() ? clock(t) : d.toLocaleDateString([], {weekday: 'short'}) + ' ' + clock(t);
 }
 
-function stat(k, v, title, small, wide) {  // one figure of a run's work: a tracked label over its value; a wide one takes two columns
-  return el('div', {class: wide ? 'stat wide' : 'stat', title: title || ''}, el('span', {class: 'k'}, k), el('span', {class: 'v'}, v, small ? el('small', {}, small) : ''));
+const FIGURES = ['items/h', 'time/item', 'req/item', 'tok/item', 'tok/s', 'median', 'in flight', 'failed'];   // a run's figures, in the order runBlock draws them
+function stat(k, v, title, small) {  // one figure of a run's work: its value, a detail under it; its label is in the panel's head
+  return el('div', {class: small ? 'stat tall' : 'stat', title: title || '', style: `grid-column:${FIGURES.indexOf(k) + 1}`}, el('span', {class: 'k'}, k), el('span', {class: 'v'}, v), small ? el('small', {}, small) : '');
 }
 
 const el2 = (words, n) => n ? words : '';   // words only when the count is not zero
@@ -1302,36 +1324,36 @@ function runBlock(u, batches) {             // a run: who sent it | how far it i
   const total = b.left != null && b.left > 0 ? elapsed + b.left : null, lately = s.window ? `the last ${span(s.window)}` : 'lately';
   const per = (v, f) => v == null ? '–' : f(v), agents = b.now || [];
   const where = Object.entries(s.where || {}).map(([h, n]) => `${h} ${n}`).join(' · ');
+  const client = u.session_source || (u.session ? 'Claude Code' : ''), program = (u.app || 'a program') + (typeof u.pid === 'number' ? ` · pid ${u.pid}` : '');
   const who = el('div', {class: 'rwho'},
-    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn'}, u.project), pauseButton(u.pause_key, u.paused, u.pause_scope)),
-    el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`,
+    el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn', title: u.project}, u.project),
+      el('span', {class: 'rn rrun', title: b.name || ''}, b.name || ''), pauseButton(u.pause_key, u.paused, u.pause_scope)),
+    el('div', {class: 'rsub', title: b.name || ''}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`,
       b.run_id ? inspectRun(b.run_id) : ''),
-    el('div', {class: 'rsub', title: typeof u.pid === 'number' ? `process ${u.pid}` : ''}, el('span', {class: 'k'}, 'sent by'),
-      (u.app || 'a program') + (typeof u.pid === 'number' ? ` · pid ${u.pid}` : '')),
-    el('div', {class: 'rsub', title: u.title || ''}, el('span', {class: 'k'}, 'session'), u.session_source || (u.session ? 'Claude Code' : '–'), u.title ? ` · ${u.title}` : ''),
-    el('div', {class: 'rsub'}, el('span', {class: 'k'}, 'started'), `${dayClock(b.started)} · running ${span(elapsed)}`));
+    el('div', {class: 'rsub', title: `sent by ${program}` + (client ? `\nsession: ${client}${u.title ? ' · ' + u.title : ''}` : '')},
+      el('span', {class: 'k'}, 'sent by'), u.app || 'a program', u.title ? ` · ${u.title}` : client ? ` · ${client}` : ''));
+  const ran = `started ${dayClock(b.started)} · running ${span(elapsed)}` + (total ? ` · ~${span(total)} in all` : ''), waits = blockerWords(u), phases = phaseWords(b);
+  const foot = el('div', {class: 'rfoot'}, waits ? el('span', {class: 'waits'}, waits) : '', phases || ran);
+  foot.title = [waits, phases ? [...phases.children].map(x => x.textContent.replace(/^(now|next|later|done)/, '$1: ')).join('\n') : '', ran].filter(Boolean).join('\n');
   const prog = el('div', {class: 'rprog', title: [b.name, b.basis ? `estimate: ${BASIS[b.basis] || b.basis}, at the throughput the run gets` : ''].filter(Boolean).join(' · ')},
-    phaseBar(b, 'segbar'),
-    el('div', {class: 'rnums'}, el('span', {class: 'big'}, b.done.toLocaleString()), `of ${b.total.toLocaleString()} items · ${pct}%`
-      + ((b.phases || []).length > 1 ? ` · ${b.phases.length} phases` : '')),
+    el('div', {class: 'rnums'}, el('span', {class: 'big'}, b.done.toLocaleString()), `of ${b.total.toLocaleString()} items · ${pct}%`),
     u.paused ? el('div', {class: 'rwhen', title: u.paused.why || ''}, el('span', {class: 'ptag'}, 'paused'), `since ${clock(u.paused.at)}`
-      + (u.paused.scope === 'project' ? ' (the whole project)' : '') + el2(` · ${u.answering} finishing`, u.answering) + el2(` · ${u.held} held at the gateway`, u.held))
-    : el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`
-      + (total ? ` · ~${span(total)} in all` : ''))) : when, clashBadge(fin)),
-    blockerWords(u), phaseWords(b) || '', ...batches.map(batchStatus));
+      + (u.paused.scope === 'project' ? ' (the whole project)' : '') + el2(` · ${u.answering} finishing`, u.answering) + el2(` · ${u.held} held`, u.held))
+    : el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`)) : when, clashBadge(fin)),
+    phaseBar(b, 'segbar'), foot, ...batches.map(batchStatus));
   const stats = el('div', {class: 'rstats'},
-    stat('items / hour', per(s.items_h, v => v >= 10 ? full(v) : v.toFixed(1)), `items this run finished in ${lately}`),
-    stat('time / item', per(s.s_item, span), `wall-clock time per item over ${lately}, at the run's concurrency`),
-    stat('requests / item', per(s.req_item, v => v.toFixed(1)), `answered requests per finished item, over ${lately}`),
-    stat('tokens / item', per(s.tok_item, compact), `completion tokens per item over ${lately}` + (s.tok_in_item ? `; prompt tokens ${full(s.tok_in_item)}` : ''), s.tok_item != null ? 'out' : ''),
-    stat('tokens / s', per(s.tok_s, full), `this run's completion tokens a second over ${lately} (finished requests)`),
-    stat('per request', per(s.median_s, span), `median time an answered request took from its slot to its end, over ${lately}; queued before it: ${span(s.median_wait || 0)}`,
+    stat('items/h', per(s.items_h, v => v >= 10 ? full(v) : v.toFixed(1)), `items this run finished in ${lately}`),
+    stat('time/item', per(s.s_item, span), `wall-clock time per item over ${lately}, at the run's concurrency`),
+    stat('req/item', per(s.req_item, v => v.toFixed(1)), `answered requests per finished item, over ${lately}`),
+    stat('tok/item', per(s.tok_item, compact), `completion tokens per item over ${lately}` + (s.tok_in_item ? `; prompt tokens ${full(s.tok_in_item)}` : '')),
+    stat('tok/s', per(s.tok_s, full), `this run's completion tokens a second over ${lately} (finished requests)`),
+    stat('median', per(s.median_s, span), `median time an answered request took from its slot to its end, over ${lately}; queued before it: ${span(s.median_wait || 0)}`,
       s.median_wait >= 1 ? `+ ${span(s.median_wait)} queued` : ''),
-    stat('in flight', `${s.answering || 0}`, 'its requests answering now, and those in the admission queue', s.queued ? `+ ${s.queued} queued` : ''),
-    stat('answering on', where || '–', 'its requests answering now, by Mac', '', true),
+    stat('in flight', `${s.answering || 0}` + (s.queued ? ` + ${s.queued} queued` : ''), 'its requests answering now, by Mac, and those in the admission queue'
+      + (agents.length ? `\nagents at work:\n${agents.map(j => `${j.job}${j.step ? ' · ' + j.step : ''}`).join('\n')}` : ''),
+      [where, agents.length ? `${agents.length} agent${agents.length === 1 ? '' : 's'}` : ''].filter(Boolean).join(' · ')),
     stat('failed', `${s.failed || 0}`, `requests refused or failed (HTTP 4xx, 5xx) in ${lately}; a client that left is not counted`,
       s.failed ? Object.entries(s.failed_by || {}).map(([c, n]) => `${n}× ${c}`).join(', ') : ''));
-  if (agents.length) stats.append(stat('agents', `${agents.length}`, agents.map(j => `${j.job}${j.step ? ' · ' + j.step : ''}`).join('\n'), 'at work'));
   if ((s.pace || []).some(v => v > 0)) stats.append(paceSpark(s));
   return el('div', {class: u.paused ? 'runrow paused' : 'runrow'}, who, prog, stats);
 }
@@ -1342,13 +1364,12 @@ function paceSpark(s) {            // the items a run finished in each twelfth o
   s.pace.forEach((v, i) => { const bh = v ? Math.max(1.5, h * v / top) : 0.8;
     svg.append(sv('rect', {x: (i * bw + 1).toFixed(1), y: (h - bh).toFixed(1), width: (bw - 2).toFixed(1), height: bh.toFixed(1), rx: 1,
       fill: v ? 'var(--s1)' : 'var(--ring)', 'fill-opacity': i === n - 1 ? 0.5 : 0.9})); });
-  return el('div', {class: 'stat spark-cell', title: `items finished in each ${span(s.pace_step)}, oldest first: ${s.pace.join(', ')} (the last is still under way)`},
-    el('span', {class: 'k'}, `items per ${span(s.pace_step)}, last ${span(s.window)}`), svg);
+  return el('div', {class: 'spark-cell', title: `items finished in each ${span(s.pace_step)}, oldest first: ${s.pace.join(', ')} (the last is still under way)`}, svg);
 }
 
 const STEADY_FOR = 60000;          // a box that needs less room gives it back only after needing less for this long
 const heldRoom = {};               // key -> {px, less: since when it has needed less}
-function steady(box, key) {        // hold a box's height across refreshes: it grows at once, and shrinks only after STEADY_FOR of needing less
+function steady(box, key, most = Infinity) {   // hold a box's height across refreshes, up to most: it grows at once, and shrinks only after STEADY_FOR of needing less
   if (!box) return;
   const h = heldRoom[key] || (heldRoom[key] = {px: 0, less: 0}), now = Date.now();
   box.style.minHeight = '';                                  // the height its content asks for now (read before the page is painted)
@@ -1356,7 +1377,25 @@ function steady(box, key) {        // hold a box's height across refreshes: it g
   if (need >= h.px) { h.px = need; h.less = 0; }
   else if (!h.less) h.less = now;
   else if (now - h.less >= STEADY_FOR) { h.px = need; h.less = 0; }
-  box.style.minHeight = h.px + 'px';
+  box.style.minHeight = Math.min(h.px, most) + 'px';
+}
+
+const RUNS_SHARE = 0.45;           // of the height under the tiles: the most the Runs panel takes, so the models, the lists and the charts keep the rest
+function fitRuns(card, box) {      // the panel within its share: paused runs fold to one line, then the others from the last, then the lines at the end wait behind a count
+  const wrap = card.parentElement, css = getComputedStyle(wrap), px = v => parseFloat(v) || 0;
+  if (getComputedStyle(document.body).overflowY !== 'hidden') return Infinity;   // a page that scrolls has room for everything
+  const fixed = [...wrap.children].filter(e => !e.matches('.runs, .row')).reduce((h, e) => h + e.offsetHeight, 0);
+  const most = Math.floor((wrap.clientHeight - px(css.paddingTop) - px(css.paddingBottom) - px(css.rowGap) * (wrap.children.length - 1) - fixed) * RUNS_SHARE);
+  card.style.minHeight = '';
+  const over = () => card.getBoundingClientRect().height > most, runs = [...box.querySelectorAll('.runrow')].reverse();
+  for (const r of [...runs.filter(r => r.matches('.paused')), ...runs.filter(r => !r.matches('.paused'))]) { if (!over()) return most; r.classList.add('fold'); }
+  const tail = [...[...box.querySelectorAll('.lines')].reverse().flatMap(g => [...g.children].slice(1).reverse()), ...runs.slice(0, -1)];   // each list keeps its first line
+  if (!over()) return most;
+  const gone = [], words = x => x.matches('.runrow') ? [...x.querySelectorAll('.rname .rn, .rnums')].map(e => e.textContent).join(' · ') : [...x.childNodes].map(n => n.textContent.trim()).join(' ');
+  for (const x of tail) { if (!over()) break; x.hidden = true; gone.push(x); }
+  const left = gone.reverse().filter(x => { x.hidden = false; return x.hidden = over(); });   // two lines share a row: one hidden beside a line that stays comes back
+  if (left.length) $('runs-hint').append(el('span', {class: 'ink2', title: 'not shown, for want of room:\n' + left.map(words).join('\n')}, ` · ${left.length} more not shown`));
+  return most;
 }
 
 function keepButtons(box, draw) {  // redraw a box, keeping each pause button that is the same before and after: the same node stays,
@@ -1371,18 +1410,18 @@ function heavyLines(q) {           // the heavy-run queue (heavy.queue): the run
   const now = Date.now() / 1000, lines = [], who = r => [el('b', {}, r.project || 'a project'), ` · ${r.what}`];
   if (q.pid != null && !unlisted(q.project)) {
     const est = q.expect ? (q.left >= 0 ? ` · ~${span(q.expect)} expected, ~${span(q.left)} left` : ` · ${span(-q.left)} over its ~${span(q.expect)}`) : ' · no earlier run on this Mac';
-    lines.push(el('div', {class: 'oth', title: `holds the heavy-run turn (localmodels heavy): process ${q.pid}` + (q.expect ? `; estimate: the median of its last good runs on this Mac` : '')},
-      el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · started ${dayClock(q.since || now - q.seconds)} · running ${span(q.seconds)}`, est));
+    lines.push(el('div', {class: 'oth', title: `holds the heavy-run turn (localmodels heavy: CPU-heavy jobs of every project, one at a time): process ${q.pid}, started ${dayClock(q.since || now - q.seconds)}` + (q.expect ? `; estimate: the median of its last good runs on this Mac` : '')},
+      el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · running ${span(q.seconds)}`, est));
   } else if (q.pid == null) lines.push(el('div', {class: 'oth'}, el('span', {class: 'ptag q'}, 'heavy runs'), 'the turn is free; the first waiter takes it now'));
   q.waiting.forEach((w, i) => {
     if (unlisted(w.project)) return;
-    const turn = w.turn_in == null ? 'turn: no estimate (a run ahead has no earlier run on this Mac)'
+    const turn = w.turn_in == null ? 'turn: no estimate'
       : w.turn_in < 60 ? (i === 0 && q.pid != null ? 'turn: next, when the run ahead ends' : 'turn: now')
       : `turn ~${finishAt(now + w.turn_in)} (in ~${span(w.turn_in)})`;
-    lines.push(el('div', {class: 'oth', title: `waiting for the heavy-run turn since ${dayClock(w.came || now - w.seconds)}` + (w.expect ? `; its own estimate ~${span(w.expect)}` : '')},
-      el('span', {class: 'ptag q'}, `waiting ${i + 1}`), ...who(w), ` · waiting ${span(w.seconds)} · ${turn}`));
+    lines.push(el('div', {class: 'oth', title: `waiting ${span(w.seconds)} for the heavy-run turn, since ${dayClock(w.came || now - w.seconds)}` + (w.turn_in == null ? '; no estimate: a run ahead has no earlier run on this Mac' : '') + (w.expect ? `; its own estimate ~${span(w.expect)}` : '')},
+      el('span', {class: 'ptag q'}, `waiting ${i + 1}`), ...who(w), ` · ${span(w.seconds)} · ${turn}`));
   });
-  return lines.length ? el('div', {class: 'heavyq'}, ...lines) : null;
+  return lines.length ? el('div', {class: 'lines heavyq'}, ...lines) : null;
 }
 
 function renderRuns() {            // the runs: a block each, then submitted batches and pauses with no request now, a line each
@@ -1393,32 +1432,35 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   const out = runs.map(u => runBlock(u, jobs(u.batch.run_id)));
   const visible = new Set(runs.map(u => u.batch.run_id));
   const remaining = (S.declared || []).filter(p => !visible.has(p.run_id) && !unlisted(p.project));
-  for (const p of remaining)
-    out.push(el('div', {class: 'oth'}, pauseButton(p.run_id, p.paused, 'run'), ' ', el('b', {}, p.project),
-      p.name ? ` · ${p.name}` : ' · run', inspectRun(p.run_id), ...jobs(p.run_id).map(batchStatus)));
+  const lone = remaining.map(p =>
+    el('div', {class: 'oth'}, pauseButton(p.run_id, p.paused, 'run'), ' ', el('b', {}, p.project),
+      p.name ? ` · ${p.name}` : ' · run', inspectRun(p.run_id), ...jobs(p.run_id).flatMap(b => [' · ', ...batchStatus(b).childNodes])));
   const keys = new Set(us.map(u => u.pause_key).filter(Boolean));
   for (const p of remaining) { keys.add(p.run_id); visible.add(p.run_id); }
   for (const c of S.sessions || []) if (c.paused) keys.add(c.paused.key);   // a session's pause: on its row in Sessions and clients
   const idle = (S.paused || []).filter(p => !keys.has(p.key) && !unlisted(p.project) && !(S.presenting && p.scope === 'session' && !p.held && !p.finishing));   // paused
-  if (subs.length || idle.length) out.push(el('div', {class: 'others'},
-    ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
+  const others = [...lone, ...idle.map(p => el('div', {class: 'oth', title: p.why || ''}, pauseButton(p.key, p, p.scope), ' ', el('span', {class: 'ptag'}, 'paused'),
       ...(p.scope === 'session' ? [el('b', {}, claimWho(p.client || 'a coding', p)), ' · every request it sends']
         : [el('b', {}, p.project), p.scope === 'run' ? ` · ${p.run || '(unnamed run)'}` : ' · every request']), ` · since ${clock(p.at)}`,
       p.held || p.finishing ? ` · ${p.held || 0} held, ${p.finishing || 0} finishing` : ' · no request of it now')),
     ...subs.filter(b => !b.run_id || !visible.has(b.run_id)).map(b =>
-      el('div', {class: 'oth'}, el('b', {}, b.project), b.run_id ? inspectRun(b.run_id) : '', batchStatus(b)))));
+      el('div', {class: 'oth'}, el('b', {}, b.project), b.run_id ? inspectRun(b.run_id) : '', ' · ', ...batchStatus(b).childNodes))];
+  if (others.length) out.push(el('div', {class: 'lines'}, ...others));
   const hq = heavyLines(S.heavy);
   if (hq) out.push(hq);
   if (!out.length) out.push(el('div', {class: 'empty'}, 'No run is going on.'));
   keepButtons(box, () => box.replaceChildren(...out));
-  steady($('runs-card'), 'runs');
-  $('runs-hint').textContent = (runs.length ? 'who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate'
-    : 'work a program names as a run (X-Run): its progress, finish and pace') + (hq ? ' · heavy runs: CPU-heavy jobs of every project, one at a time' : '')
+  $('runs-head').classList.toggle('bare', !runs.length);
+  if (!$('runs-cols').children.length) $('runs-cols').append(...FIGURES.map(k => el('span', {}, k)));
+  $('runs-cols').title = 'each run over the last hour: items finished an hour, wall-clock time, requests and completion tokens per item, its tokens a second, the median request, its requests now (by Mac), and those that failed';
+  $('runs-hint').title = runs.length ? 'who sent each run, how far it is and when it is done, and its work over the last hour; ~ marks an estimate' : '';
+  $('runs-hint').textContent = (runs.length ? 'progress and finish; ~ marks an estimate' : 'work a program names as a run (X-Run): its progress, finish and pace')
     + (rest.length ? ` · programs with no run: Sessions and clients, below` : '');
+  steady($('runs-card'), 'runs', fitRuns($('runs-card'), box));
 }
 
 function blockerWords(u) {
-  return [...new Set((u.blockers || []).map(b => b.reason))].join(' · ');
+  return [...new Set((u.blockers || []).map(b => b.reason))].filter(w => !(u.paused && w.startsWith('paused'))).join(' · ');   // a pause has its own words
 }
 
 function claimPlace(c) {            // the checkout a claim (claims.py) holds and its branch; its project alone where those are hidden
@@ -1522,8 +1564,8 @@ function renderRecent() {
     el('td', {title: [r.project, r.session_source, r.title].filter(Boolean).join(' · ')}, el('span', {class: 'dot', style: `background:${color(r.project)}`}), r.project || '?'),
     el('td', {title: [r.kind, r.step, r.note].filter(Boolean).join(' · ')}, el('div', {}, kindWords(r.kind), st ? ' ' : '', st, r.step ? el('span', {class: 'muted'}, ' · ' + r.step) : '')),   // one line a request: more of them fit
     el('td', {class: 'ink2', title: peer ? `peer ${peer}` : r.copy || ''}, peer || 'replica ' + (r.copy && r.copy !== r.model ? (String(r.copy).match(/:(\d+)$/) || [0, 1])[1] : 1)),
-    el('td', {class: 'num'}, (+r.seconds || 0).toFixed(1)),
-    el('td', {class: 'num'}, (+r.waited || 0) >= 0.1 ? (+r.waited).toFixed(1) : '–'),
+    el('td', {class: 'num'}, secs(+r.seconds || 0)),
+    el('td', {class: 'num'}, (+r.waited || 0) >= 0.1 ? secs(+r.waited) : '–'),
     el('td', {class: 'num'}, full(r.out_tokens))); });
   tableIn(box, head, rows, 'localmodels log for the day');
 }

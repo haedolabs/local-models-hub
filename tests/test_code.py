@@ -548,8 +548,8 @@ def main():
         t('a run is a block of the Runs panel, under the tiles: who sent it (its program and process, its session), when it started and how long it has run, '
           'its items by phase and when it is done, and its work over the last hour (per item, per request, where it answers, failures, its pace)',
           'id="runs-card"' in page and "guard('Runs', renderRuns)" in page and 'function runBlock(u, batches)' in page and "'sent by'" in page and "'session'" in page
-          and "'started'" in page and "stat('items / hour'" in page and "stat('time / item'" in page and "stat('requests / item'" in page
-          and "stat('tokens / item'" in page and "stat('answering on'" in page and "stat('failed'" in page and 'function paceSpark(s)' in page
+          and 'started ${dayClock(b.started)} · running ${span(elapsed)}' in page and "stat('items/h'" in page and "stat('time/item'" in page and "stat('req/item'" in page
+          and "stat('tok/item'" in page and "stat('in flight'" in page and '[where, agents.length ?' in page and "stat('failed'" in page and 'function paceSpark(s)' in page
           and "phaseBar(b, 'segbar')" in page and 'id="users"' not in page and 'id="run-tile"' not in page)
         t('the dashboard switches models: a button on Loaded models, a dialog that says what is unloaded and loaded, and its outcome',
           'id="use-open"' in page and '<dialog id="use"' in page and "get('/hub/models')" in page and "fetch('/hub/use'" in page
@@ -569,8 +569,20 @@ def main():
           and '.hrow.one { display: flex;' in page and '.h-status { flex: 0 1 auto;' in page and 'minmax(0, 62%)' not in page
           and '.hrow.two { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(0, max-content) auto;' in page
           and '.hrow.two:has(#alerts > .alert, #banner.on) { grid-template-columns: auto minmax(30%, 1fr) minmax(0, max-content) auto; }' in page)
-        t("the Runs panel's title and hint share a line, and a run's figures take five columns, so its block is no taller than who sent it",
-          '<div class="card-head inline" id="runs-head">' in page and '.rstats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));' in page)
+        figures = re.search(r"const FIGURES = \[([^\]]*)\]", page)
+        figures = re.findall(r"'([^']+)'", figures.group(1)) if figures else []
+        drawn = re.findall(r"\n    stat\('([^']+)'", page)
+        t("a run's figures are named once, in the Runs panel's head, on the run's own grid: each figure sits in the column of its name, and keeps the name for a screen reader",
+          figures and drawn == figures and 'grid-column:${FIGURES.indexOf(k) + 1}' in page and '.runrow, #runs-head { display: grid; grid-template-columns:' in page
+          and '<div class="rstats" id="runs-cols"' in page and "FIGURES.map(k => el('span', {}, k))" in page and "el('span', {class: 'k'}, k)" in page, (figures, drawn))
+        t('the Runs panel takes at most its share of the height under the tiles, so the models, the lists and the charts keep theirs: paused runs fold to one line, '
+          'then the others from the last, then what is left out is counted and named in words; a page that scrolls folds nothing',
+          'const RUNS_SHARE = 0.45;' in page and 'function fitRuns(card, box)' in page and "steady($('runs-card'), 'runs', fitRuns($('runs-card'), box));" in page
+          and 'Math.min(h.px, most)' in page and '.runrow.fold .rsub' in page and 'more not shown`' in page and "overflowY !== 'hidden') return Infinity" in page)
+        t("a short window hides each card's description, which its title's tooltip keeps, and gives the line to the content",
+          '@media (max-height: 900px) and (min-height: 701px) and (min-width: 1101px) { .row .hint { display: none; } }' in page and "guard('card descriptions', hintTips)" in page)
+        t("Loaded models puts a model's details beside its name before it drops a replica's state, and never scales the modules into the state beside them",
+          "['tight', 'inline', 'compact', 'dense', 'cols']" in page and "box.querySelectorAll('.slots')].some(e => e.scrollWidth > e.clientWidth + 1)" in page)
         kp = page[page.find('<section class="kpis">'):page.find('</section>', page.find('<section class="kpis">'))]
         t("a tile is two lines: its label, then its value with its detail beside it (the memory meter a hairline along its foot, the SoC chip beside both)",
           kp.count('class="vrow"') == 6 and '<div class="foot" id="k-ans-f">' in kp and kp.find('id="k-ans"') < kp.find('id="k-ans-f"') < kp.find('Queued')
@@ -586,7 +598,7 @@ def main():
           '(the chips shrink, a second alert waits behind "+N more"), a legend stays on one line, and the Runs panel\'s height is held (it grows at once, '
           'and shrinks only after a minute of needing less)',
           '.kpis > .card { flex: 1 1 0; min-width: 0; }' in page and '.h-status, .h-ext { flex-wrap: nowrap;' in page and 'id="alerts-more"' in page
-          and '.legend { display: flex; flex-wrap: nowrap;' in page and 'function steady(box, key)' in page and "steady($('runs-card'), 'runs')" in page
+          and '.legend { display: flex; flex-wrap: nowrap;' in page and 'function steady(box, key, most = Infinity)' in page and "steady($('runs-card'), 'runs'," in page
           and 'STEADY_FOR = 60000' in page)
         t('a run is paused and resumed from its block in the Runs panel (and a project from its client line, a coding session from its row, a pause with no request '
           'now from its own line): POST /hub/pause or /hub/resume with the opaque key (a session\'s ID for a session), the button busy until the snapshot shows the change, '
@@ -594,7 +606,7 @@ def main():
           'function pauseButton(key, paused, what)' in page and "fetch('/hub/' + want" in page and "key.startsWith('s:') ? {session: key.slice(2)} : {key}" in page
           and "pauseButton('s:' + c.id, c.paused, 'session')" in page and 'const state = control || (' in page
           and page.count("pauseButton(u.pause_key, u.paused, u.pause_scope)") == 2 and '(S.paused || [])' in page
-          and "el('span', {class: 'ptag'}, 'paused')" in page and 'held at the gateway' in page and "'runrow paused'" in page)
+          and "el('span', {class: 'ptag'}, 'paused')" in page and '${u.held} held`' in page and "'runrow paused'" in page)
         t("the Runs panel holds runs only (and submitted batches, and pauses with no request now); a client with no run is a row of Sessions and clients, "
           "bottom right: its program, project, the kind in words (an ask is a local agent) with its session, and what it is doing (an idle one: listed until "
           "its lease ends); it offers \"pause project\" only while it has requests answering or queued, and a press that spans a redraw still counts",
@@ -610,8 +622,8 @@ def main():
           'function heavyLines(q)' in page and 'if (!q) return null;' in page and 'const hq = heavyLines(S.heavy);' in page and 'if (hq) out.push(hq);' in page
           and "el('span', {class: 'ptag'}, 'heavy run')" in page and '`waiting ${i + 1}`' in page and 'started ${dayClock(q.since' in page
           and 'running ${span(q.seconds)}' in page and 'expected, ~${span(q.left)} left' in page and 'over its ~${span(q.expect)}' in page
-          and 'no earlier run on this Mac' in page and 'waiting ${span(w.seconds)}' in page and 'turn ~${finishAt(now + w.turn_in)}' in page
-          and '.heavyq {' in page and '.ptag.q {' in page)
+          and 'no earlier run on this Mac' in page and 'waiting ${span(w.seconds)} for the heavy-run turn' in page and '; no estimate: a run ahead has no earlier run on this Mac' in page and 'turn ~${finishAt(now + w.turn_in)}' in page
+          and '.lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));' in page and "{class: 'lines heavyq'}" in page and '.ptag.q {' in page)
         t("each phase leads with its state in words (now, next, later, done), in a run's block",
           "const STATE = {running: 'now', waiting: 'next', later: 'later', done: 'done'}" in page and "el('i', {class: 'state'}, STATE[s])" in page
           and 'function phaseStates(ps)' in page and "tag('later'," in page and 'phaseWords(b)' in page)
