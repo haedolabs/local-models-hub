@@ -449,7 +449,7 @@ def _phase(now, phase, unload):
 
 def _refusal(words):
     """A refused switch's words as a request shows them: what held it, without use()'s advice to a person."""
-    m = re.fullmatch(r'not now: (.*)\. Try again when it is done\.', words, re.S)
+    m = re.fullmatch(r'not now: (.*)\. Try again when it is done or paused\.', words, re.S)
     return m.group(1) if m else words
 
 

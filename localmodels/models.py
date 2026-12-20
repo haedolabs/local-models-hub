@@ -15,9 +15,9 @@ all than one copy of eight (GUIDE.md, "Where to send requests"). So:
            gateway start, after a crash, an eject or an `lms unload`, and never unloaded for being idle. Its load waits only
            for its own weights and EMBED_ROOM free, never for headroom_gb, and it is left out of the chat families' room
            (room_for), slots (llmshare.at_once) and admission budgets. A failed load is tried again after 1, 2, then 5 min.
-  use()    a swap: refused while another run is using anything it would unload; then the rest is unloaded and the model
-           loaded, with all its copies when it is a family. Swapping away drops the second copy with the first, so the
-           other model has the room; swapping back brings both.
+  use()    a swap: refused while another run is using anything it would unload (a paused run is not, once its requests
+           finish); then the rest is unloaded and the model loaded, with all its copies when it is a family. Swapping away
+           drops the second copy with the first, so the other model has the room; swapping back brings both.
 Every load and unload holds llmshare's swap lock, so the keeper and a swap never interleave. LM Studio's server is
 started only when it is down: `lms server start` on a running server restarts it and cuts every request in flight.
 
@@ -802,7 +802,7 @@ def _unload_off(off):
                       + '; instance manager paused (no loads, reloads, recycles or server starts)']
     if off.get('peers'):                                     # slot locks are this Mac's alone: a peer's slots are counted by the link
         n = max(len(maint.local_work()), sum(llmshare.busy_slots().values()))
-    else: n = len(llmshare.inflight())
+    else: n = len(maint.in_flight())
     if n: return did + [f'switching off: waiting for {n} request{"s" if n != 1 else ""} in flight' + (' on this Mac' if off.get('peers') else '') + ' to finish before unloading']
     if not server_up():
         maint.off_done(off['at'], "LM Studio's server is not running: nothing loaded"); return did + ["switched off: LM Studio's server is not running, nothing to unload"]
@@ -1153,7 +1153,7 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
                 why_fit = _gpu_fit(m, len(want), rows, drop, want, f.get('kind') == 'embedding', require_size=bool(drop))
                 if why_fit: return 1, f'not swapping: {key} {why_fit}'
         with llmshare.swap_guard(drop, loading=want, project=project) as why:
-            if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done.'
+            if why: return 3, 'not now: ' + '; '.join(why) + '. Try again when it is done or paused.'
             stalled = set(crashes._read(fresh=True).get('stalled') or {})
             blocked = stalled.intersection(want + drop, (r['id'] for r in rows))
             if blocked: return 3, f"waiting for stalled instance recovery: {', '.join(sorted(blocked))}"
@@ -1168,6 +1168,7 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
                 if older: return 3, f'cannot unload {i}: LM Studio would unload {older}'
                 left = [r for r in left if r['id'] != i]
             asked = False
+            paused = llmshare.paused_words([i for i in drop if llmshare.family(i) != llmshare.family(ident)], project)
 
             def refused():
                 """What holds the swap back, asked once: just before its first change, while nothing has changed."""
@@ -1216,7 +1217,7 @@ def use(key, ident=None, context=None, parallel=None, dry=False, wait=120, proje
             stalled = [] if crashes.swapped(ident, want) else sorted(set(want) & set(crashes._read(fresh=True).get('stalled') or {}))
     n = len(want)
     words = f"{ident} loaded" + (f" as {n} replicas" + (f", {n * parallel} slots" if parallel else '') if n > 1 else '')
-    return 0, words + (f"; {', '.join(stalled)} stalled as it loaded and is reloaded by the instance manager" if stalled else '')
+    return 0, words + (f"; {', '.join(stalled)} stalled as it loaded and is reloaded by the instance manager" if stalled else '') + (f'; {paused}' if paused else '')
 
 
 # ---------------------------------------------------------------- the dashboard's model switch (GET /hub/models, POST /hub/use)

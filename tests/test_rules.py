@@ -401,6 +401,91 @@ def test_listing(box):
     L.LMS, L.PS_TIMEOUT = real[0], real[1]; L._ps.update(real[2])
 
 
+def test_paused_swap(box):
+    print('a swap while a run is paused: its leases do not hold the model, its answering requests do')
+    from localmodels import llmshare as L, maint, models, peers, runs
+    client = subprocess.Popen(['/bin/sleep', '60'])
+    pid, now = client.pid, time.time()
+    for d in (L.LEASES, L.INFLIGHT): shutil.rmtree(d, ignore_errors=True); os.makedirs(d)
+
+    def lease(name, **k):
+        L._write(os.path.join(L.LEASES, name + '.json'), dict(dict(v=2, project='survey', pid=pid, models=[B], kind='batch', since=now, beat=time.time()), **k))
+
+    def mark(n, **k):
+        L._write(os.path.join(L.INFLIGHT, f'{os.getpid()}-{n}.json'), dict(dict(hub_pid=os.getpid(), pid=pid, project='survey', model=B, kind='batch', run='r1',
+                                                                              state='paused', since=now, t0=now), **k))
+
+    def seen(run, at=None, **k): return dict(dict(run=run, run_id=None, sessions=[], at=at or time.time()), **k)
+    blockers = lambda: L.swap_blockers([B], note=False)
+    slots = {}
+    try:
+        with patch.object(L, 'loaded', _sandbox.listing(lambda fresh=False, force=False: [row(B), row(C2)])), patch.object(L, 'busy_slots', lambda: dict(slots)), \
+                patch.object(L, 'read_ok', lambda: True):
+            lease('own'); lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1')]); mark(1); mark(2)
+            t('not paused: the run refuses the swap, whatever its marks say', 'survey' in ' '.join(blockers()), blockers())
+            runs.pause('survey', 'r1')
+            t('paused, every request held at the gateway: its own lease and the hub lease let the swap go', blockers() == [], blockers())
+            mark(1, state='answering', copy=B)
+            t('a request of it still answering here holds the swap, and the words say it is paused and finishing',
+              len(blockers()) == 1 and 'is paused, with 1 request still finishing on' in blockers()[0], blockers())
+            mark(1, state='answering', copy=f'{B} on peer-a')
+            t('one answering on a peer does not', blockers() == [], blockers())
+            mark(1); slots[L._safe(B)] = 1
+            t('a slot in use on the model still holds it, whoever uses it', blockers() and 'slot' in blockers()[0], blockers())
+            slots.clear()
+            mark(3, run='r2', state='queued')
+            t('a request of another run by the same program holds the swap', 'a batch in the survey project' in ' '.join(blockers()) and 'paused' not in ' '.join(blockers()), blockers())
+            os.remove(os.path.join(L.INFLIGHT, f'{os.getpid()}-3.json'))
+            lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1'), seen('r2')])
+            t('...and so does another run between two requests', bool(blockers()), blockers())
+            lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1'), seen('r2', at=now - L.STALE - 5)])
+            t('...until its last request is as old as a lease may be', blockers() == [], blockers())
+            for n in (1, 2): os.remove(os.path.join(L.INFLIGHT, f'{os.getpid()}-{n}.json'))
+            t('a paused run whose client waits to ask again (no request now) lets the swap go', blockers() == [], blockers())
+            os.remove(os.path.join(L.LEASES, 'hub.json'))
+            t('a lease that nothing ties to the paused run holds the swap', bool(blockers()), blockers())
+            runs.resume('survey'); runs.pause('survey')
+            t('a whole project paused: each of its leases lets the swap go', blockers() == [], blockers())
+            lease('other', project='atlas')
+            t('another project still holds it', len(blockers()) == 1 and 'atlas' in blockers()[0], blockers())
+            os.remove(os.path.join(L.LEASES, 'other.json')); runs.resume('survey')
+            t('resumed: it holds the swap again', bool(blockers()), blockers())
+
+            lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen(None, sessions=['ses-1'])]); mark(1, run=None, session='ses-1')
+            runs.pause_session('ses-1', 'codex')
+            t('a paused coding session lets the swap go', blockers() == [], blockers())
+            lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('durable')])
+            t('...but not a durable batch it submitted, which keeps its own control', bool(blockers()), blockers())
+            runs.resume_session('ses-1')
+
+            lease('hub', via='hub', hub_pid=os.getpid(), lately=[seen('r1')]); mark(1); runs.pause('survey', 'r1')
+            with patch.object(peers, 'view', return_value=[]):
+                t('the model unloaded is named, with who needs it back', L.paused_words([B]) == f'paused: a batch in the survey project uses {B}, so resume it after {B} is loaded again', L.paused_words([B]))
+            with patch.object(peers, 'view', return_value=[dict(name='peer-a', families={B: dict(match=True)})]):
+                t('...and which peer answers it meanwhile', L.paused_words([B]).endswith(f'(resumed before that, only peer-a answers it)'), L.paused_words([B]))
+            t('nothing paused on another model: no words', L.paused_words(['other/model']) == '', L.paused_words(['other/model']))
+            t('switched off: the unload waits for requests answering, never for those a pause holds', maint.in_flight() == []
+              and len(maint.in_flight([dict(state='paused'), dict(state='answering'), dict(state='queued')])) == 2, maint.in_flight())
+
+        here, other = [B, C2], 'other/model'
+        def load(key, ident, context, parallel): here.append(ident); return True, 'ok'
+        with patch.object(L, 'loaded', _sandbox.listing(lambda fresh=False, force=False: [dict(row(i), key=L.family(i)) for i in here])), patch.object(L, 'busy_slots', lambda: {}), patch.object(L, 'read_ok', lambda: True), \
+                patch.object(models, 'unload', lambda i: (here.remove(i), (True, ''))[1]), patch.object(models, 'load', load), patch.object(models, '_listed', lambda: set(here)), \
+                patch.object(models, 'on_disk', lambda k, disk=None: dict(key=k, size_gb=10)), patch.object(models, '_gpu_fit', lambda *a, **k: ''), \
+                patch.object(models, 'ensure_server', lambda *a, **k: True), patch.object(recycle, 'oldest_first', lambda rows, i: None), \
+                patch.object(L, 'settings', lambda: dict(families={B: dict(key=B, copies=2, context=65536, parallel=4)})), patch.object(peers, 'view', return_value=[]):
+            runs.resume('survey')
+            code, words = models.use(other)
+            t('a switch while the run is not paused is refused, and the words say a pause would do', code == 3 and here == [B, C2] and words.endswith('Try again when it is done or paused.'), (code, words))
+            runs.pause('survey', 'r1')
+            code, words = models.use(other)
+            t('the same switch once it is paused: made, and the words say what the run needs back', code == 0 and here == [other] and 'loaded' in words and f'resume it after {B}' in words, (code, words, here))
+    finally:
+        runs.resume('survey'); runs.resume_session('ses-1')
+        client.kill(); client.wait()
+        for d in (L.LEASES, L.INFLIGHT): shutil.rmtree(d, ignore_errors=True)
+
+
 def test_unload(box):
     print("unloading one instance: by its exact id through LM Studio's REST API; the command only where that API is missing")
     import http.server, threading
@@ -3301,6 +3386,7 @@ def main():
         test_listing(box)
         test_server_probe(box)
         test_unload(box)
+        test_paused_swap(box)
         test_keep(box)
         test_swap_away(box)
         test_embedding(box)

@@ -1893,7 +1893,7 @@ function renderUse() {                 // the button and the words beside the ac
     say('use', off ? `${u.model}: waiting for ${S.maintenance.inflight || 0} request${S.maintenance.inflight === 1 ? '' : 's'} in flight here` : `loading ${u.model} · ${span(Math.max(0, Date.now() / 1000 - u.at))}`, 'busy');
   } else if (useSeen) {
     useSeen = 0;
-    say('use', u && u.ok ? u.words + (u.serve ? '' : ' for manual use') : 'model switch failed', u && u.ok ? 'done' : 'fail', u && u.ok ? 10000 : 20000);
+    say('use', u && u.ok ? u.words.replace(/;|$/, (u.serve ? '' : ' for manual use') + '$&') : 'model switch failed', u && u.ok ? 'done' : 'fail', u && u.ok ? 10000 : 20000);
   }
 }
 function useList() {

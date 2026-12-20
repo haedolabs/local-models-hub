@@ -109,7 +109,7 @@ TOOLS = [
      "and free-text steps. This names the project; a batch's name is the X-Run header on its requests, a job's the phase in X-Step.",
      'inputSchema': _o({'name': {'type': 'string'}, 'formerly': {'type': 'array', 'items': {'type': 'string'}}, 'private': {'type': 'boolean'}}, ['name'])},
     {'name': 'swap_check', 'description': 'Whether these models may be unloaded or reloaded now (a swap, a context change): '
-     'empty blockers means yes; otherwise the clients using them. Never swap when it names anyone.',
+     'empty blockers means yes; otherwise the clients using them (a paused run is not, once its requests finish). Never swap when it names anyone.',
      'inputSchema': _o({'models': {'type': 'array', 'items': {'type': 'string'}}})},
 ]
 

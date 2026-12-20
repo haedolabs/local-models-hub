@@ -164,10 +164,18 @@ def log(rec):
     llmshare._append(llmshare.REQUESTS, dict(rec, hub=os.getpid(), **({'gen': GENERATION} if GENERATION else {})), roll_at=LOG_MAX)
 
 
-def begin_lease(pid, project, kind, model, who, front=None):
+def _lease_run(rec, run):
+    """Keep in a hub lease (its `lately`) the run a request names ({run, run_id, sessions}), beside those of its last STALE
+    seconds, so a swap can tell a paused run's lease from another's (runs.lease_held)."""
+    now = time.time()
+    rec['lately'] = [r for r in rec.get('lately') or [] if now - r['at'] <= llmshare.STALE and any(r[k] != run[k] for k in run)] + [dict(run, at=now)]
+
+
+def begin_lease(pid, project, kind, model, who, front=None, run=None, sessions=()):
     """The hub's lease for a program that sends it requests: written at each request, refreshed while one is in flight,
     and left to age out two minutes after the last. front: the peer Mac that sent it over the link (one lease per front
-    and project, so a swap here is refused while a front's batch uses the model)."""
+    and project, so a swap here is refused while a front's batch uses the model). run, sessions: the run it names
+    (runs.from_headers) and the coding session IDs a pause of it matches."""
     with _lock:
         holder = holder_pid(pid)
         path = llmshare.hub_lease_path(project, holder, front)
@@ -175,6 +183,8 @@ def begin_lease(pid, project, kind, model, who, front=None):
                                                        since=time.time(), via='hub', app=who.get('app'), **({'from': front} if front else {}))))
         e['n'] += 1
         rec = e['rec']
+        run = dict(run=(run or {}).get('run'), run_id=(run or {}).get('run_id'), sessions=list(sessions))
+        _lease_run(rec, run)
         if model and model not in rec['models']: rec['models'].append(model)
         for k in ('session', 'host_session', 'harness'):
             if who.get(k): rec[k] = who[k]
@@ -187,12 +197,14 @@ def begin_lease(pid, project, kind, model, who, front=None):
             if e['n'] <= 0: _live.pop(path, None)
             errors.record('hub lease: publish', ex)
             return None                                    # never run an unattributed, swap-unprotected request
-        return e
+        return e, run
 
 
-def end_lease(entry):
-    """Release the entry acquired by this request, even when adoption moved its file."""
+def end_lease(lease):
+    """Release the entry acquired by this request (begin_lease), even when adoption moved its file."""
+    entry, run = lease
     with _lock:
+        _lease_run(entry['rec'], run)
         entry['n'] -= 1
         entry['rec']['beat'] = time.time()
         try: llmshare._write(entry['path'], entry['rec'])
@@ -1134,7 +1146,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     note = 'model swap in progress'
                     code, _ = self._send(503, dict(error=note), retry_after=1)
                     return
-                lease = begin_lease(pid, project, kind, model, who, front)
+                lease = begin_lease(pid, project, kind, model, who, front, run, self._sessions)
                 if lease is None:
                     code, note = 503, 'could not publish the request lease; refusing to run without swap protection'
                     self._send(code, dict(error=note), retry_after=RETRY_AFTER)
@@ -1749,7 +1761,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             if names.presenting():
                 def shown(r):
                     out = names.user(r)
-                    for k in ('session', 'host_session', 'log_dir', 'title'): out.pop(k, None)
+                    for k in ('session', 'host_session', 'log_dir', 'title', 'lately'): out.pop(k, None)
                     return out
                 flying, leases = [shown(r) for r in flying], [shown(r) for r in leases]
                 grouped = {}

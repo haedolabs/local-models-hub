@@ -37,7 +37,7 @@ The rules every project follows:
      each other.
   2. Every run that lasts holds a lease: with llmshare.lease('<project>', [model], 'batch'): ...
   3. Before unloading or reloading a model (a swap, a context change), ask llmshare.swap_blockers(models): if anything
-     is using one of them, do not swap: say who is using it and stop.
+     is using one of them, do not swap: say who is using it and stop. A paused run uses nothing once its requests finish.
   4. Never stop LM Studio's server (starting it is safe at any time). Keep your own logs, ports and MCP server name.
 
   python3 llmshare.py          what is using LM Studio now: models, runs by project, requests running, the last week
@@ -1300,25 +1300,58 @@ def model_busy(row):
 
 
 # ---------------------------------------------------------------- rule 3: no swap under someone else's run
-def swap_blockers(models, note=True, project=None):
-    """Why unloading or reloading these models must wait, in plain words; empty means the swap is safe. A run's own lease
-    does not count against itself (a run may swap its own model); the hub's leases for other programs always count.
-    note: count a refusal in waits.jsonl; a check repeated every pass while a request waits (demand.py) counts none.
-    project: how a run's project is written in the words (as seen when None; `mark` for words the hub records)."""
-    ms, why, seen, name = set(models or []), [], set(), project or str
-    fams = {family(m) for m in ms}                        # a run on one copy may be sent to any copy of it next
-    rows, ok = loaded(fresh=True, force=True, sure=True)
-    if not ok:
-        return ["lms ps failed, so the loaded models are unknown; retry shortly"]
-    for d in sorted(leases(), key=lambda d: d.get('since', 0)):
+def _lease_users(fams):
+    """The programs with a live lease on these families, oldest first: [(lease, its models among them, whether a pause holds
+    it, its requests still finishing)] (runs.lease_held). Never this process's own lease."""
+    from . import runs
+    held, out, seen = sorted(leases(), key=lambda d: d.get('since', 0)), [], set()
+    marks = inflight() if runs.pauses() or runs.session_pauses() else None
+    for d in held:
         hit = sorted({m for m in d.get('models') or [] if family(m) in fams})
         if (d.get('pid') == os.getpid() and d.get('via') != 'hub') or not hit: continue
         key = (d.get('project'), d.get('pid'), d.get('from'))
         if key in seen: continue
         seen.add(key)
+        out.append((d, hit, *(runs.lease_held(d, held, marks, fams) if marks is not None else (False, 0))))
+    return out
+
+
+def _lease_words(d, name):
+    """'a batch in the local-models project', for a lease."""
+    what = 'requests via the gateway' if d.get('via') == 'hub' and d.get('kind') == 'other' else f"a {d.get('kind')}"
+    return f"{what} in the {name(d.get('project'))} project{' on ' + str(d['from']) if d.get('from') else ''}"
+
+
+def paused_words(models, project=None):
+    """For a swap that unloads these models: the paused runs that use them, and what they need before they resume; '' when
+    there are none. project: as swap_blockers's."""
+    fams = {family(m) for m in models or []}
+    users = [(d, hit) for d, hit, held, _ in _lease_users(fams) if held]
+    if not users: return ''
+    from . import peers
+    need = sorted({family(m) for _, hit in users for m in hit})
+    there = sorted({p['name'] for p in peers.view() for f in need if ((p.get('families') or {}).get(f) or {}).get('match')})
+    who = ', '.join(dict.fromkeys(_lease_words(d, project or str) for d, _ in users))
+    return (f"paused: {who} uses {', '.join(need)}, so resume it after {', '.join(need)} is loaded again"
+            + (f" (resumed before that, only {', '.join(there)} answers it)" if there else ''))
+
+
+def swap_blockers(models, note=True, project=None):
+    """Why unloading or reloading these models must wait, in plain words; empty means the swap is safe. A run's own lease
+    does not count against itself (a run may swap its own model); the hub's leases for other programs always count, except
+    those of a paused run with no request still finishing here.
+    note: count a refusal in waits.jsonl; a check repeated every pass while a request waits (demand.py) counts none.
+    project: how a run's project is written in the words (as seen when None; `mark` for words the hub records)."""
+    ms, why, name = set(models or []), [], project or str
+    fams = {family(m) for m in ms}                        # a run on one copy may be sent to any copy of it next
+    rows, ok = loaded(fresh=True, force=True, sure=True)
+    if not ok:
+        return ["lms ps failed, so the loaded models are unknown; retry shortly"]
+    for d, hit, held, finishing in _lease_users(fams):
+        if held: continue
         since = time.strftime('%H:%M', time.localtime(float(d.get('since') or 0)))
-        what = 'requests via the gateway' if d.get('via') == 'hub' and d.get('kind') == 'other' else f"a {d.get('kind')}"
-        why.append(f"{what} in the {name(d.get('project'))} project{' on ' + str(d['from']) if d.get('from') else ''} (since {since}) is using {', '.join(hit)}")
+        doing = f"is paused, with {finishing} request{'s' if finishing != 1 else ''} still finishing on" if finishing else 'is using'
+        why.append(f"{_lease_words(d, name)} (since {since}) {doing} {', '.join(hit)}")
     if not why:
         busy = busy_slots()
         for r in rows:

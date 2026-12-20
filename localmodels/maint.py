@@ -400,7 +400,13 @@ def view(now=None):
     m = read(now=now)
     return dict(phase=m['phase'], start=m.get('start'), end=m.get('end'), minutes=m['minutes'], why=m.get('why'), words=words(m, now),
                 off=bool(m.get('off')), unloaded=m.get('unloaded'), peers=bool(m.get('peers')), manual=m.get('manual'),
-                inflight=(len(local_work()) if m.get('peers') else len(llmshare.inflight())) if m.get('off') and not m.get('unloaded') else None) if m else None
+                inflight=(len(local_work()) if m.get('peers') else len(in_flight())) if m.get('off') and not m.get('unloaded') else None) if m else None
+
+
+def in_flight(marks=None):
+    """The requests an unload waits for while switched off: every one but those a pause holds, which end only with the
+    pause. marks: llmshare.inflight() (read now when None)."""
+    return [d for d in (llmshare.inflight() if marks is None else marks) if d.get('state') != 'paused']
 
 
 def local_work(marks=None):

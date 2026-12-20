@@ -596,7 +596,7 @@ def run(box, transport_only=False):
             raw_status = json.load(urllib.request.urlopen(url + '/hub/status', timeout=10))
             t('presentation mode covers raw error and status endpoints too, not only the rendered dashboard',
               raw_errors == dict(errors=[], presenting=True) and '"session"' not in json.dumps(raw_status)
-              and 'host_session' not in json.dumps(raw_status), (raw_errors, list(raw_status)))
+              and 'host_session' not in json.dumps(raw_status) and raw_status['leases'] and 'lately' not in json.dumps(raw_status), (raw_errors, list(raw_status)))
         finally: names.present_off()
         held = lambda: (len(os.listdir(llmshare.INFLIGHT)) if os.path.isdir(llmshare.INFLIGHT) else 0, sum(e['n'] for e in gateway._live.values()))
         def held_detail():
@@ -857,9 +857,15 @@ def run(box, transport_only=False):
         time.sleep(1.5)
         t('a request queued when its run is paused steps out of the queue: the slots free up and it is not sent',
           code == 200 and 'queued-then-paused' not in [s_[1] for s_ in Fake.seen] and th.is_alive(), (code, Fake.seen))
+        clear_leases()                                       # the requests before it, of no run
+        with gateway._lock: kept = [e for e in gateway._live.values() if e['n'] > 0]
+        for e in kept: e['rec']['lately'] = [r for r in e['rec']['lately'] if r['run'] == 'pausetest']; llmshare._write(e['path'], e['rec'])
+        t('its lease names the run each request is for, so a swap knows the lease is a paused run\'s', kept and all(e['rec']['lately'] for e in kept)
+          and runs.pauses() and llmshare.swap_blockers([F], note=False) == [], (kept, llmshare.swap_blockers([F], note=False)))
         hub_call('/hub/resume', {'project': 'local-models', 'run': 'pausetest'})
         th.join(20)
         t('resumed: it is sent and answered', got.get('code') == 200 and 'queued-then-paused' in [s_[1] for s_ in Fake.seen], (got.get('code'), Fake.seen))
+        t('...and its lease holds the model again', any('local-models' in w for w in llmshare.swap_blockers([F], note=False)), llmshare.swap_blockers([F], note=False))
         plan()
         code, body = hub_call('/hub/pause', {'project': 'local-models'})
         code2, r, h = ask(tag='whole-project', kind='batch', headers={'X-Timeout': '5'})

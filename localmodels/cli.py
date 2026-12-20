@@ -19,7 +19,7 @@
   localmodels off [--force] [reason ...]   switch the local models off: new requests get 503, every instance is unloaded
                                  once the requests in flight finish, and nothing is loaded, reloaded or started (crash
                                  recovery, load_at_start, LM Studio's server) until `localmodels on`; kept across restarts.
-                                 Refused while a run holds a lease on a loaded model, unless --force
+                                 Refused while a run that is not paused holds a lease on a loaded model, unless --force
   localmodels off --peers [reason ...]   the same here, while the gateway keeps admitting requests and sends every one to
                                  its peers' slots (503 with Retry-After when no peer can take it); nothing is cut and no
                                  lease refuses it: this Mac's instances are unloaded once the requests on them finish.
@@ -29,6 +29,7 @@
                                  request of a project: requests already answering finish; the rest wait at the gateway, out
                                  of the queue, until resumed (a program whose own budget, X-Timeout, runs out first gets
                                  503 "run paused" with Retry-After; the hub's agents wait as long as the pause lasts).
+                                 Once its requests finish, its model may be switched; load it again before resuming
                                  No arguments: the pauses in force. The dashboard's Runs panel has the same buttons
   localmodels resume <project> [<run>]   resume it; a project resumes every run of it
   localmodels inspect|pause|resume --run-id ID   inspect progress and blockers or control one generation
