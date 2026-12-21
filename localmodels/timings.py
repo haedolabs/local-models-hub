@@ -24,9 +24,11 @@ Nothing of a command but its name is kept, and not the folder it ran in. When th
 repository, a step's row also keeps the commit and its tree id, whether the working tree had changes not committed, and
 the project's name as the hub's screens show it (names.py), never the folder's own name when they would not show it.
 --once skips the command when the same step with the same command, run and folder in the repository already passed on
-the same clean tree in the last 7 days; --fresh runs it anyway. Only a step whose result depends on the committed files
-alone should use it: never one with outside effects (an install, a push) or outside inputs (a device, the network).
-A skipped step is recorded with skipped and the seconds it saved, and is never read as a time.
+the same clean tree in the last 7 days, with no failed or stopped run of it on that tree since; --fresh runs it anyway.
+Only a step whose result depends on the committed files alone should use it: never one with outside effects (an
+install, a push) or outside inputs (a device, the network).
+A skipped step is recorded with skipped and the seconds it saved, and is never read as a time. `localmodels heavy run
+--once` (heavy.py) keys a heavy run the same way, by its label with no run.
 
 """
 import hashlib, json, os, re, signal, statistics, subprocess, sys, time
@@ -220,11 +222,31 @@ def _when(at): return time.strftime('%Y-%m-%d %H:%M', time.localtime(at or 0))
 
 
 def passed(key, rows=None, now=None):
-    """The latest pass on record with this --once key on a clean tree in the last ONCE_DAYS days, or None."""
+    """The pass --once reuses for this key, or None: the newest pass on a clean tree, in the last ONCE_DAYS days, with
+    no failed or stopped run of the key after it. A failure counts whatever the tree was by its end, since a run that
+    starts clean can leave files behind. A skip ran nothing, and a pass on a dirty tree tested other files: neither
+    decides."""
     since = (time.time() if now is None else now) - ONCE_DAYS * 86400
     for r in reversed(history() if rows is None else rows):
-        if r.get('key') == key and _good(r) and r.get('dirty') is False and (r.get('at') or 0) >= since: return r
+        if r.get('key') != key or r.get('skipped'): continue
+        if not _good(r): return None
+        if r.get('dirty') is False: return r if (r.get('at') or 0) >= since else None
     return None
+
+
+def skip_pass(step, run, rid, key, state, say, who):
+    """--once: when a pass with key is on record for this clean tree, say so, record the skip and return True; else say
+    why the command runs and return False. who prefixes each line ('step', 'heavy')."""
+    why = ('not in a git repository, or git did not answer' if not state else
+           'the working tree has changes not committed' if state['dirty'] else '')
+    prev = None if why else passed(key)
+    if prev:
+        saved = float(prev['seconds'])
+        say(f"{who}: {step} passed on this tree at {_when(prev.get('at'))} in {clock(saved)}: skipped (--fresh runs it)")
+        record(step, 0, 0, run, rid, git=state, key=key, skipped=True, saved=round(saved, 2))
+        return True
+    say(f"{who}: {step} runs: {why or f'no pass on this tree in the last {ONCE_DAYS} days'}")
+    return False
 
 
 # ---------------------------------------------------------------- a step
@@ -241,16 +263,7 @@ def run_step(step, cmd, run=None, say=None, once=False, fresh=False):
     rid = _run_id(run) if run else env['LOCALMODELS_RUN_ID']
     state = git_state()
     key = step_key(step, run, cmd, state) if state else ''
-    if once and not fresh:
-        why = ('not in a git repository, or git did not answer' if not state else
-               'the working tree has changes not committed' if state['dirty'] else '')
-        prev = None if why else passed(key)
-        if prev:
-            saved = float(prev['seconds'])
-            say(f"step: {step} passed on this tree at {_when(prev.get('at'))} in {clock(saved)}: skipped (--fresh runs it)")
-            record(step, 0, 0, run, rid, git=state, key=key, skipped=True, saved=round(saved, 2))
-            return 0
-        say(f"step: {step} runs: {why or f'no pass on this tree in the last {ONCE_DAYS} days'}")
+    if once and not fresh and skip_pass(step, run, rid, key, state, say, 'step'): return 0
     say(f'step: {step}, {words(estimate(step, run))}')
     if not run:
         p = plan_words(step)
@@ -397,6 +410,7 @@ def report(days=7, rows=None, now=None):
 
     twice, last_key, last_pass = {}, {}, {}
     for r in ran:
+        if r.get('key') and not _good(r): last_key.pop(r['key'], None)   # as passed()
         if not _good(r): continue
         k, rule = who(r), None
         if r.get('key'):

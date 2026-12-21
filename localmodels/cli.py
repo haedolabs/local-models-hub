@@ -39,11 +39,14 @@
   localmodels claims             which coding session works in which checkout, from the claim files models.json "claims"
                                  names: this Mac's live claims with the command that releases each (never run here), the
                                  claims refused in the last hour, and each peer's claims, each Mac apart
-  localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy job at a time on
-                                 this Mac (a test suite, an app build, a run of checks), first come, first served; COMMAND
-                                 runs in its turn at nice 10 or more (--nice 0 keeps its priority), with HEAVY_HELD=1 (a
-                                 heavy run inside it runs at once; so does any with HEAVY=off); a timed run: its estimate
-                                 and its steps are said when the turn comes, and its time is kept
+  localmodels heavy run [--once [--fresh]] [--name WHAT] [--nice N] -- COMMAND ...   the heavy-run queue: one CPU-heavy
+                                 job at a time on this Mac (a test suite, an app build, a run of checks), first come, first
+                                 served; COMMAND runs in its turn at nice 10 or more (--nice 0 keeps its priority), with
+                                 HEAVY_HELD=1 (a heavy run inside it runs at once; so does any with HEAVY=off); a timed run:
+                                 its estimate and its steps are said when the turn comes, and its time is kept with the tree
+                                 it started on; --once skips COMMAND, without waiting for the turn, when the same label,
+                                 command and folder passed on this same clean tree in the last 7 days (--fresh runs it
+                                 anyway; no effect inside a heavy run or with HEAVY=off)
   localmodels heavy hold --for PID [--name WHAT] | heavy release --for PID   the turn for a shell script's $$: held until
                                  PID ends or releases it; at once when PID holds it already
   localmodels heavy              who holds the turn, for how long of about how long, and who waits
@@ -115,7 +118,9 @@
                                  [--opportunistic] yields under load. The default permits only this Mac
   localmodels jobs [ID [--results | --retry-failed]]   recent jobs, one job's status, JSONL results, or retry only errors
   localmodels prune [--days 30]  remove old private job folders and logs; keep running jobs and unfinished durable batches
-  localmodels check              self-test: sandbox suites, then live checks against the installed gateway
+  localmodels check [--fresh]    self-test: sandbox suites, then live checks against the installed gateway, which always
+                                 run; a suite that passed on this same code by the same Python is held on its receipt, not
+                                 run again (--fresh runs every suite)
   localmodels install [--wait MINUTES] [--force] [--plugin] [--dry] [--no-claude]
                                  set the hub up on this Mac; run it again after changing the hub's code: it builds a
                                  release (releases/<digest>) and hands off to a new gateway worker, nothing refused or
@@ -1695,12 +1700,25 @@ def _receipt_path(digest, name, interp):
 
 
 def receipt(digest, name, interp):
-    """The receipt of a pass of this suite on this code by this Python, or None."""
+    """The receipt of a pass of this suite on this code by this Python, or None; one that cannot be read whole is none."""
     if not (digest and interp): return None
     try:
         with open(_receipt_path(digest, name, interp)) as f: r = json.load(f)
-        return r if r.get('digest') == digest and r.get('name') == name and r.get('interp') == interp else None
-    except (OSError, ValueError): return None
+    except (OSError, ValueError, RecursionError): return None
+    if not (isinstance(r, dict) and r.get('digest') == digest and r.get('name') == name and r.get('interp') == interp): return None
+    at = r.get('at')
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not isinstance(r.get('note'), str): return None
+    try: time.localtime(at)
+    except (OverflowError, OSError, ValueError): return None
+    return r
+
+
+def drop_receipt(digest, name, interp):
+    """Remove the receipt of this suite on this code by this Python, after a run of it that did not pass."""
+    if not (digest and interp): return
+    try: os.unlink(_receipt_path(digest, name, interp))
+    except FileNotFoundError: pass
+    except OSError as e: print(f'  (could not remove the receipt of {name}: {e})')   # not recorded: shown to the person running the command
 
 
 def keep_receipt(digest, name, interp, note):
@@ -1714,20 +1732,27 @@ def keep_receipt(digest, name, interp, note):
     except OSError: pass                                      # not recorded: a receipt only saves time
 
 
+def _held_at(at, now=None):
+    """When a receipt's pass was: its time today, its date and time before; a receipt has no age limit."""
+    when = time.localtime(at)
+    return time.strftime('%H:%M' if when[:3] == time.localtime(now)[:3] else '%Y-%m-%d %H:%M', when)
+
+
 SUITES = "the hub's sandbox tests"                       # the run each suite's time is kept under (timings.py)
 
 
 def run_tests(quiet=False, reuse=False):
     """The sandbox tests (no model touched): -> [(name, ok, last line or the failures)]. Each pass leaves a receipt;
-    with reuse (the push), a suite with a receipt for this code and this Python is not run again. Each suite's estimate
-    is said before it runs (unless quiet) and its time kept after; the whole pass's time is kept when every suite ran."""
+    with reuse (the check and the push), a suite with a receipt for this code and this Python is not run again. Each
+    suite's estimate is said before it runs (unless quiet) and its time kept after; the whole pass's time is kept when
+    every suite ran."""
     from . import timings
     out, began, every = [], time.time(), [True]
     digest = code_digest()
     interp = _interp(PY)
     def held(name, interp):
         r = receipt(digest, name, interp) if reuse else None
-        if r: out.append((name, True, f"{r['note']} (held: passed on this code at {time.strftime('%H:%M', time.localtime(r['at']))})"))
+        if r: out.append((name, True, f"{r['note']} (held: passed on this code at {_held_at(r['at'])})"))
         if r: every[0] = False
         return bool(r)
     def suite(name, argv):
@@ -1744,12 +1769,13 @@ def run_tests(quiet=False, reuse=False):
             continue
         if held(name, interp): continue
         try: p = suite(name, [PY, path])
-        except subprocess.SubprocessError as e: out.append((name, False, str(e))); continue
+        except subprocess.SubprocessError as e: out.append((name, False, str(e))); drop_receipt(digest, name, interp); continue
         fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
         last = (p.stdout.strip().split('\n') or [''])[-1]
         out.append((name, p.returncode == 0, last if not fails else '; '.join(fails)[:300] if p.returncode else last))
         if p.returncode and not fails: out[-1] = (name, False, (p.stderr.strip().split('\n') or ['?'])[-1][:300])
         if p.returncode == 0: keep_receipt(digest, name, interp, last)
+        else: drop_receipt(digest, name, interp)
     old = '/usr/bin/python3'                                  # also check handoffs and SQLite batch recovery on the system Python
     if os.path.exists(old) and os.path.realpath(old) != os.path.realpath(PY):
         try: ok39 = subprocess.run([old, '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'], capture_output=True, timeout=30).returncode == 0
@@ -1760,11 +1786,13 @@ def run_tests(quiet=False, reuse=False):
             if not os.path.exists(path): continue
             if held(name[:-3] + ' under 3.9.py', interp39): continue
             try: p = suite(name[:-3] + ' under 3.9.py', [old, path])
-            except subprocess.SubprocessError as e: out.append((name[:-3] + ' under 3.9.py', False, str(e))); continue
+            except subprocess.SubprocessError as e:
+                out.append((name[:-3] + ' under 3.9.py', False, str(e))); drop_receipt(digest, name[:-3] + ' under 3.9.py', interp39); continue
             fails = [l.strip()[5:] for l in p.stdout.split('\n') if l.strip().startswith('FAIL')]
             last = (p.stdout.strip().split('\n') or [''])[-1]
             out.append((name[:-3] + ' under 3.9.py', p.returncode == 0, '; '.join(fails)[:300] if fails else last))
             if p.returncode == 0: keep_receipt(digest, name[:-3] + ' under 3.9.py', interp39, last)
+            else: drop_receipt(digest, name[:-3] + ' under 3.9.py', interp39)
     if swiftc() and os.path.exists(os.path.join(HOME, 'app', 'tests', 'main.swift')):
         swift = _interp_swift()
         if not held('test_menubar.swift', swift):
@@ -1773,6 +1801,7 @@ def run_tests(quiet=False, reuse=False):
             out.append(app_tests())
             timings.record('test_menubar.swift', time.time() - t0, 0 if out[-1][1] else 1, SUITES, load=load)
             if out[-1][1]: keep_receipt(digest, 'test_menubar.swift', swift, out[-1][2])
+            else: drop_receipt(digest, 'test_menubar.swift', swift)
     if every[0] and out: timings.record(SUITES, time.time() - began, 0 if all(x[1] for x in out) else 1)
     return out
 
@@ -1919,7 +1948,9 @@ def readiness_probe(rows):
     return None
 
 
-def check():
+def check(fresh=False):
+    """The self-test: the sandbox suites (each held on its receipt for this code and this Python unless fresh), then
+    live checks against the installed gateway, which always run."""
     from . import crashes, dash, mcp_server, whois
     ok = []
     def t(name, good, note=''): ok.append(good); print(f"  {'ok  ' if good else 'FAIL'} {name}" + (f': {note}' if note else ''))
@@ -1951,7 +1982,7 @@ def check():
         dl = door_link()
         t('link listener bound', bool(dl and (dl.get('listening') or '').startswith('listening')),
           (dl or {}).get('listening') or 'no status (gateway runs code without peer support: localmodels install)')
-    for name, good, note in run_tests():
+    for name, good, note in run_tests(reuse=not fresh):
         t(f'{os.path.splitext(name)[0][5:]}: the sandbox tests pass', good, note)
     down = crashes.down()
     t('no model is down after a crash', not down, '; '.join(d['words'] for d in down) or 'localmodels crashes for the record')
@@ -2483,7 +2514,7 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'errors': (('--minutes',), ('--trace',)), 'ask': (('--dir', '--schema', '--max-turns', '--model', '--profile', '--review'), ('--no-files', '--no-think', '--single-pass')),
     'search': (('--dir', '--limit', '--model', '--peers'), ()), 'index': (('--dir', '--model', '--peers'), ('--clear',)),
     'efficiency': (('--hours',), ()), 'optimize': (('--hours',), ('--compare',)), 'profile': ((), ()),
-    'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ('--opportunistic',)), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ()),
+    'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ('--opportunistic',)), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ('--fresh',)),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
     'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')),
     'pause': (('--why', '--run-id', '--session'), ()), 'resume': (('--run-id', '--session'), ()), 'inspect': (('--run-id',), ()), 'claims': ((), ()),
@@ -2641,7 +2672,7 @@ def main(argv):
         if par is not None and not par.isdecimal(): print('--parallel needs a positive integer'); return 2
         return batch(dict(jobs=a[0], dir=opt(a, '--dir'), parallel=int(par) if par is not None else None, model=opt(a, '--model'),
                           peers=opt(a, '--peers'), submission_key=opt(a, '--submission-key'), opportunistic='--opportunistic' in a))
-    if verb == 'check': return check()
+    if verb == 'check': return check(fresh='--fresh' in a)
     if verb == 'install':
         w = num(a, '--wait', 1.5)
         if w is None: return 2

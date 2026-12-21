@@ -154,6 +154,8 @@ def main():
     review_fixes()
     last_round()
     the_report()
+    heavy_once()
+    later_failure()
     kept = b''.join(open(p, 'rb').read() for p in (timings._file(), timings._file() + '.1') if os.path.exists(p))
     t("a repository's folder name is in no record", kept.count(SHOWN.encode()) >= 5 and RAW.encode() not in kept)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
@@ -400,6 +402,124 @@ def the_report():
       and est.stdout.startswith('report: about'), (rows('report'), est.stdout))
     t('--days must be a positive number, and is for the report alone', lm('step', 'report', '--days', 'x').returncode == 2
       and lm('step', 'report', '--days', '0').returncode == 2 and lm('step', 'x', '--json').returncode == 2)
+
+
+def heavy_once():
+    """heavy run --once: a pass on the same clean tree is skipped before the queue; every timed heavy run keeps its key
+    and the tree it started on, read once its turn comes."""
+    repo, marks = os.path.join(_sandbox.BOX, 'queued'), os.path.join(_sandbox.BOX, 'heavy-marks')
+    for d in (repo, marks): os.makedirs(d, exist_ok=True)
+    git(repo, 'init', '-q')
+    with open(os.path.join(repo, 'a.txt'), 'w') as f: f.write('a\n')
+    git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'one')
+    tree = git(repo, 'rev-parse', 'HEAD^{tree}')
+    count = os.path.join(marks, 'count')
+    bump = [sys.executable, '-c', f'open({count!r}, "a").write("x")']
+    ran = lambda: len(open(count).read()) if os.path.exists(count) else 0
+    hv = lambda name, *a, env=None, cwd=repo: lm('heavy', 'run', *a, '--name', name, '--', *bump, env=env, cwd=cwd)
+    last = lambda name: [r for r in timings.history(skipped=True) if r['step'] == name][-1]
+
+    first = hv('suite here', '--once')
+    r = last('suite here')
+    t('heavy run --once with no pass on this tree runs, and says why', first.returncode == 0 and ran() == 1
+      and 'heavy: suite here runs: no pass on this tree in the last 7 days' in first.stderr, first.stderr.strip())
+    t("its row keeps the key of the label, no run, the command and the folder, and the tree it ran on",
+      r.get('key') == timings.step_key('suite here', '', bump, timings.git_state(repo)) and r.get('tree') == tree
+      and r.get('dirty') is False and not r.get('skipped'), r)
+    heavy.take('another project', os.getpid())
+    try:
+        began = time.time()
+        second = hv('suite here', '--once')
+        waited = time.time() - began
+    finally: heavy.release(os.getpid())
+    skip = last('suite here')
+    t('the same run on the same clean tree is skipped with exit 0, at once, without waiting for the turn',
+      second.returncode == 0 and ran() == 1 and waited < 10 and 'waiting' not in second.stderr
+      and 'heavy: suite here passed on this tree at' in second.stderr and 'skipped (--fresh runs it)' in second.stderr, second.stderr.strip())
+    t('its row: skipped, 0 s, the seconds it saved, the key', skip.get('skipped') is True and skip['seconds'] == 0
+      and skip['saved'] == r['seconds'] and skip.get('key') == r['key'] and skip.get('tree') == tree, skip)
+    t('a skipped heavy run is no time for the queue, the estimate or the listing', heavy._expect('suite here') == round(timings.estimate('suite here')['mid'], 1)
+      and timings.estimate('suite here')['n'] == 1 and skip not in timings.history())
+    t('--fresh runs it anyway', hv('suite here', '--once', '--fresh').returncode == 0 and ran() == 2)
+    with open(os.path.join(repo, 'new.txt'), 'w') as f: f.write('n\n')
+    dirty = hv('suite here', '--once')
+    t('uncommitted changes run it, and say so', ran() == 3 and 'heavy: suite here runs: the working tree has changes not committed' in dirty.stderr
+      and last('suite here')['dirty'] is True, dirty.stderr.strip())
+    os.remove(os.path.join(repo, 'new.txt'))
+    outside = hv('suite here', '--once', cwd=marks)
+    t('outside a repository it runs, and says so', ran() == 4 and 'not in a git repository' in outside.stderr, outside.stderr.strip())
+
+    fail = [sys.executable, '-c', f'open({count!r}, "a").write("x"); raise SystemExit(3)']
+    for _ in range(2): f2 = lm('heavy', 'run', '--once', '--name', 'fails here', '--', *fail, cwd=repo)
+    t('a failed heavy run is never a pass', f2.returncode == 3 and ran() == 6 and 'skipped' not in f2.stderr, f2.stderr.strip())
+
+    hv('plain run')
+    plain = last('plain run')
+    later = hv('plain run', '--once')
+    t('a pass without --once keeps its key, and a later --once skips on it', plain.get('key') and ran() == 7
+      and 'skipped' in later.stderr and last('plain run').get('skipped') is True, later.stderr.strip())
+
+    held = hv('plain run', '--once', env={'HEAVY_HELD': '1'})
+    t('inside a heavy run, --once has no effect: the command runs at once, untimed', held.returncode == 0 and ran() == 8
+      and last('plain run').get('skipped') is True and 'skipped' not in held.stderr, held.stderr.strip())
+    old = lm('heavy', 'run', '--name', 'plain run', '--some-later-option', '--', *bump, cwd=repo)
+    t('an option heavy run does not know is ignored, as an older hub ignores --once', old.returncode == 0 and ran() == 9)
+
+    heavy.take('another project', os.getpid())
+    try:
+        waiter = subprocess.Popen([sys.executable, BIN, 'heavy', 'run', '--once', '--name', 'moved on', '--', *bump], cwd=repo,
+                                  env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _sandbox.until(lambda: heavy.waiting(raw=True), 10)
+        with open(os.path.join(repo, 'a.txt'), 'w') as f: f.write('changed while it waited\n')
+        git(repo, 'commit', '-q', '-am', 'two')
+    finally: heavy.release(os.getpid())
+    waiter.communicate(timeout=30)
+    moved = last('moved on')
+    t('the tree a heavy run keeps is the one when its turn came, not when it joined the queue',
+      moved.get('tree') == git(repo, 'rev-parse', 'HEAD^{tree}') != tree and moved.get('dirty') is False, moved)
+    t('step report counts a skipped heavy run as skipped, not as a whole step', timings.report()['totals']['skipped'] >= 2
+      and all(g['step'] != 'suite here' or g['runs'] == 4 for g in timings.report()['costliest']))
+
+
+def later_failure():
+    """--once: a later failure or stop of the key beats an earlier pass, whatever the tree was by its end; a skip or a
+    pass on a dirty tree neither decides nor hides the pass behind it. step report counts a repeated pass the same way."""
+    now, key = time.time(), 'k1'
+    R = lambda ago, exit=0, **k: dict(dict(step='s', run='', at=now - ago, seconds=5, exit=exit, key=key, dirty=False), **k)
+    p = lambda *rs: timings.passed(key, list(rs), now)
+    t('a failure after a pass: no pass', p(R(30), R(20, 1)) is None)
+    t('a stop after a pass (a signal\'s exit status): no pass', p(R(30), R(20, 143)) is None)
+    t('a pass on a dirty tree after a pass tested other files: the pass stands', p(R(30), R(20, dirty=True)) == R(30))
+    t('a failure that left the tree dirty after a pass: no pass', p(R(30), R(20, 1, dirty=True)) is None)
+    t('a pass on a dirty tree alone is no pass', p(R(20, dirty=True)) is None)
+    t('a pass after a failure: the pass', p(R(30, 1), R(20)) is not None)
+    t('pass, skip, skip: still the pass', p(R(30), R(20, seconds=0, skipped=True), R(10, seconds=0, skipped=True)) == R(30))
+    t('pass, failure, skip: no pass', p(R(30), R(20, 1), R(10, seconds=0, skipped=True)) is None)
+    t('another key between them does not count', p(R(30), R(20, 1, key='k2')) == R(30))
+
+    repo, marks = os.path.join(_sandbox.BOX, 'refails'), os.path.join(_sandbox.BOX, 'refails-marks')
+    for d in (repo, marks): os.makedirs(d, exist_ok=True)
+    git(repo, 'init', '-q')
+    with open(os.path.join(repo, 'a.txt'), 'w') as f: f.write('a\n')
+    git(repo, 'add', '-A'); git(repo, 'commit', '-q', '-m', 'one')
+    flag, count = os.path.join(marks, 'fail'), os.path.join(marks, 'count')
+    cmd = [sys.executable, '-c', f'import os; open({count!r}, "a").write("x"); raise SystemExit(1 if os.path.exists({flag!r}) else 0)']
+    ran = lambda: len(open(count).read()) if os.path.exists(count) else 0
+    for verb in (('step', 'probe'), ('heavy', 'run', '--name', 'probe run')):
+        before = ran()
+        lm(*verb, '--once', '--', *cmd, cwd=repo)
+        open(flag, 'w').close()
+        lm(*verb, '--once', '--fresh', '--', *cmd, cwd=repo)
+        os.remove(flag)
+        third = lm(*verb, '--once', '--', *cmd, cwd=repo)
+        t(f'{verb[0]}: a pass, then a failure with --fresh on the same tree: the next --once runs', ran() == before + 3
+          and 'skipped' not in third.stderr and 'no pass on this tree' in third.stderr, third.stderr.strip())
+
+    S = lambda ago, exit=0, **k: dict(R(ago, exit, **k), at=now - ago)
+    d = timings.report(rows=[S(300), S(200, 1), S(100)], now=now)
+    t('step report: a pass after a failure on the same tree is no repeated pass', d['passed_twice'] == [], d['passed_twice'])
+    d = timings.report(rows=[S(300), S(200), S(100, seconds=0, skipped=True), S(50)], now=now)
+    t('step report: pass, pass, skip, pass on one tree is two repeated passes', [g['times'] for g in d['passed_twice']] == [2], d['passed_twice'])
 
 
 if __name__ == '__main__':

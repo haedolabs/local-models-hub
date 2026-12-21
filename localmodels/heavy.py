@@ -6,7 +6,8 @@ times as long, timed tests fail, and a local engine beside them answers at a fra
 is on the GPU, but each token needs CPU time on schedule: GUIDE.md, Load-aware routing). One after another is faster
 for both, and the local models keep their speed.
 
-    localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ...   wait for the turn, run COMMAND, give the turn back
+    localmodels heavy run [--once [--fresh]] [--name WHAT] [--nice N] -- COMMAND ...
+                                                                   wait for the turn, run COMMAND, give the turn back
     localmodels heavy hold --for PID [--name WHAT]                 wait for the turn and hold it for PID (a shell script's
                                                                    $$) until PID ends or gives it back; at once if PID holds it
     localmodels heavy release --for PID                            give PID's turn back
@@ -19,7 +20,11 @@ any run with HEAVY=off.
 
 A heavy run is a timed run (timings.py): when its turn comes it says how long it took the last times on this Mac, with
 the steps it had, and when it ends its time is kept. COMMAND gets LOCALMODELS_RUN (the label) and LOCALMODELS_RUN_ID,
-so the steps it names with `localmodels step` are kept under the run.
+so the steps it names with `localmodels step` are kept under the run. Its row keeps the git tree COMMAND started on,
+read once the turn is taken, and the --once key of the label with no run (timings.step_key). With --once, a run whose
+key passed on this clean tree in the last timings.ONCE_DAYS days is skipped before it joins the queue, as
+`localmodels step --once` skips a step; --fresh runs it anyway. Under HEAVY_HELD or HEAVY=off, --once has no effect.
+Options run does not know are ignored, so a caller's --once is harmless on a hub without it.
 """
 import ctypes, json, os, signal, subprocess, sys, time
 
@@ -264,12 +269,18 @@ os.execvp(sys.argv[3], sys.argv[3:])
 """
 
 
-def run(cmd, name=None, nice=10):
-    """Run cmd in its turn, with its estimate said first and its time kept after; its exit status. HEAVY_HELD or
-    HEAVY=off run it at once, untimed."""
+def run(cmd, name=None, nice=10, once=False, fresh=False):
+    """Run cmd in its turn, with its estimate said first and its time kept after; its exit status. once: skip cmd, before
+    the queue, when it passed on this clean tree (timings.py, --once; fresh: run it anyway). HEAVY_HELD or HEAVY=off run
+    it at once, untimed."""
     if _bypass(): os.execvp(cmd[0], cmd)
     what = name or os.path.basename(cmd[0])
     say = lambda s: print(s, file=sys.stderr, flush=True)
+    rid = timings.new_id()
+    if once and not fresh:
+        state = timings.git_state()
+        key = timings.step_key(what, '', cmd, state) if state else ''
+        if timings.skip_pass(what, '', rid, key, state, say, 'heavy'): return 0
     stop_signal = signal.SIGTERM
     def stop(signum, frame):
         nonlocal stop_signal
@@ -281,7 +292,7 @@ def run(cmd, name=None, nice=10):
     try:
         try: take(what, me)
         except KeyboardInterrupt: return 130
-        est, rid = timings.estimate(what), timings.new_id()
+        est = timings.estimate(what)
         say(f'heavy: {what}, {timings.words(est)}')
         steps = timings.plan_words(what)
         if steps: say(f'heavy:   {steps}')
@@ -291,6 +302,8 @@ def run(cmd, name=None, nice=10):
                     if _holder_locked() == str(me):
                         with open(os.path.join(_lock(), 'expect'), 'w') as f: f.write(f"{est['mid']:.1f}")
             except OSError: pass                              # the screens then show no estimate for this run
+        state = timings.git_state()                         # now, not before the wait: the tree may change in the queue
+        key = timings.step_key(what, '', cmd, state) if state else ''
         began, load = time.time(), os.getloadavg()[0]
         reader, writer = os.pipe()
         try:
@@ -307,8 +320,9 @@ def run(cmd, name=None, nice=10):
         while True:
             try: code = child.wait(); break
             except KeyboardInterrupt: child.send_signal(signal.SIGINT)
-        took, status = time.time() - began, 128 - code if code < 0 else code
-        timings.record(what, took, status, run_id=rid, load=load)
+        ended = time.time()
+        took, status = ended - began, 128 - code if code < 0 else code
+        timings.record(what, took, status, run_id=rid, load=load, git=timings._ended(state), at=ended, key=key)
         say(f'heavy: {what} done in {timings.clock(took)}' if code == 0 else f'heavy: {what} stopped with exit {status} after {timings.clock(took)}')
         return status
     finally:
@@ -320,7 +334,7 @@ def run(cmd, name=None, nice=10):
             if _holder_locked() == str(me): _rm_lock()
 
 
-USAGE = ('localmodels heavy run [--name WHAT] [--nice N] -- COMMAND ... | heavy hold --for PID [--name WHAT] | '
+USAGE = ('localmodels heavy run [--once [--fresh]] [--name WHAT] [--nice N] -- COMMAND ... | heavy hold --for PID [--name WHAT] | '
          'heavy release --for PID | heavy')
 
 
@@ -347,7 +361,7 @@ def cmd(a):
         try: nice = int(opt('--nice', '10'))
         except ValueError: nice = -1
         if not command or nice < 0: print(USAGE, file=sys.stderr); return 2
-        return run(command, name=opt('--name'), nice=nice)
+        return run(command, name=opt('--name'), nice=nice, once='--once' in a[:stop], fresh='--fresh' in a[:stop])
     if verb in ('hold', 'release'):
         pid = opt('--for')
         if not (pid or '').isdigit(): print(USAGE, file=sys.stderr); return 2

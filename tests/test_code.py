@@ -495,7 +495,104 @@ def test_receipts(box):
         line = next((l for l in said.getvalue().split('\n') if l.strip().startswith('FAIL')), '')
         t('the push names a failed suite\'s failing checks', code == 1 and 'test_one.py' in line and line.rstrip().endswith('one'), said.getvalue())
         t('the receipts live in the state folder', os.path.isdir(os.path.join(llmshare.SHARED, 'receipts')))
+        with open(os.path.join(repo, 'tests/test_one.py'), 'w') as f: f.write(f"open({runs!r}, 'a').write('run\\n'); print('1 of 1 ok')\n")
+        cli.run_tests(reuse=True)
+        today, ran = cli.run_tests(reuse=True)[0][2], count()
+        t('a held suite says when it passed', re.search(r'held: passed on this code at (\d{4}-\d\d-\d\d )?\d\d:\d\d\)$', today), today)
+        noon = time.mktime((2026, 6, 10, 12, 0, 0, 0, 0, -1))
+        t('a receipt from today gives the time alone, an older one the date too',
+          cli._held_at(noon, noon + 3600) == '12:00' and cli._held_at(noon, noon + 2 * 86400) == '2026-06-10 12:00',
+          (cli._held_at(noon, noon + 3600), cli._held_at(noon, noon + 2 * 86400)))
+        path = cli._receipt_path(cli.code_digest(), 'test_one.py', cli._interp(cli.PY))
+        with open(path) as f: kept = json.load(f)
+        kept['at'] -= 3 * 86400
+        with open(path, 'w') as f: json.dump(kept, f)
+        older = cli.run_tests(reuse=True)[0][2]
+        t('an older receipt has no age limit, and says the day too', count() == ran and re.search(r'held: passed on this code at \d{4}-\d\d-\d\d \d\d:\d\d\)$', older), older)
     finally: cli.HOME, cli.TESTS, cli.swiftc = saved
+
+
+def test_receipt_failures(box):
+    """A suite run again on the same code that fails, or runs past its timeout, loses its receipt, on either Python and
+    for the app's tests; a receipt that cannot be read whole is no receipt, and the suite runs."""
+    import subprocess
+    from localmodels import cli
+    repo = os.path.join(box, 'receipts-fail-repo')
+    os.makedirs(os.path.join(repo, 'tests')); os.makedirs(os.path.join(repo, 'app', 'tests'))
+    flag, runs = os.path.join(box, 'receipts-fail-flag'), os.path.join(box, 'receipts-fail-runs')
+    suite = (f"import os; open({runs!r}, 'a').write('run\\n'); print('1 of 1 ok'); "
+             f"raise SystemExit(1 if os.path.exists({flag!r}) else 0)\n")
+    for name in ('test_one.py', 'test_batches.py'):
+        with open(os.path.join(repo, 'tests', name), 'w') as f: f.write(suite)
+    with open(os.path.join(repo, 'app', 'tests', 'main.swift'), 'w') as f: f.write('\n')
+    git = lambda *a: subprocess.run(['git', '-C', repo, *a], capture_output=True, text=True, check=True, env={**os.environ, 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TEMPLATE_DIR': ''})
+    git('init', '-q', '--template='); git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'one')
+    names = ['test_one.py', 'test_batches.py', 'test_menubar.swift']
+    saved = cli.HOME, cli.TESTS, cli.swiftc, cli._interp_swift, cli.app_tests, cli._suite
+    cli.HOME, cli.TESTS = repo, ('test_one.py', 'test_batches.py')
+    cli.swiftc, cli._interp_swift = (lambda: '/usr/bin/true'), (lambda: 'swiftc for the test')
+    cli.app_tests = lambda: ('test_menubar.swift', not os.path.exists(flag), 'app ok')
+    count = lambda: len(open(runs).read().split()) if os.path.exists(runs) else 0
+    try:
+        digest, interp = cli.code_digest(), cli._interp(cli.PY)
+        old = '/usr/bin/python3'
+        ok39 = (os.path.exists(old) and os.path.realpath(old) != os.path.realpath(cli.PY)     # as run_tests picks it
+                and subprocess.run([old, '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'], capture_output=True, timeout=30).returncode == 0)
+        interp39 = cli._interp(old) if ok39 else None
+        if interp39: names.append('test_batches under 3.9.py')
+        interps = {'test_menubar.swift': 'swiftc for the test', 'test_batches under 3.9.py': interp39}
+        have = lambda: {n for n in names if cli.receipt(digest, n, interps.get(n, interp))}
+        first = cli.run_tests()
+        t('every suite that passed has a receipt', all(x[1] for x in first) and have() == set(names), (first, have()))
+        open(flag, 'w').close()
+        failed = cli.run_tests()
+        t('a suite run again on the same code that fails loses its receipt: each Python, and the app', not any(x[1] for x in failed)
+          and have() == set(), (failed, have()))
+        os.remove(flag)
+        cli.run_tests()
+        cli._suite = lambda argv, timeout=300: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, timeout))
+        timed = cli.run_tests()
+        cli._suite = saved[5]
+        t('a suite past its timeout loses its receipt', have() == {'test_menubar.swift'}, (timed, have()))
+        t('removing a receipt that is not there is no error', cli.drop_receipt(digest, 'test_one.py', interp) is None)
+        cli.run_tests()
+        path = cli._receipt_path(digest, 'test_one.py', interp)
+        good = dict(digest=digest, name='test_one.py', interp=interp, note='1 of 1 ok', at=time.time())
+        nested = '[' * 100000 + ']' * 100000              # deeper than the parser goes
+        for bad in ([], 'text', dict(good, at='invalid'), dict(good, at=None), dict(good, note=7), dict(good, at=True), nested):
+            with open(path, 'w') as f: f.write(bad if bad is nested else json.dumps(bad))
+            before = count()
+            try: out, err = cli.run_tests(reuse=True), None
+            except Exception as e: out, err = None, e
+            t(f'an unusable receipt ({json.dumps(bad)[:40]}) is no receipt: the suite runs', err is None and cli.receipt(digest, 'test_one.py', interp) is not None
+              and count() > before and out[0][1] and 'held' not in out[0][2], err or out)
+    finally:
+        cli.HOME, cli.TESTS, cli.swiftc, cli._interp_swift, cli.app_tests, cli._suite = saved
+
+
+def test_check_holds():
+    """localmodels check holds each sandbox suite on its receipt, as the push does; --fresh runs every suite."""
+    from localmodels import cli
+    class Stop(Exception): pass
+    seen = []
+    def suites(quiet=False, reuse=False):
+        seen.append(reuse); raise Stop
+    import contextlib, io
+    real = cli.run_tests
+    cli.run_tests = suites
+    try:
+        for fresh in (False, True):
+            try:
+                with contextlib.redirect_stdout(io.StringIO()): cli.check(fresh=fresh) if fresh else cli.check()
+            except Stop: pass
+    finally: cli.run_tests = real
+    t('the check holds a suite that passed on this code (reuse), and --fresh runs them all', seen == [True, False], seen)
+    got = []
+    real = cli.check
+    cli.check = lambda fresh=False: got.append(fresh) or 0
+    try: codes = [cli.main(['check']), cli.main(['check', '--fresh']), cli.main(['check', '--other'])]
+    finally: cli.check = real
+    t('localmodels check --fresh reaches the check, and no other option does', got == [False, True] and codes[:2] == [0, 0] and codes[2] == 2, (got, codes))
 
 
 def dashboard_generations():
@@ -679,6 +776,8 @@ def main():
         test_suite_patience()
         print('the push holds what the check passed on the same code')
         test_receipts(box)
+        test_receipt_failures(box)
+        test_check_holds()
     finally: shutil.rmtree(box, ignore_errors=True)
     t('no hub path points into the live state folder (tests/_sandbox.py)', not _sandbox.stray(), _sandbox.stray())
     print(f'{sum(ok)} of {len(ok)} ok')
