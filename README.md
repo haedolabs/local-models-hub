@@ -36,7 +36,7 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 - **Maintenance and off.** A window or a switch refuses new requests with `Retry-After`, lets the ones in flight finish, and loads nothing until it ends.
 - **Run control.** `localmodels inspect --run-id ID` shows progress and blockers for one execution. Pause or resume that ID even when the project reuses a run name, or every request of one coding session (`localmodels pause --session ID`). Requests already answering finish; paused durable batches release their runners.
 - **Heavy runs.** `localmodels heavy run -- COMMAND` queues CPU-heavy jobs (test suites, builds, checks) from every project so they run one at a time, at a lower priority than the models.
-- **Step timings.** `localmodels step NAME -- COMMAND` says how long a step took the last times on this Mac before it runs, then keeps its time. Heavy runs are timed the same way.
+- **Step timings.** `localmodels step NAME -- COMMAND` says how long a step took the last times on this Mac before it runs, then keeps its time. `--once` skips a step that already passed on the same clean git tree, and `localmodels step report` shows where the time went. Heavy runs are timed the same way.
 - **Local agents.** `ask` and `batch` run the loaded model with read-only file tools, confined to the calling project's folder.
 - **Durable batches.** Submit embeddings or structured extraction, close the client, and collect the results by ID later. The hub pins the model and resumes unfinished items after a restart.
 - **Project search.** Find a passage offline or use a loaded embedding model to rank results. Check a citation against the current file before relying on it.

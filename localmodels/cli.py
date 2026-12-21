@@ -49,10 +49,17 @@
   localmodels heavy              who holds the turn, for how long of about how long, and who waits
   localmodels step NAME -- COMMAND ...   run COMMAND as a timed step: first how long NAME took on this Mac (the median
                                  and range of its last 5 runs that ended with exit 0, or that none did), then its time is
-                                 kept; inside a run (a heavy run, or a step with no run around it) it is kept under that run
+                                 kept, in a git repository with its commit, tree, clean state and the project's name as the
+                                 screens show it; inside a run (a heavy run, or a step with no run around it) it is kept under
+                                 that run
+  localmodels step NAME --once [--fresh] -- COMMAND ...   skip COMMAND when the same step and command passed on this same
+                                 clean tree in the last 7 days (--fresh runs it anyway); only for a step whose result
+                                 depends on the committed files alone, never an install, a push, a device or the network
   localmodels step NAME --estimate | step NAME --took SECONDS [--exit N]   the estimate alone | keep the time of a step a
                                  script timed itself (--run RUN names its run, else LOCALMODELS_RUN)
   localmodels step [--run RUN]   the runs on record with their estimates; with --run, that run's steps
+  localmodels step report [--days N] [--json]   the last N days (7) of the record: totals, the costliest steps, late
+                                 failures, steps slower than before, passes repeated on one tree, overlap, and step names
   localmodels app install | uninstall   the menu-bar app: built here from app/ with the Command Line Tools' swiftc, signed
                                  ad hoc, in ~/Applications (state icon, on/off per host, two notifications, and a section
                                  for each extension)
