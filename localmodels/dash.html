@@ -1413,7 +1413,8 @@ function heavyLines(q) {           // the heavy-run queue (heavy.queue): the run
   if (q.pid != null && !unlisted(q.project)) {
     const est = q.expect ? (q.left >= 0 ? ` · ~${span(q.expect)} expected, ~${span(q.left)} left` : ` · ${span(-q.left)} over its ~${span(q.expect)}`) : ' · no earlier run on this Mac';
     lines.push(el('div', {class: 'oth', title: `holds the heavy-run turn (localmodels heavy: CPU-heavy jobs of every project, one at a time): process ${q.pid}, started ${dayClock(q.since || now - q.seconds)}` + (q.expect ? `; estimate: the median of its last good runs on this Mac` : '')},
-      el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · running ${span(q.seconds)}`, est));
+      el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · running ${span(q.seconds)}`, est,
+      q.warning ? el('span', {class: 'badge warn', title: q.warning}, 'batch profile: not deferred') : ''));
   } else if (q.pid == null) lines.push(el('div', {class: 'oth'}, el('span', {class: 'ptag q'}, 'heavy runs'), 'the turn is free; the first waiter takes it now'));
   q.waiting.forEach((w, i) => {
     if (unlisted(w.project)) return;

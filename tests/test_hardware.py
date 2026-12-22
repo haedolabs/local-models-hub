@@ -83,10 +83,33 @@ def background():
         t('interactive admission takes precedence', not hardware.view()['background'])
     with patch.object(admission, 'free_gib', return_value=1.5):
         t('opportunistic work respects headroom', not hardware.view()['background'])
-    heavy.take('unit test', os.getpid())
-    try: t('a CPU-heavy job defers speculative work', hardware.view()['heavy'] and not hardware.background())
-    finally: heavy.release(os.getpid())
+    from localmodels import dash
+    calm = (patch.object(routing, 'here', return_value=dict(busy=.2)), patch.object(admission, 'free_gib', return_value=64),
+            patch.object(llmshare, 'waiting', return_value=dict(people=0, others=0)))
     hardware.set_profile('balanced')
+    heavy.take('unit test', os.getpid())
+    try:
+        t('a CPU-heavy job defers speculative work', hardware.view()['heavy'] and not hardware.background())
+        t('with no warning: the profile yields to it', not hardware.view()['warning'] and not heavy.view()['warning'])
+        hardware.set_profile('batch')
+        with calm[0], calm[1], calm[2]:
+            v = hardware.view()
+            t('the batch profile does not defer for a heavy run, and warns that both share the Mac',
+              v['heavy'] and v['background'] and 'heavy run' in (v['warning'] or ''))
+            with patch.object(routing, 'here', return_value=dict(busy=.95)):
+                t('its CPU threshold still defers', not hardware.background())
+        t('the heavy-run queue carries the warning to the screens that draw it',
+          'batch profile' in (heavy.view()['warning'] or '') and 'batch profile' in heavy.words()
+          and any('batch profile' in line for line in dash.heavy_lines(heavy.queue())))
+    finally: heavy.release(os.getpid())
+    t('no warning once the turn is free', not hardware.view()['warning'])
+    said = []
+    heavy.take('unit test', os.getpid(), say=said.append); heavy.release(os.getpid())
+    t('a heavy run that takes the turn under the batch profile is told so', any('batch profile' in line for line in said))
+    hardware.set_profile('balanced')
+    said = []
+    heavy.take('unit test', os.getpid(), say=said.append); heavy.release(os.getpid())
+    t('and is told nothing under another profile', not said)
 
 
 def classification():

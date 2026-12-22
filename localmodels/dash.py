@@ -643,6 +643,7 @@ def heavy_lines(q):
     if q.get('pid') is not None:
         est = '' if not q.get('expect') else (f" of about {span(q['expect'])}" if q.get('left', 0) >= 0 else f", {span(-q['left'])} over its {span(q['expect'])}")
         out.append(f"heavy run  {q.get('project') or '?'} · {q['what']} · {span(q['seconds'])}{est}")
+        if q.get('warning'): out.append(f"heavy run  warning: {q['warning']}")
     for i, w in enumerate(q.get('waiting') or [], 1):
         turn = '' if w.get('turn_in') is None else ' · turn in about ' + span(w['turn_in']) if w['turn_in'] >= 60 else ' · next'
         out.append(f"waiting {i}  {w.get('project') or '?'} · {w['what']} · {span(w['seconds'])}{turn}")

@@ -1526,7 +1526,7 @@ def opportunistic_cmd(a):
         why = runs.capacity(fresh=True)
         now = f'deferred now: {why}' if why else 'can run now'
         recs = runs.opportunistic()
-        if not recs: print(f'nothing is classified as opportunistic (such work {now})'); return 0
+        if not recs: print(f"nothing is classified as opportunistic (such work {'is ' + now if why else now})"); return 0
         for r in recs: print(f"opportunistic: {shown(r)} · {now}")
         return 0
     if len(words) > 2: print('localmodels opportunistic <project> [<run>] [--off]: a run name with spaces goes in quotes'); return 2

@@ -11,11 +11,13 @@ from . import admission, heavy, llmshare, maint, routing
 PROFILES = {
     'balanced': 'Use all slots. Defer opportunistic work at 85% CPU.',
     'interactive': 'Reserve one slot per replica when possible. Defer opportunistic work at 65% CPU.',
-    'batch': 'Use all slots. Defer opportunistic work at 90% CPU.',
+    'batch': 'Use all slots. Defer opportunistic work at 90% CPU, and not for a heavy run.',
     'development': 'Use half the slots for background requests, at least one. Defer opportunistic work at 60% CPU.',
     'economy': 'Limit background requests to one per replica. Defer all opportunistic work.',
 }
 CPU_LIMIT = dict(balanced=.85, interactive=.65, batch=.90, development=.60, economy=0)
+HEAVY_WARNING = ('The batch profile does not defer opportunistic work for a heavy run: both share this Mac until the run '
+                 'ends or another profile is selected (localmodels profile).')
 POWER_INTERVAL = 30
 MIN_SAMPLES = 20
 
@@ -103,7 +105,7 @@ def _defer(v):
     if v['effective'] != v['profile']: return 'Local serving is suspended (' + v['effective'] + ').'
     if v['profile'] == 'economy': return 'Economy defers opportunistic work.'
     if v['power'] == 'battery': return 'This Mac is on battery power.'
-    if v['heavy']: return 'A CPU-heavy job is running.'
+    if v['heavy'] and v['profile'] != 'batch': return 'A CPU-heavy job is running.'
     if v['saturated']: return 'The CPU saturation threshold is active.'
     if v['cpu'] is not None and v['cpu'] >= v['cpu_limit']: return f"CPU usage is at or above {v['cpu_limit']:.0%}."
     if v['free_gib'] is not None and v['free_gib'] <= v['headroom_gib']: return 'Free memory is at or below the reserved headroom.'
@@ -111,8 +113,16 @@ def _defer(v):
     return ''
 
 
+def heavy_warning(name=None, held=None):
+    """HEAVY_WARNING while a heavy run holds the turn under the batch profile, the one profile that keeps opportunistic
+    work running beside it; else ''. held: whether one holds it, for a caller that knows."""
+    name = profile() if name is None else name
+    if name != 'batch' or _mode(name) != name: return ''
+    return HEAVY_WARNING if (heavy.active() if held is None else held) else ''
+
+
 def view():
-    """The profile and the reason an opportunistic submission would run or defer right now."""
+    """The profile, the reason an opportunistic submission would run or defer right now, and warning: heavy_warning() or None."""
     name = profile()
     cpu, sample = routing.here(), admission.host_sample()
     v = dict(profile=name, effective=_mode(name), profiles=list(PROFILES), descriptions=dict(PROFILES),
@@ -120,7 +130,7 @@ def view():
              heavy=heavy.active(), power=_power(), total_gib=sample.get('total'), others_gib=sample.get('others'),
              free_gib=admission.free_gib(), headroom_gib=admission.headroom(), gpu_limit_gib=sample.get('limit') or None)
     reason = _defer(v)
-    return dict(v, background=not reason, reason=reason or 'Opportunistic work can run.')
+    return dict(v, background=not reason, reason=reason or 'Opportunistic work can run.', warning=heavy_warning(name, v['heavy']) or None)
 
 
 def background():

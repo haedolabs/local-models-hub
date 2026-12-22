@@ -118,6 +118,17 @@ def _of(v): return f" of about {timings.span(v['expect'])}" if v and v.get('expe
 def _project(): return os.path.basename(os.getcwd()) or '/'
 
 
+def _warning():
+    """hardware.heavy_warning() for a turn that is held: the batch profile keeps opportunistic work running beside it."""
+    try:
+        from . import hardware
+        return hardware.heavy_warning(held=True)
+    except Exception as e:
+        from . import errors
+        errors.record('heavy: profile warning', e, source='heavy')
+        return ''
+
+
 def take(what, for_pid, project=None, say=None):
     """Wait for the turn and take it for for_pid (a pid); at once when for_pid holds it. Returns the seconds waited."""
     say = say or (lambda s: print(s, file=sys.stderr, flush=True))
@@ -156,6 +167,8 @@ def take(what, for_pid, project=None, say=None):
         except FileNotFoundError: pass
     waited = time.time() - began
     if waited >= 2: say(f'heavy: the turn is this run\'s, after {_clock(waited)}')
+    warning = _warning()
+    if warning: say('heavy: warning: ' + warning)
     return waited
 
 
@@ -216,7 +229,8 @@ def view(raw=False):
         except ValueError: expect = None
     if expect is None: expect = _expect(what)
     project, what = _shown(project, what, raw)
-    return dict(pid=h, what=what, project=project, since=round(since, 1), seconds=round(time.time() - since), expect=expect, waiting=waiting(raw))
+    return dict(pid=h, what=what, project=project, since=round(since, 1), seconds=round(time.time() - since), expect=expect, waiting=waiting(raw),
+                warning=_warning() or None)
 
 
 def queue(raw=False):
@@ -248,7 +262,8 @@ def words(v=None):
         return f"heavy runs: none now, {len(w)} waiting" if w else ''
     who = v['what'] + (f" ({v['project']})" if v.get('project') else '')
     n = len(v['waiting'])
-    return f"heavy runs: {who} for {_clock(v['seconds'])}{_of(v)}" + (f", {n} waiting (next: {v['waiting'][0]['what']})" if n else '')
+    return (f"heavy runs: {who} for {_clock(v['seconds'])}{_of(v)}" + (f", {n} waiting (next: {v['waiting'][0]['what']})" if n else '')
+            + (f"\n  warning: {v['warning']}" if v.get('warning') else ''))
 
 
 def _bypass(): return os.environ.get('HEAVY') == 'off' or bool(os.environ.get('HEAVY_HELD'))
@@ -355,6 +370,7 @@ def cmd(a):
             return 0
         print(f"heavy: held by process {v['pid']} for {_clock(v['seconds'])}{_of(v)}: {v['what']}" + (f" (in {v['project']})" if v['project'] else ''))
         for w in v['waiting']: print(f"  waiting {_clock(w['seconds'])}: {w['what']}")
+        if v.get('warning'): print(f"  warning: {v['warning']}")
         return 0
     if verb == 'run':
         command = a[stop + 1:]
