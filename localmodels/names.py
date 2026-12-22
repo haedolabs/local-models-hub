@@ -252,7 +252,7 @@ def blockers(raw_project, records):
     if not records or not (private(raw_project) or presenting()): return records
     safe = {'waiting for admission', 'waiting for a slot', 'paused; resume required', 'reloading after a crash',
             'instance being recycled', 'instance stalled, being reloaded', 'waiting for the first model listing'}
-    return [b if b['reason'] in safe or b['reason'].startswith('deferred: ') else dict(b, reason='waiting for capacity') for b in records]
+    return [b if b['reason'] in safe or b['reason'].startswith(('deferred: ', 'deferred here: ')) else dict(b, reason='waiting for capacity') for b in records]
 
 
 def phases(raw_project, ps):

@@ -1074,6 +1074,30 @@ def test_two_doors(box):
             t('a peer that refused the deferred request for want of a slot is asked again once it has room: held meanwhile, never answered here',
               full and held and got.get('d-full', (0,))[0] == 200 and [s_[1] for s_ in B.seen].count('d-full') == 1 and not A.seen,
               (full, bool(held), got.get('d-full', (0,))[0], A.seen, B.seen))
+            L.poll(force=True); plan(A); plan(B); gate, got = threading.Event(), {}
+            B.gates['x1'] = B.gates['x2'] = gate
+            direct = [threading.Thread(target=lambda tg=tg: link('/v1/chat/completions', method='POST', body=dict(model=F, messages=[], tag=tg))) for tg in ('x1', 'x2')]
+            for th in direct: th.start()
+            full = reached((B,), 'x1') and reached((B,), 'x2')
+            L.poll(force=True)                                  # this Mac's look: the peer serves the model and has no slot free
+            gone = lambda m: set(llmshare.copies(m)) | set(llmshare.copies(llmshare.family(m)))
+            try:
+                with _patch.object(crashes, 'left_down', lambda m: True), _patch.object(crashes, 'down_copies', gone):
+                    asker = threading.Thread(target=lambda: got.__setitem__('d-crash', ask('d-crash', timeout=60, **OPP))); asker.start()
+                    end, queued = time.time() + 10, []
+                    while time.time() < end and not queued and asker.is_alive():
+                        time.sleep(0.2); queued = [m for m in llmshare.inflight() if m.get('state') == 'queued' and m.get('away')]
+                    early, words = dict(got), ((queued or [{}])[0].get('blocker') or {}).get('reason')
+                    gate.set()
+                    for th in direct: th.join(20)
+                    for _ in range(30):
+                        L.poll(force=True); asker.join(1)
+                        if not asker.is_alive(): break
+            finally: B.gates.pop('x1', None); B.gates.pop('x2', None); gate.set()
+            t("this Mac's copies left down after crashes, the request deferred here and the peer full: it waits for the peer's slot, saying so, and is answered there",
+              full and not early and words == 'deferred here: Economy defers opportunistic work; waiting for a slot on a peer'
+              and got.get('d-crash', (0,))[0] == 200 and [s_[1] for s_ in B.seen].count('d-crash') == 1 and not A.seen,
+              (full, {k: v_[0] for k, v_ in early.items()}, words, got.get('d-crash', (0,))[0], A.seen, B.seen))
             runs.unclassify('proj', 'opp')
 
         print('two doors: this Mac switched off to peers only')

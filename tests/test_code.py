@@ -645,7 +645,7 @@ def main():
         t('opportunistic work on the page: the classification beside the kind, deferred requests counted apart from paused ones with the reason, '
           'said once in a run block, and the batch profile named on a heavy run it does not defer for',
           'function deferralWords(u)' in page and "[u.deferred, 'deferred']" in page and "' · opportunistic'" in page
-          and "'batch profile: no deferral for heavy runs'" in page and 'deferredTag ? counts' in page and "!(tagged && u.deferred && w.startsWith('deferred'))" in page)
+          and "'batch profile: no deferral for heavy runs'" in page and 'deferredTag ? counts' in page and "!(tagged && u.deferred && w.startsWith('deferred: '))" in page)
         t('a run is a block of the Runs panel, under the tiles: who sent it (its program and process, its session), when it started and how long it has run, '
           'its items by phase and when it is done, and its work over the last hour (per item, per request, where it answers, failures, its pace)',
           'id="runs-card"' in page and "guard('Runs', renderRuns)" in page and 'function runBlock(u, batches)' in page and "'sent by'" in page and "'session'" in page

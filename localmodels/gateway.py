@@ -644,7 +644,8 @@ class Door(http.server.BaseHTTPRequestHandler):
     _operator = False
     _store_response, _owner, _answer_host = False, None, None
     _legacy_peers = False
-    _away = False                                        # deferred as opportunistic work on this Mac, and a peer can take it: peers' copies alone
+    _away, _away_why = False, None                       # deferred as opportunistic work on this Mac, and a peer can take it: peers'
+                                                         # copies alone; why it is deferred, for its mark
     _wanted, _skipped, _skipped_at = None, (), 0.0       # the model this request asked for, the peers it could not be sent to and when
                                                          # the last was added, for _held
     _unsafe, _dispatched, _until = False, False, None
@@ -784,6 +785,7 @@ class Door(http.server.BaseHTTPRequestHandler):
 
     def any(self, method):
         self._run_id, self._sessions = None, ()
+        self._away, self._away_why, self._wanted, self._skipped, self._skipped_at = False, None, None, (), 0.0
         route = self.path.split('?', 1)[0]
         if route.startswith('/hub/'): route = route.rstrip('/')
         self._operator = not self.server.link and ((method == 'GET' and route in OPERATOR_READS)
@@ -1056,7 +1058,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         take the deferred request: then nothing holds it and self._away keeps it off this Mac's copies. A durable batch's
         runner defers its own job before it dispatches (batches.background_hold), and a request that came over the link is
         the front's to defer, so both wait for a pause alone."""
-        self._away = False
+        self._away, self._away_why = False, None
         p = runs.paused_for(project, run, run_id, self._sessions)
         if p or self._batch_pin or self._link: return p
         d = runs.deferred_for(project, run, kind)
@@ -1065,7 +1067,13 @@ class Door(http.server.BaseHTTPRequestHandler):
             if not self._candidates(self._wanted, self._skipped) and self._skipped and time.monotonic() - self._skipped_at >= PEERS_AGAIN:
                 self._skipped.clear()                        # a peer that could not take it earlier is asked again
             if not self._candidates(self._wanted, self._skipped): self._away = False
+            else: self._away_why = d['deferred']
         return None if self._away else d
+
+    def _to_peers(self, project, run, kind):
+        """Whether this request is deferred here as opportunistic work and goes to a peer, looked at now (_held)."""
+        self._held(project, run, self._run_id, kind)
+        return self._away
 
     def _pause_hold(self, project, run, rec, mark, until=None):
         """Wait while this request's run (or its project) is paused (runs.pause) or deferred as opportunistic work
@@ -1077,6 +1085,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         runs.session_saw(self._sessions, project)
         if self._batch_pin: raise BatchPaused
         h0 = time.time()
+        rec.pop('away', None)
         rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0, **({'deferred': p['deferred']} if p.get('deferred') else {}))
         mark_write(mark, rec)
         try:
@@ -1218,6 +1227,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                 if self._held(project, runname, self._run_id, kind):
                     if self._batch_pin: raise BatchPaused
                     raise Paused
+                if rec.get('away') != self._away_why:      # deferred here and queued for a peer: its mark says so
+                    if self._away_why: rec['away'] = self._away_why
+                    else: rec.pop('away', None)
+                    mark_write(mark, rec)
 
             def validate_grant():
                 if not self._run_id or front:
@@ -1240,6 +1253,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 return candidates
 
             base = llmshare.family(model)
+            self._wanted = model
             m = maint.refusing()
             if m:
                 ra = maint.retry_after(m)
@@ -1247,7 +1261,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 note = 'maintenance'
             elif self._owner and not self._candidates(model):
                 raise NoConversationHost
-            elif not maint.peers_only() and crashes.left_down(model) and not self._candidates(model):
+            elif not maint.peers_only() and crashes.left_down(model) and not self._candidates(model) and not self._to_peers(project, runname, kind):
                 code, _ = self._send(503, dict(error=f'{base} unavailable: crash recovery stopped after repeated failures; the instance manager retries hourly, or load it now: localmodels use {base}'), retry_after=600)
                 note = 'unloaded after crashes'
             else:
@@ -1293,7 +1307,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                                 ra = maint.retry_after(m)
                                 code, _ = self._send(503, dict(error=f'service unavailable: {maint.words(m)}; retry in {ra} s'), retry_after=ra, admission='unavailable')
                                 note = 'maintenance'; break
-                            rec.pop('wait_for', None)
+                            rec.pop('wait_for', None); rec.pop('away', None)
                             rec.update(state='answering', answering_since=time.time(), copy=chosen, ctx=need,   # ctx: recycle.plan counts it
                                        ep=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1].lower(), answer=asked)   # the watchdog leaves embeddings out,
                             mark_write(mark, rec)                                                                       # and gives a long answer longer

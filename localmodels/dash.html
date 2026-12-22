@@ -1468,7 +1468,7 @@ function renderRuns() {            // the runs: a block each, then submitted bat
 
 function blockerWords(u, tagged) {   // tagged: beside a deferred tag that already gives the reason
   return [...new Set((u.blockers || []).map(b => b.reason))].filter(w => !(u.paused && w.startsWith('paused'))   // a pause has its own words
-    && !(tagged && u.deferred && w.startsWith('deferred'))).join(' · ');
+    && !(tagged && u.deferred && w.startsWith('deferred: '))).join(' · ');
 }
 const OPPORTUNISTIC_TIP = 'Classified as opportunistic (localmodels opportunistic): its requests that no person waits on run here only while this Mac has spare capacity under its operating profile; otherwise they go to a peer that serves the model, or wait at the gateway';
 function deferralWords(u) {         // why its requests wait for capacity, from the gateway's own reason

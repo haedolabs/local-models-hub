@@ -194,6 +194,15 @@ def classification():
     runs.unclassify(long_name)
     b = dash.request_blocker(dict(state='paused', paused_at=100, blocked_at=160, blocker=dict(reason='deferred: Economy defers opportunistic work', since=100, automatic=True)))
     t('a pause that takes over from a deferral starts when it took over', b['since'] == 160 and b['automatic'] is False and b['reason'].startswith('paused'))
+    from localmodels import names
+    b = dash.request_blocker(dict(state='queued', cands=['m on peer'], away='Economy defers opportunistic work.'), now=50)
+    t('a request deferred here that waits for a slot on a peer says both', b['reason'] == 'deferred here: Economy defers opportunistic work; waiting for a slot on a peer'
+      and b['automatic'] is True and b['since'] == 50)
+    t('...and one that only waits for a slot keeps its words', dash.request_blocker(dict(state='queued', cands=['m']), now=50)['reason'] == 'waiting for a slot')
+    with patch.object(names, 'private', return_value=True):
+        t('...and the reason is one a private project shows', names.blockers('research', [b])[0]['reason'] == b['reason'])
+    t('...and the status line gives it with the counts', dash.client_state(dict(answering=2, waiting=3, blockers=[b]))
+      == '2 active · 3 queued · deferred here: Economy defers opportunistic work; waiting for a slot on a peer')
     gone = runs.unclassify('research', 'survey')
     t('a run made ordinary again leaves its project classified',
       len(gone) == 1 and [r.get('run') for r in runs.opportunistic()] == [None])

@@ -309,10 +309,12 @@ def attach_runs(out):
 
 
 def request_blocker(mark, now=None):
-    """The mark's current wait. Older gateways recorded only request and pause start times."""
+    """The mark's current wait. Older gateways recorded only request and pause start times. away: the request is deferred
+    from this Mac's replicas as opportunistic work and queued for a peer's (gateway.Door._away)."""
     state = mark.get('state') or ''
     if state == 'answering': return None
     if state == 'paused': reason = f"deferred: {mark['deferred'].rstrip('.')}" if mark.get('deferred') else 'paused; resume required'
+    elif state == 'queued' and mark.get('away'): reason = f"deferred here: {mark['away'].rstrip('.')}; waiting for a slot on a peer"
     elif state == 'queued': reason = mark.get('wait_for') or ('waiting for a slot' if mark.get('cands') else 'waiting for admission')
     else: reason = state.removeprefix('held: ') or 'waiting for admission'
     previous = mark.get('blocker')
