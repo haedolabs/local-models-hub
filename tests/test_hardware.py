@@ -120,6 +120,13 @@ def classification():
     rec, new = runs.classify('research', 'survey')
     again, repeat = runs.classify('research', 'survey')
     t('a run is classified once', new and not repeat and rec == again and [r.get('run') for r in runs.opportunistic()] == ['survey'])
+    path = runs.OPPORTUNISTIC
+    os.chmod(path, 0); os.utime(path, (1, 1))
+    try:
+        t('a record that cannot be read keeps the last good reading', [r.get('run') for r in runs.opportunistic()] == ['survey'])
+        t('and is never rewritten from a reading that failed', invalid(lambda: runs.classify('docs')) and invalid(lambda: runs.unclassify('research', 'survey')))
+    finally: os.chmod(path, 0o600); os.utime(path)
+    t('readable again: the classification is intact', [(r['project'], r.get('run')) for r in runs.opportunistic()] == [('research', 'survey')])
     runs.capacity(fresh=True)
     held = runs.deferred_for('research', 'survey', 'batch')
     t('economy defers a classified run and says why', held and held['deferred'] == 'Economy defers opportunistic work.')
@@ -151,9 +158,23 @@ def classification():
         with patch.object(routing, 'here', return_value=dict(busy=.95)):
             runs.capacity(fresh=True)
             t('and defers it at its CPU threshold', 'CPU' in (runs.deferred_for('research', 'survey', 'batch') or {}).get('deferred', ''))
+        runs.capacity(fresh=True)
+        hardware.set_profile('economy')
+        t('a profile change is read by the next request, not when the cached reading expires', runs.deferred_for('research', 'survey', 'batch'))
+        hardware.set_profile('batch')
+        t('...in both directions', not runs.deferred_for('research', 'survey', 'batch'))
     gone = runs.unclassify('research', 'survey')
     t('a run made ordinary again leaves its project classified',
       len(gone) == 1 and [r.get('run') for r in runs.opportunistic()] == [None])
+    import contextlib, io
+    from localmodels import cli
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): code = cli.opportunistic_cmd(['research', 'survey', '--off'])
+    t('--off for a run its project still covers says so, not that it is unclassified',
+      code == 1 and 'still opportunistic' in out.getvalue() and 'not classified' not in out.getvalue())
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): code = cli.opportunistic_cmd(['unrelated', '--off'])
+    t('--off for a project never classified says that', code == 1 and 'not classified' in out.getvalue())
     t('the whole project made ordinary again', len(runs.unclassify('research')) == 1 and not runs.opportunistic()
       and not runs.unclassify('research'))
     t('a classification names a project', invalid(lambda: runs.classify('')))

@@ -234,14 +234,14 @@ CAPACITY_LOOK = 1.0      # seconds one reading of this Mac's spare capacity serv
 _pause_cache = {'mtime': None, 'recs': []}
 _session_cache = {'mtime': None, 'recs': []}
 _opportunistic_cache = {'mtime': None, 'recs': []}
-_capacity = {'at': None, 'why': ''}
+_capacity = {'at': None, 'profile': None, 'why': ''}
 
 
 @llmshare.on_state
 def _pause_path(root):
     global PAUSES, PLANS, SESSION_PAUSES, OPPORTUNISTIC
     PLANS = os.path.join(root, 'runs')
-    OPPORTUNISTIC = os.path.join(root, 'opportunistic.json'); _opportunistic_cache.update(mtime=None, recs=[]); _capacity.update(at=None, why='')
+    OPPORTUNISTIC = os.path.join(root, 'opportunistic.json'); _opportunistic_cache.update(mtime=None, recs=[]); _capacity.update(at=None, profile=None, why='')
     PAUSES = os.path.join(root, 'paused.json'); _pause_cache.update(mtime=None, recs=[])
     SESSION_PAUSES = os.path.join(root, 'paused-sessions.json'); _session_cache.update(mtime=None, recs=[])
 
@@ -278,12 +278,21 @@ def opportunistic():
     try: m = os.stat(OPPORTUNISTIC).st_mtime_ns
     except OSError: return []
     if m != _opportunistic_cache['mtime']:
-        try:
-            with open(OPPORTUNISTIC) as f: d = json.load(f)
-        except (OSError, ValueError): d = None
-        recs = d.get('opportunistic') if isinstance(d, dict) and isinstance(d.get('opportunistic'), list) else []
-        _opportunistic_cache.update(mtime=m, recs=[r for r in recs if isinstance(r, dict) and r.get('project') and isinstance(r['project'], str)])
+        try: recs = _classified()
+        except ValueError: return list(_opportunistic_cache['recs'])    # the last good reading stands; the next call reads again
+        _opportunistic_cache.update(mtime=m, recs=recs)
     return list(_opportunistic_cache['recs'])
+
+
+def _classified():
+    """The record as it is on disk, [] when there is none. ValueError when it is there and cannot be read, so that no
+    caller rewrites it from an empty reading."""
+    try:
+        with open(OPPORTUNISTIC) as f: d = json.load(f)
+    except FileNotFoundError: return []
+    except (OSError, ValueError) as e: raise ValueError(f'{OPPORTUNISTIC} cannot be read ({e}); repair or remove it') from e
+    recs = d.get('opportunistic') if isinstance(d, dict) and isinstance(d.get('opportunistic'), list) else []
+    return [r for r in recs if isinstance(r, dict) and r.get('project') and isinstance(r['project'], str)]
 
 
 def opportunistic_for(project, run=None):
@@ -304,11 +313,12 @@ def _opportunistic_write(recs):
 def classify(project, run=None, now=None):
     """Classify a project's requests (run: one run's) as opportunistic: those no person waits on run only while this Mac
     has spare capacity for such work (hardware.background), and wait at the gateway otherwise, out of the queue, as a
-    paused run's do. -> (the record, whether it is new). ValueError for a classification that names no project."""
+    paused run's do. -> (the record, whether it is new). ValueError for a classification that names no project, or
+    when the record on disk cannot be read."""
     project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
     if not project: raise ValueError('a classification needs a project')
     with llmshare.flocked(OPPORTUNISTIC + '.lock'):
-        recs = opportunistic()
+        recs = _classified()
         have = next((r for r in recs if r['project'] == project and (r.get('run') or None) == run), None)
         if have: return have, False
         rec = dict(project=project, run=run, at=now or time.time())
@@ -317,10 +327,11 @@ def classify(project, run=None, now=None):
 
 
 def unclassify(project, run=None):
-    """Make a run's requests (run None: the project's own classification) ordinary again. -> the records removed."""
+    """Make a run's requests (run None: the project's own classification) ordinary again. -> the records removed.
+    ValueError when the record on disk cannot be read."""
     project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
     with llmshare.flocked(OPPORTUNISTIC + '.lock'):
-        recs = opportunistic()
+        recs = _classified()
         gone = [r for r in recs if r['project'] == project and (r.get('run') or None) == run]
         if gone: _opportunistic_write([r for r in recs if r not in gone])
         return gone
@@ -328,18 +339,18 @@ def unclassify(project, run=None):
 
 def capacity(fresh=False):
     """'' while opportunistic work can run on this Mac (hardware.background), else the reason it waits. One reading serves
-    every held request for CAPACITY_LOOK seconds. A reading that fails holds nothing."""
+    every held request for CAPACITY_LOOK seconds, or until the operating profile changes. A reading that fails holds nothing."""
     now = time.monotonic()
-    if fresh or _capacity['at'] is None or now - _capacity['at'] >= CAPACITY_LOOK:
-        try:
-            from . import hardware
+    try:
+        from . import hardware
+        name = hardware.profile()
+        if fresh or name != _capacity['profile'] or _capacity['at'] is None or now - _capacity['at'] >= CAPACITY_LOOK:
             v = hardware.view()
-            why = '' if v['background'] else v['reason']
-        except Exception as e:
-            from . import errors
-            errors.record('runs: capacity for opportunistic work', e)
-            why = ''
-        _capacity.update(at=now, why=why)
+            _capacity.update(at=now, profile=name, why='' if v['background'] else v['reason'])
+    except Exception as e:
+        from . import errors
+        errors.record('runs: capacity for opportunistic work', e)
+        _capacity.update(at=now, profile=None, why='')
     return _capacity['why']
 
 

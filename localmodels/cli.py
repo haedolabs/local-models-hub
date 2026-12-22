@@ -1532,11 +1532,12 @@ def opportunistic_cmd(a):
     if len(words) > 2: print('localmodels opportunistic <project> [<run>] [--off]: a run name with spaces goes in quotes'); return 2
     project, run = words[0], words[1] if len(words) > 1 else None
     if '--off' in a:
-        gone = runs.unclassify(project, run)
-        if not gone: print(f"not classified: {project}{' · ' + run if run else ''}"); return 1
-        print('ordinary again: ' + '; '.join(shown(r) for r in gone))
+        try: gone = runs.unclassify(project, run)
+        except ValueError as e: print(e); return 2
         still = runs.opportunistic_for(project, run)
+        if gone: print('ordinary again: ' + '; '.join(shown(r) for r in gone))
         if still: print(f"still opportunistic: {shown(still)} (localmodels opportunistic {project} --off)"); return 1
+        if not gone: print(f"not classified: {project}{' · ' + run if run else ''}"); return 1
         return 0
     try: rec, new = runs.classify(project, run)
     except ValueError as e: print(e); return 2
