@@ -41,7 +41,7 @@ The hub listens on `localhost:1235` and handles these. Point compatible clients 
 - **Durable batches.** Submit embeddings or structured extraction, close the client, and collect the results by ID later. The hub pins the model and resumes unfinished items after a restart.
 - **Project search.** Find a passage offline or use a loaded embedding model to rank results. Check a citation against the current file before relying on it.
 - **Workflows.** [Extract structured data](GUIDE.md#workflows) with a small model, then send only flagged results to a second model for review. Repeated, verified extractions can reuse a saved result.
-- **Hardware use.** The dashboard's **Efficiency** view shows admission delays, first visible text, retries, input and output tokens per second and embedding inputs per second. [Operating profiles](GUIDE.md#hardware-and-scheduling) let you reserve slots for interactive work or defer a batch until the Mac has capacity.
+- **Hardware use.** The dashboard's **Efficiency** view shows admission delays, first visible text, retries, input and output tokens per second and embedding inputs per second. [Operating profiles](GUIDE.md#hardware-and-scheduling) let you reserve slots for interactive work or defer a batch, or a whole project classified as opportunistic, until the Mac has capacity.
 - **Dashboard and status.** At `http://localhost:1235`, in the terminal (`localmodels`), and in an optional menu-bar app.
 
 ## Install

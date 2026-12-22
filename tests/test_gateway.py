@@ -876,6 +876,71 @@ def run(box, transport_only=False):
         code, body = hub_call('/hub/pause', {})
         t('a pause that names nothing: 400', code == 400, (code, body))
 
+        print('the door: a run classified as opportunistic waits for spare capacity (runs.classify)')
+        why = {'now': 'Economy defers opportunistic work.'}
+        OPP = {'X-Run': 'opptest', 'X-Run-Total': '10', 'X-Run-Done': '1'}
+
+        def ask_text(tag, headers):
+            req = urllib.request.Request(url + '/v1/chat/completions', data=json.dumps(dict(model=F, messages=[], tag=tag)).encode(),
+                                         headers={'Content-Type': 'application/json', 'X-Project': 'local-models', 'X-Kind': 'batch', **headers})
+            try: r = urllib.request.urlopen(req, timeout=30); return r.status, '', dict(r.headers)
+            except urllib.error.HTTPError as e: return e.code, (json.loads(e.read() or b'{}').get('error') or ''), dict(e.headers)
+        with patch.object(runs, 'capacity', lambda fresh=False: why['now']):
+            runs.classify('local-models', 'opptest')
+            plan()
+            t0_ = time.time()
+            code, text, h = ask_text('deferred-budget', dict(OPP, **{'X-Timeout': '5'}))
+            t("a classified run's request waits, never forwarded; when the program's own budget runs out: 503 that starts with "
+              '"run paused" (the hub\'s agents keep waiting on it) and gives the reason, with Retry-After',
+              code == 503 and text.startswith(runs.PAUSED) and 'Economy defers opportunistic work' in text and 'opportunistic' in text
+              and int(h.get('Retry-After') or 0) == runs.PAUSE_RETRY and time.time() - t0_ >= 4 and 'deferred-budget' not in [s_[1] for s_ in Fake.seen],
+              (code, text, h.get('Retry-After'), round(time.time() - t0_, 1), Fake.seen))
+            t('its row notes the deferral', rows_logged()[0].get('note') == runs.DEFERRED and rows_logged()[0].get('paused', 0) >= 4, rows_logged()[0])
+            code, r, h = ask(tag='deferred-person', kind='ask', headers=OPP)
+            t('a request of that run a person waits on is answered', code == 200, code)
+            code, r, h = ask(tag='deferred-other', kind='batch', headers={'X-Run': 'another', 'X-Run-Total': '3', 'X-Run-Done': '0'})
+            t('another run of the same project is answered', code == 200, code)
+            got = {}
+            th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='deferred-held', kind='batch', headers=OPP, timeout=60)))); th.start()
+            end, held = time.time() + 10, []
+            while time.time() < end and not held:
+                time.sleep(0.2); held = [m for m in llmshare.inflight() if m.get('state') == 'paused']
+            snap = json.loads(urllib.request.urlopen(url + '/hub/snapshot', timeout=10).read())
+            mine = [u for u in snap.get('users') or [] if u.get('deferred')]
+            t('held: its mark is out of the queue with the reason, and the snapshot shows its client as opportunistic with one request '
+              'deferred, not paused',
+              held and held[0].get('deferred') == why['now'] and not llmshare.waiting().get('others') and mine and mine[0].get('deferred') == 1
+              and mine[0].get('opportunistic') and not mine[0].get('paused') and not snap.get('paused')
+              and any(b.get('reason', '').startswith('deferred') for b in mine[0].get('blockers') or []),
+              (held, [(u.get('project'), u.get('deferred'), u.get('opportunistic'), u.get('paused'), u.get('blockers')) for u in snap.get('users') or []], snap.get('paused')))
+            from localmodels import dash
+            t('the status line counts it as deferred', any('1 deferred' in dash.client_state(u) and 'paused' not in dash.client_state(u) for u in dash.users()),
+              [dash.client_state(u) for u in dash.users()])
+            why['now'] = ''
+            th.join(20)
+            t('capacity back: it is sent and answered, and its row says how long it was held',
+              got.get('code') == 200 and 'deferred-held' in [s_[1] for s_ in Fake.seen] and rows_logged()[0].get('paused', 0) > 0, (got.get('code'), Fake.seen, rows_logged()[0]))
+            plan('slow', 'slow'); Fake.slow = 3.0
+            ths = [threading.Thread(target=ask, kwargs=dict(tag=f'occupied{i}', kind='batch')) for i in range(2)]
+            for x in ths: x.start()
+            time.sleep(0.8)
+            got = {}
+            th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='queued-then-deferred', kind='batch', headers=OPP, timeout=60)))); th.start()
+            time.sleep(0.8)
+            why['now'] = 'A CPU-heavy job is running.'
+            for x in ths: x.join(30)
+            time.sleep(1.5)
+            t('a request queued when capacity goes steps out of the queue and is not sent',
+              'queued-then-deferred' not in [s_[1] for s_ in Fake.seen] and th.is_alive(), Fake.seen)
+            why['now'] = ''
+            th.join(20)
+            t('...and is answered once capacity returns', got.get('code') == 200, got.get('code'))
+            plan()
+            why['now'] = 'Economy defers opportunistic work.'
+            runs.unclassify('local-models', 'opptest')
+            code, r, h = ask(tag='ordinary-again', kind='batch', headers=OPP)
+            t('made ordinary again: answered whatever the capacity', code == 200 and not runs.opportunistic(), code)
+
         print('the door: one coding session paused and resumed (POST /hub/pause {"session"})')
         sid = 'session-0199c3a1-test'
 

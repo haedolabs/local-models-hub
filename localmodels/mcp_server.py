@@ -165,6 +165,12 @@ def _status():
     if ps:
         quiet = names.private_sessions(llmshare.inflight())
         out['paused'] = [f"{names.pause_words(p, quiet=quiet)}: its requests wait at the gateway until resumed ({runs.resume_words(p)}); the hub's agents wait it out" for p in ps]
+    opp = runs.opportunistic()
+    if opp:
+        why = runs.capacity()
+        out['opportunistic'] = [names.project(r['project']) + (' · ' + (names.label(r['project'], r['run']) or 'one run') if r.get('run') else ' (every request)')
+                                + (f": deferred now ({why.rstrip('.')}); its requests wait at the gateway and the hub's agents wait it out"
+                                   if why else ': can run now') for r in opp]
     try:
         if claims.settings()[0]: out['claims'] = f"{len(claims.current())} live (the claims tool lists them)"
     except Exception as e:

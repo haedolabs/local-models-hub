@@ -1046,16 +1046,24 @@ class Door(http.server.BaseHTTPRequestHandler):
         except ValueError as e: return self._send(400, dict(error=str(e)))
         return self._send(200, dict(ok=True, paused=names.pause(rec), new=new, words=names.pause_words(rec)))
 
+    def _held(self, project, run, run_id, kind):
+        """The pause that holds this request, else its deferral as opportunistic work (runs.held_for). A durable batch's
+        runner defers its own job before it dispatches (batches.background_hold), so a pinned request waits for a pause alone."""
+        if self._batch_pin: return runs.paused_for(project, run, run_id, self._sessions)
+        return runs.held_for(project, run, run_id, self._sessions, kind)
+
     def _pause_hold(self, project, run, rec, mark, until=None):
-        """Wait while this request's run (or its project) is paused (runs.pause): out of the queue, its mark 'paused', so no
-        request waits behind it; requests already answering are not touched. -> seconds held. PausedOut when the program's own
-        budget runs out first; ConnectionAbortedError when the program hangs up."""
-        p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
+        """Wait while this request's run (or its project) is paused (runs.pause) or deferred as opportunistic work
+        (runs.classify): out of the queue, its mark 'paused', so no request waits behind it; requests already answering are
+        not touched. -> seconds held. PausedOut when the program's own budget runs out first; ConnectionAbortedError when the
+        program hangs up."""
+        p = self._held(project, run, rec.get('run_id'), rec.get('kind'))
         if not p: return 0.0
         runs.session_saw(self._sessions, project)
         if self._batch_pin: raise BatchPaused
         h0 = time.time()
-        rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0); mark_write(mark, rec)
+        rec.update(state='paused', copy=None, cands=[], until=None, paused_at=h0, **({'deferred': p['deferred']} if p.get('deferred') else {}))
+        mark_write(mark, rec)
         try:
             while p:
                 self._check_run(project, run)
@@ -1063,10 +1071,14 @@ class Door(http.server.BaseHTTPRequestHandler):
                 if until and time.monotonic() >= until: raise PausedOut(p, time.time() - h0)
                 time.sleep(min(runs.PAUSE_LOOK, max(0, until - time.monotonic())) if until else runs.PAUSE_LOOK)
                 runs.session_saw(self._sessions, project)            # its session may have been paused while it waits
-                p = runs.paused_for(project, run, rec.get('run_id'), self._sessions)
+                p = self._held(project, run, rec.get('run_id'), rec.get('kind'))
+                if p and p.get('deferred') != rec.get('deferred'):   # the reason changed, or a pause took over from a deferral
+                    if p.get('deferred'): rec['deferred'] = p['deferred']
+                    else: rec.pop('deferred', None)
+                    mark_write(mark, rec)
         finally: runs.session_saw(self._sessions, project)
         resumed = time.time()
-        rec.pop('paused_at', None)
+        rec.pop('paused_at', None); rec.pop('deferred', None)
         rec.update(state='queued', t0=resumed, paused=rec.get('paused', 0) + resumed - h0)
         mark_write(mark, rec)
         return resumed - h0
@@ -1078,7 +1090,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         until = min(t0 + crashes.HOLD, until) if until else t0 + crashes.HOLD
         while not self._candidates(model) and time.monotonic() < until:
             self._check_run(rec['project'], rec.get('run'))
-            if runs.paused_for(rec['project'], rec.get('run'), self._run_id, self._sessions): break
+            if self._held(rec['project'], rec.get('run'), self._run_id, rec.get('kind')): break
             if self._owner or self._legacy_peers: break
             if maint.peers_only(): break                  # nothing comes back here: a request no peer takes is answered at once
             if crashes.reloading(model): state = 'held: reloading after a crash'
@@ -1187,7 +1199,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     mark_write(mark, rec)
 
             def check_pause():
-                if runs.paused_for(project, runname, self._run_id, self._sessions):
+                if self._held(project, runname, self._run_id, kind):
                     if self._batch_pin: raise BatchPaused
                     raise Paused
 
@@ -1234,7 +1246,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     if client_gone(self.connection):
                         code, note = 499, ('client closed the connection while queued' if tries == 1 else f'client closed the connection while held for a resend (after: {note})'); break
                     if not self._candidates(model, skip):  # the hold ran out, or no copy is loaded and none is on the way
-                        if runs.paused_for(project, runname, self._run_id, self._sessions):
+                        if self._held(project, runname, self._run_id, kind):
                             tries -= 1
                             continue
                         if self._batch_pin: raise NoBatchReplica
@@ -1336,13 +1348,17 @@ class Door(http.server.BaseHTTPRequestHandler):
             waited = max(0.0, time.time() - t0 - held - paused)
             note = runs.PAUSED
             pause_rec = e.args[0]
-            one_session = pause_rec.get('session') and not pause_rec.get('project')     # a session is named by its title
-            if one_session:
-                seen = names.pause(pause_rec, hide=names.private(project), quiet=())
-                if self.server.link: seen = dict(seen, title=None)                   # a peer gets titles only in the peer report
-                pause_text = names.view_words(seen)
-            else: pause_text = runs.pause_words(pause_rec)
-            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {pause_text} ({runs.resume_words(pause_rec)}); the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
+            if pause_rec.get('deferred'):
+                note = runs.DEFERRED
+                words = f'{runs.defer_words(pause_rec)} It runs when this Mac has spare capacity (localmodels profile)'
+            else:
+                if pause_rec.get('session') and not pause_rec.get('project'):       # a session is named by its title
+                    seen = names.pause(pause_rec, hide=names.private(project), quiet=())
+                    if self.server.link: seen = dict(seen, title=None)               # a peer gets titles only in the peer report
+                    pause_text = names.view_words(seen)
+                else: pause_text = runs.pause_words(pause_rec)
+                words = f'{pause_text} ({runs.resume_words(pause_rec)})'
+            code, _ = self._send(503, dict(error=f'{runs.PAUSED}: {words}; the client X-Timeout budget expired while it waited; retry in {runs.PAUSE_RETRY} s'),
                                  retry_after=runs.PAUSE_RETRY)
         except NoPeer:
             waited = max(0.0, time.time() - t0 - held - paused)
@@ -1360,7 +1376,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         finally:
             if lease: end_lease(lease)                     # before its mark goes: a swap's check reads the marks, then the leases
             if mark: mark_done(mark)
-            if code >= 400 and code != 499 and note not in ('maintenance', runs.PAUSED) and not peers.split(chosen)[1]: crashes.nudge()   # maybe the model crashed: the keeper looks at once
+            if code >= 400 and code != 499 and note not in ('maintenance', runs.PAUSED, runs.DEFERRED) and not peers.split(chosen)[1]: crashes.nudge()   # maybe the model crashed: the keeper looks at once
             p, c = _usage(usage)
             cpu = routing.since(cpu0)
             ended = time.time()

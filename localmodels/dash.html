@@ -1329,7 +1329,7 @@ function runBlock(u, batches) {             // a run: who sent it | how far it i
     el('div', {class: 'rname'}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), el('span', {class: 'rn', title: u.project}, u.project),
       el('span', {class: 'rn rrun', title: b.name || ''}, b.name || ''), pauseButton(u.pause_key, u.paused, u.pause_scope)),
     el('div', {class: 'rsub', title: b.name || ''}, el('span', {class: 'k'}, 'run'), b.name || '(unnamed)', ` · ${kindWords(u.kind)}`,
-      b.run_id ? inspectRun(b.run_id) : ''),
+      u.opportunistic ? el('span', {title: OPPORTUNISTIC_TIP}, ' · opportunistic') : '', b.run_id ? inspectRun(b.run_id) : ''),
     el('div', {class: 'rsub', title: `sent by ${program}` + (client ? `\nsession: ${client}${u.title ? ' · ' + u.title : ''}` : '')},
       el('span', {class: 'k'}, 'sent by'), u.app || 'a program', u.title ? ` · ${u.title}` : client ? ` · ${client}` : ''));
   const ran = `started ${dayClock(b.started)} · running ${span(elapsed)}` + (total ? ` · ~${span(total)} in all` : ''), waits = blockerWords(u), phases = phaseWords(b);
@@ -1339,6 +1339,8 @@ function runBlock(u, batches) {             // a run: who sent it | how far it i
     el('div', {class: 'rnums'}, el('span', {class: 'big'}, b.done.toLocaleString()), `of ${b.total.toLocaleString()} items · ${pct}%`),
     u.paused ? el('div', {class: 'rwhen', title: u.paused.why || ''}, el('span', {class: 'ptag'}, 'paused'), `since ${clock(u.paused.at)}`
       + (u.paused.scope === 'project' ? ' (the whole project)' : '') + el2(` · ${u.answering} finishing`, u.answering) + el2(` · ${u.held} held`, u.held))
+    : u.deferred ? el('div', {class: 'rwhen', title: OPPORTUNISTIC_TIP}, el('span', {class: 'ptag'}, 'deferred'), deferralWords(u)
+      + el2(` · ${u.answering} finishing`, u.answering) + el2(` · ${u.deferred} held`, u.deferred))
     : el('div', {class: 'rwhen'}, b.left != null && b.left > 0 ? el('span', {}, `done ~${finishAt(fin)}`, el('span', {class: 'ink2'}, ` · ${span(b.left)} left`)) : when, clashBadge(fin)),
     phaseBar(b, 'segbar'), foot, ...batches.map(batchStatus));
   const stats = el('div', {class: 'rstats'},
@@ -1355,7 +1357,7 @@ function runBlock(u, batches) {             // a run: who sent it | how far it i
     stat('failed', `${s.failed || 0}`, `requests refused or failed (HTTP 4xx, 5xx) in ${lately}; a client that left is not counted`,
       s.failed ? Object.entries(s.failed_by || {}).map(([c, n]) => `${n}× ${c}`).join(', ') : ''));
   if ((s.pace || []).some(v => v > 0)) stats.append(paceSpark(s));
-  return el('div', {class: u.paused ? 'runrow paused' : 'runrow'}, who, prog, stats);
+  return el('div', {class: u.paused || u.deferred ? 'runrow paused' : 'runrow'}, who, prog, stats);
 }
 
 function paceSpark(s) {            // the items a run finished in each twelfth of the last hour, as bars, the newest at the right (still under way)
@@ -1466,6 +1468,11 @@ function renderRuns() {            // the runs: a block each, then submitted bat
 function blockerWords(u) {
   return [...new Set((u.blockers || []).map(b => b.reason))].filter(w => !(u.paused && w.startsWith('paused'))).join(' · ');   // a pause has its own words
 }
+const OPPORTUNISTIC_TIP = 'Classified as opportunistic (localmodels opportunistic): its requests that no person waits on run only while this Mac has spare capacity under its operating profile, and wait at the gateway otherwise';
+function deferralWords(u) {         // why its requests wait for capacity, from the gateway's own reason
+  const why = (u.blockers || []).map(b => b.reason).find(w => w.startsWith('deferred: '));
+  return why ? why.slice('deferred: '.length) : 'waiting for spare capacity';
+}
 
 function claimPlace(c) {            // the checkout a claim (claims.py) holds and its branch; its project alone where those are hidden
   return c.checkout ? `${c.checkout} (${c.worktree ? 'worktree ' + c.worktree : 'main checkout'})${c.branch ? ', branch ' + c.branch : ''}` : (c.project || 'a checkout');
@@ -1499,14 +1506,15 @@ function clientRow(u) {            // a program using the models with no run: wh
   const from = u.session_source || u.title ? `${u.session_source || 'session'}${u.title ? ': ' + u.title : ''}` : '';
   const claim = u.claim && !unlisted(u.claim.project) ? u.claim : null;
   const held = claim ? `${u.claim_match === 'session' ? 'its session works in' : 'in'} ${claimPlace(claim)}` : '';
-  const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held, 'paused'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
+  const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held - (u.deferred || 0), 'paused'], [u.deferred, 'deferred'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
   const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`);
   return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : '', claim ? claimTip(claim) : ''].filter(Boolean).join(' · ')},
     el('td', {}, u.app || 'a program'),
     el('td', {title: u.project}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
-    el('td', {}, kindWords(u.kind), ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : []),
+    el('td', {}, kindWords(u.kind), u.opportunistic ? el('span', {title: OPPORTUNISTIC_TIP}, ' · opportunistic') : '', ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : []),
       el('div', {class: 'muted'}, [from, held, ...also, blockerWords(u), u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
     el('td', {}, u.paused ? el('span', {class: 'ptag'}, 'paused') : u.session_paused ? el('span', {class: 'ptag', title: 'its session is paused: resume it on the session\'s row'}, 'paused')
+      : u.deferred && !u.answering && !u.waiting ? el('span', {class: 'ptag', title: deferralWords(u)}, 'deferred')
       : active ? el('span', {class: 'badge live'}, doing)
       : u.direct ? el('span', {class: 'badge warn', title: 'connected straight to LM Studio: it bypasses the gateway'}, doing) : el('span', {class: 'muted'}, 'idle')));
 }

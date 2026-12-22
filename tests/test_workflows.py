@@ -298,6 +298,23 @@ class Workflow(unittest.TestCase):
             self.assertEqual(request.call_count, 1)
             self.assertEqual(batches.status(d)['done'], 2)
 
+    def test_classified_project_defers_an_ordinary_batch(self):
+        from localmodels import hardware, runs
+        _, d = self.submit([dict(prompt='test')], workflow=False)
+        with batches.database(d) as db: project = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])['project']
+        runs.classify(project)
+        try:
+            with patch.object(hardware, 'background', return_value=False), \
+                 patch.object(batches, 'perform', return_value=dict(ok=True, answer='done')) as perform:
+                batches.run(d)
+                self.assertIn('opportunistic', batches.status(d)['reason'])
+                self.assertFalse(perform.called)
+                runs.unclassify(project)
+                with batches.database(d, True) as db, db: db.execute('UPDATE run SET wake=0')
+                batches.run(d)
+                self.assertTrue(batches.status(d)['finished'])
+        finally: runs.unclassify(project)
+
     def test_background_yields_without_suppressing_normal_jobs(self):
         from localmodels import hardware
         stage = dict(prompt='test')

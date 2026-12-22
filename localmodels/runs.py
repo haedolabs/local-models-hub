@@ -228,14 +228,20 @@ PAUSED = 'run paused'    # the words that 503 starts with: the hub's own client 
 SESSION_PAUSES = None    # paused-sessions.json: [{session, harness, at, why, projects, projects_more}]: one coding session's requests. Kept apart from
                          # paused.json, which a worker from before session pauses also reads and rewrites
 PROJECTS_KEPT = 100      # the projects a session pause lists of those its session was seen in
+OPPORTUNISTIC = None     # opportunistic.json: [{project, run, at}]: the projects and runs whose requests wait for spare capacity
+DEFERRED = 'deferred as opportunistic work'   # the note on a held request's row when its program's budget ran out first
+CAPACITY_LOOK = 1.0      # seconds one reading of this Mac's spare capacity serves every held request
 _pause_cache = {'mtime': None, 'recs': []}
 _session_cache = {'mtime': None, 'recs': []}
+_opportunistic_cache = {'mtime': None, 'recs': []}
+_capacity = {'at': None, 'why': ''}
 
 
 @llmshare.on_state
 def _pause_path(root):
-    global PAUSES, PLANS, SESSION_PAUSES
+    global PAUSES, PLANS, SESSION_PAUSES, OPPORTUNISTIC
     PLANS = os.path.join(root, 'runs')
+    OPPORTUNISTIC = os.path.join(root, 'opportunistic.json'); _opportunistic_cache.update(mtime=None, recs=[]); _capacity.update(at=None, why='')
     PAUSES = os.path.join(root, 'paused.json'); _pause_cache.update(mtime=None, recs=[])
     SESSION_PAUSES = os.path.join(root, 'paused-sessions.json'); _session_cache.update(mtime=None, recs=[])
 
@@ -265,6 +271,96 @@ def paused_for(project, run=None, run_id=None, sessions=()):
         if r.get('run_id') and not run_id: run_id = (current(project, run) or {}).get('run_id')
         if not r.get('run_id') or r['run_id'] == run_id: return r
     return project_pause or (session_paused(*sessions) if sessions else None)
+
+
+def opportunistic():
+    """Every classification, oldest first: [{project, run, at}]; run None classifies every request of the project."""
+    try: m = os.stat(OPPORTUNISTIC).st_mtime_ns
+    except OSError: return []
+    if m != _opportunistic_cache['mtime']:
+        try:
+            with open(OPPORTUNISTIC) as f: d = json.load(f)
+        except (OSError, ValueError): d = None
+        recs = d.get('opportunistic') if isinstance(d, dict) and isinstance(d.get('opportunistic'), list) else []
+        _opportunistic_cache.update(mtime=m, recs=[r for r in recs if isinstance(r, dict) and r.get('project') and isinstance(r['project'], str)])
+    return list(_opportunistic_cache['recs'])
+
+
+def opportunistic_for(project, run=None):
+    """The classification that covers a request of this project and run (its run's own, else its project's), or None."""
+    whole = None
+    for r in opportunistic():
+        if r['project'] != project: continue
+        if not r.get('run'): whole = r
+        elif r['run'] == run: return r
+    return whole
+
+
+def _opportunistic_write(recs):
+    os.makedirs(os.path.dirname(OPPORTUNISTIC), exist_ok=True)
+    llmshare._write(OPPORTUNISTIC, dict(v=1, opportunistic=recs)); _opportunistic_cache['mtime'] = None
+
+
+def classify(project, run=None, now=None):
+    """Classify a project's requests (run: one run's) as opportunistic: those no person waits on run only while this Mac
+    has spare capacity for such work (hardware.background), and wait at the gateway otherwise, out of the queue, as a
+    paused run's do. -> (the record, whether it is new). ValueError for a classification that names no project."""
+    project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
+    if not project: raise ValueError('a classification needs a project')
+    with llmshare.flocked(OPPORTUNISTIC + '.lock'):
+        recs = opportunistic()
+        have = next((r for r in recs if r['project'] == project and (r.get('run') or None) == run), None)
+        if have: return have, False
+        rec = dict(project=project, run=run, at=now or time.time())
+        _opportunistic_write(recs + [rec])
+        return rec, True
+
+
+def unclassify(project, run=None):
+    """Make a run's requests (run None: the project's own classification) ordinary again. -> the records removed."""
+    project, run = llmshare.clean(project, 80), llmshare.clean(run, 80) or None
+    with llmshare.flocked(OPPORTUNISTIC + '.lock'):
+        recs = opportunistic()
+        gone = [r for r in recs if r['project'] == project and (r.get('run') or None) == run]
+        if gone: _opportunistic_write([r for r in recs if r not in gone])
+        return gone
+
+
+def capacity(fresh=False):
+    """'' while opportunistic work can run on this Mac (hardware.background), else the reason it waits. One reading serves
+    every held request for CAPACITY_LOOK seconds. A reading that fails holds nothing."""
+    now = time.monotonic()
+    if fresh or _capacity['at'] is None or now - _capacity['at'] >= CAPACITY_LOOK:
+        try:
+            from . import hardware
+            v = hardware.view()
+            why = '' if v['background'] else v['reason']
+        except Exception as e:
+            from . import errors
+            errors.record('runs: capacity for opportunistic work', e)
+            why = ''
+        _capacity.update(at=now, why=why)
+    return _capacity['why']
+
+
+def deferred_for(project, run=None, kind=None):
+    """The classification that holds a request now, with the reason as `deferred`: its project or run is opportunistic, no
+    person waits on its kind, and this Mac has no spare capacity for such work. Else None."""
+    if kind in llmshare.PEOPLE: return None
+    rec = opportunistic_for(project, run)
+    why = capacity() if rec else ''
+    return dict(rec, deferred=why) if why else None
+
+
+def held_for(project, run=None, run_id=None, sessions=(), kind=None):
+    """What holds a request at the gateway: its pause (paused_for), else its deferral (deferred_for)."""
+    return paused_for(project, run, run_id, sessions) or deferred_for(project, run, kind)
+
+
+def defer_words(rec):
+    """'local-models · survey is classified as opportunistic and deferred: Economy defers opportunistic work.'"""
+    return (f"{rec['project']}{' · ' + rec['run'] if rec.get('run') else ''} is classified as opportunistic and deferred: "
+            f"{rec.get('deferred') or 'no spare capacity'}")
 
 
 def session_pauses():

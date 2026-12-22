@@ -312,17 +312,18 @@ def request_blocker(mark, now=None):
     """The mark's current wait. Older gateways recorded only request and pause start times."""
     state = mark.get('state') or ''
     if state == 'answering': return None
-    if state == 'paused': reason = 'paused; resume required'
+    if state == 'paused': reason = f"deferred: {mark['deferred'].rstrip('.')}" if mark.get('deferred') else 'paused; resume required'
     elif state == 'queued': reason = mark.get('wait_for') or ('waiting for a slot' if mark.get('cands') else 'waiting for admission')
     else: reason = state.removeprefix('held: ') or 'waiting for admission'
     previous = mark.get('blocker')
     if previous and previous['reason'] == reason: return previous
-    return dict(reason=reason, since=mark.get('paused_at') or now or mark.get('since'), automatic=state != 'paused')
+    return dict(reason=reason, since=mark.get('paused_at') or now or mark.get('since'), automatic=state != 'paused' or bool(mark.get('deferred')))
 
 
 def client_state(row):
+    row = dict(row, held=(row.get('held') or 0) - (row.get('deferred') or 0))     # held by a pause; deferred has its own count
     parts = [f"{row[k]} {label}" for k, label in (('answering', 'active'), ('waiting', 'queued'), ('blocked', 'blocked'), ('held', 'paused'),
-             ('direct', 'direct to LM Studio (bypassing the gateway)')) if row.get(k)]
+             ('deferred', 'deferred'), ('direct', 'direct to LM Studio (bypassing the gateway)')) if row.get(k)]
     reasons = dict.fromkeys(b['reason'] for b in row.get('blockers', []))
     return ' · '.join(parts + list(reasons)) or 'idle (lease held)'
 
@@ -336,7 +337,7 @@ def users(shown=True):
         r = rows.get((pid, project))
         if r is None:
             r = rows[pid, project] = dict(pid=pid, project=project, app=None, harness=None, session=None, host_session=None, kind=None, models=[], since=time.time(), blocked=0, blockers=[],
-                                 answering=0, waiting=0, held=0, direct=0, via=None, step=None, batch=None, lease=False)
+                                 answering=0, waiting=0, held=0, deferred=0, direct=0, via=None, step=None, batch=None, lease=False)
         return r
     for d in llmshare.leases():                      # a front's requests over the link: one row per front and project
         r = row(('link', d['from'], d.get('project')) if d.get('from') else d.get('pid'), d.get('project'))
@@ -357,6 +358,7 @@ def users(shown=True):
         r = row(('link', f['from'], f.get('project')) if f.get('from') else f.get('pid') or ('hub', f.get('project')), f.get('project'))
         r['via'] = 'hub'
         r[{'queued': 'waiting', 'paused': 'held', 'answering': 'answering'}.get(f.get('state'), 'blocked')] += 1
+        if f.get('state') == 'paused' and f.get('deferred'): r['deferred'] += 1    # of those held: waiting for spare capacity, not for a resume
         blocker = request_blocker(f)
         if blocker: r['blockers'].append(blocker)
         if f.get('run') not in r.setdefault('runs', []): r['runs'].append(f.get('run'))
@@ -409,6 +411,7 @@ def users(shown=True):
         r['run_id'] = rid if scope == 'run' else None
         r['pause_key'] = (rid or runs.pause_key(r['project'], rn)) if scope else None
         r['paused'] = names.pause(p) if p else None
+        r['opportunistic'] = any(runs.opportunistic_for(r['project'], name) for name in ([rn] if rn else observed or [None]))
     if shown: out = [names.user(r) for r in out]               # shown=False: the names as seen (localmodels name lists them)
     return sorted(out, key=lambda r: (-(r['answering'] + r['direct'] + r['waiting'] + r['held'] + r.get('blocked', 0) > 0), r['since']))
 

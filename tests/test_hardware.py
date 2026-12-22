@@ -89,6 +89,55 @@ def background():
     hardware.set_profile('balanced')
 
 
+def classification():
+    from localmodels import runs
+    hardware.set_profile('economy')
+    t('nothing is opportunistic until an operator classifies it',
+      not runs.opportunistic() and not runs.deferred_for('research', 'survey', 'batch'))
+    rec, new = runs.classify('research', 'survey')
+    again, repeat = runs.classify('research', 'survey')
+    t('a run is classified once', new and not repeat and rec == again and [r.get('run') for r in runs.opportunistic()] == ['survey'])
+    runs.capacity(fresh=True)
+    held = runs.deferred_for('research', 'survey', 'batch')
+    t('economy defers a classified run and says why', held and held['deferred'] == 'Economy defers opportunistic work.')
+    t('a request a person waits on is never deferred',
+      not runs.deferred_for('research', 'survey', 'ask') and not runs.deferred_for('research', 'survey', 'chat'))
+    t('another run and another project keep running',
+      not runs.deferred_for('research', 'other', 'batch') and not runs.deferred_for('unrelated', 'survey', 'batch'))
+    runs.classify('research')
+    t('a project classification covers every run and a request with none',
+      runs.deferred_for('research', 'other', 'batch') and runs.deferred_for('research', None, 'batch'))
+    t("a run's own classification answers before its project's", runs.opportunistic_for('research', 'survey').get('run') == 'survey')
+    t('held_for reports the deferral when nothing is paused', (runs.held_for('research', 'survey', kind='batch') or {}).get('deferred'))
+    runs.pause('research', 'survey')
+    t('a pause holds before a deferral', not (runs.held_for('research', 'survey', kind='ask') or {'deferred': 1}).get('deferred')
+      and not (runs.held_for('research', 'survey', kind='batch') or {'deferred': 1}).get('deferred'))
+    runs.resume('research', 'survey')
+    with patch.object(hardware, 'view', return_value=dict(background=True, reason='Opportunistic work can run.')):
+        runs.capacity(fresh=True)
+        t('with capacity nothing is deferred', not runs.deferred_for('research', 'survey', 'batch'))
+    with patch.object(hardware, 'view', side_effect=RuntimeError('unreadable')):
+        runs.capacity(fresh=True)
+        t('a capacity reading that fails holds nothing', not runs.deferred_for('research', 'survey', 'batch'))
+    runs.capacity(fresh=True)
+    hardware.set_profile('batch')
+    with patch.object(routing, 'here', return_value=dict(busy=.2)), patch.object(admission, 'free_gib', return_value=64), \
+            patch.object(llmshare, 'waiting', return_value=dict(people=0, others=0)):
+        runs.capacity(fresh=True)
+        t('the batch profile runs it', not runs.deferred_for('research', 'survey', 'batch'))
+        with patch.object(routing, 'here', return_value=dict(busy=.95)):
+            runs.capacity(fresh=True)
+            t('and defers it at its CPU threshold', 'CPU' in (runs.deferred_for('research', 'survey', 'batch') or {}).get('deferred', ''))
+    gone = runs.unclassify('research', 'survey')
+    t('a run made ordinary again leaves its project classified',
+      len(gone) == 1 and [r.get('run') for r in runs.opportunistic()] == [None])
+    t('the whole project made ordinary again', len(runs.unclassify('research')) == 1 and not runs.opportunistic()
+      and not runs.unclassify('research'))
+    t('a classification names a project', invalid(lambda: runs.classify('')))
+    hardware.set_profile('balanced')
+    runs.capacity(fresh=True)
+
+
 def plans():
     llmshare._write(llmshare.MODELS, dict(families=dict(engine=dict(copies=1, context=8192, parallel=2),
                                                          index=dict(kind='embedding')), headroom_gb=8))
@@ -206,6 +255,7 @@ def comparison():
 if __name__ == '__main__':
     profiles()
     background()
+    classification()
     plans()
     comparison()
     t('no path points at the live state', not _sandbox.stray())

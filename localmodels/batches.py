@@ -635,8 +635,13 @@ def api_item(spec, body, headers):
     return out
 
 
+def opportunistic(spec):
+    """Submitted as opportunistic, or of a project or run an operator classified so (runs.classify)."""
+    return bool(spec.get('opportunistic') or runs.opportunistic_for(llmshare.clean(spec['project'], 80), run_name(spec)))
+
+
 def background_hold(spec):
-    if spec.get('opportunistic'):
+    if opportunistic(spec):
         from . import hardware
         if not hardware.background(): return agent.Deferred('waiting for capacity for opportunistic work', 10)
 
@@ -883,7 +888,7 @@ def recover(stop=None):
                         identity(d)
                         with database(d) as db: spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
                     if generation_hold(spec): continue
-                    if spec.get('opportunistic'):
+                    if opportunistic(spec):
                         # A held job must not take a runner reservation. Sample once per recovery scan.
                         if background_ok is None: background_ok = background_hold(spec) is None
                         if not background_ok: continue

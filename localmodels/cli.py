@@ -110,6 +110,9 @@
   localmodels index --model EMBEDDING [--dir FOLDER] [--peers NAME,NAME]   refresh this folder's private vector index
   localmodels index --clear [--dir FOLDER]   remove this folder's vector index
   localmodels profile [balanced|interactive|batch|development|economy]   read or set this Mac's operating profile
+  localmodels opportunistic [<project> [<run>] [--off]]   list, or classify a project's (or one run's) requests as
+                                 opportunistic: those no person waits on run only while this Mac has spare capacity
+                                 for such work under its profile, and wait at the gateway otherwise; --off: ordinary again
   localmodels efficiency [--hours 1..24]   queue costs and input/output throughput by stage and host, first-content p95
   localmodels optimize [--hours 1..168]   compare interactive and background waits and suggest replica benchmarks
   localmodels optimize --compare REPORT [REPORT ...]   compare loadbench results on matched inputs
@@ -309,7 +312,7 @@ def status():
         if r.get('title'): who += f": {r['title']}"
         if r.get('claim'): who += f" · in {claims.place(r['claim'])}"
         if r.get('session_paused'): who += f" · session paused ({runs.resume_words(r['session_paused'])})"
-        print(f"  {r['project']}: {dash.kind_words(r)} on {', '.join(dash.short(m) for m in r['models']) or '?'} · {state} · {'started' if (r.get('batch') or r.get('job') or {}).get('started') else 'since'} {ago(r['since'])}"
+        print(f"  {r['project']}: {dash.kind_words(r)}{' (opportunistic)' if r.get('opportunistic') else ''} on {', '.join(dash.short(m) for m in r['models']) or '?'} · {state} · {'started' if (r.get('batch') or r.get('job') or {}).get('started') else 'since'} {ago(r['since'])}"
               + (track_words('run', b) if b.get('phases') else (track_words('run', b) if b.get('total') else '') + track_words('phase', r.get('job'))) + (f" · {r['step']}" if r.get('step') and not b.get('total') and not r.get('job') else '') + dash.pause_note(r) + who)
     shown = {(r.get(k) or {}).get('key') for r in users for k in ('paused', 'session_paused')}
     from . import web
@@ -1512,6 +1515,38 @@ def off_cmd(a):
     return 0 if off.get('unloaded') and not rows else 1
 
 
+def opportunistic_cmd(a):
+    """localmodels opportunistic [<project> [<run>] [--off]]: the record the gateway reads (runs.classify), written here, so
+    it works with the gateway down too."""
+    from . import names, runs
+    words = [x for x in a if not x.startswith('--')]
+    shown = lambda r: names.project(r['project']) + (' · ' + (names.label(r['project'], r['run']) or 'one run') if r.get('run') else ' (every request)')
+    if not words:
+        if '--off' in a: print('localmodels opportunistic <project> [<run>] --off'); return 2
+        why = runs.capacity(fresh=True)
+        now = f'deferred now: {why}' if why else 'can run now'
+        recs = runs.opportunistic()
+        if not recs: print(f'nothing is classified as opportunistic (such work {now})'); return 0
+        for r in recs: print(f"opportunistic: {shown(r)} · {now}")
+        return 0
+    if len(words) > 2: print('localmodels opportunistic <project> [<run>] [--off]: a run name with spaces goes in quotes'); return 2
+    project, run = words[0], words[1] if len(words) > 1 else None
+    if '--off' in a:
+        gone = runs.unclassify(project, run)
+        if not gone: print(f"not classified: {project}{' · ' + run if run else ''}"); return 1
+        print('ordinary again: ' + '; '.join(shown(r) for r in gone))
+        still = runs.opportunistic_for(project, run)
+        if still: print(f"still opportunistic: {shown(still)} (localmodels opportunistic {project} --off)"); return 1
+        return 0
+    try: rec, new = runs.classify(project, run)
+    except ValueError as e: print(e); return 2
+    why = runs.capacity(fresh=True)
+    print(('opportunistic: ' if new else 'already opportunistic: ') + shown(rec) + '. Requests no person waits on run while this Mac has '
+          'spare capacity for such work (localmodels profile) and wait at the gateway otherwise; those answering finish. '
+          + (f'Deferred now: {why}' if why else 'It can run now.'))
+    return 0
+
+
 def pause_cmd(verb, a):
     """localmodels pause [<project> [<run>]] [--why reason] | resume <project> [<run>], or either with --session ID: the
     record the gateway reads (runs.py), written here, so it works with the gateway down too."""
@@ -2517,7 +2552,7 @@ FLAGS = {   # verb: (options that take a value, options that stand alone); a ver
     'batch': (('--dir', '--parallel', '--model', '--peers', '--submission-key'), ('--opportunistic',)), 'jobs': ((), ('--results', '--retry-failed')), 'prune': (('--days',), ()), 'check': ((), ('--fresh',)),
     'install': (('--wait',), ('--plugin', '--dry', '--no-claude', '--force')), 'uninstall': ((), ()), 'start': ((), ()), 'stop': ((), ('--now',)),
     'restart': ((), ('--cold', '--now')), 'rollback': ((), ()), 'mcp': ((), ()), 'on': ((), ()), 'off': ((), ('--force', '--peers')),
-    'pause': (('--why', '--run-id', '--session'), ()), 'resume': (('--run-id', '--session'), ()), 'inspect': (('--run-id',), ()), 'claims': ((), ()),
+    'opportunistic': ((), ('--off',)), 'pause': (('--why', '--run-id', '--session'), ()), 'resume': (('--run-id', '--session'), ()), 'inspect': (('--run-id',), ()), 'claims': ((), ()),
     'app': ((), ()), 'ext': ((), ()), 'version': ((), ()),
     'commit': (('--version',), ('--dry', '--offline')), 'push': (('--version', '--remote'), ('--dry',)), 'publish': (('--version', '--remote'), ('--dry',)),
 }
@@ -2639,6 +2674,7 @@ def main(argv):
     if verb == 'ext': return ext_cmd(a)
     if verb == 'on': return on_cmd()
     if verb in ('pause', 'resume', 'inspect'): return pause_cmd(verb, a)
+    if verb == 'opportunistic': return opportunistic_cmd(a)
     if verb == 'claims': return claims_cmd()
     if verb == 'present': return present_cmd(a)
     if verb == 'demo': return demo_cmd(a)
