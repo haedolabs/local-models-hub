@@ -64,6 +64,7 @@ LOG_MAX, RETRY_AFTER, AWAKE_FOR = 20_000_000, 30, 600
 UPSTREAM_WAIT = 3600       # seconds the gateway waits for LM Studio's answer (the watchdog cuts a stalled instance's requests long before)
 CUTS = 4                   # times one request is sent again after the instance answering it stalled
 RESEND_WAIT = 15           # seconds a request that failed as in a crash waits for the keeper to notice before it is sent again
+PEERS_AGAIN = 30           # seconds a request deferred here waits before it asks again a peer that could not take it
 # How each of LM Studio's APIs ends a stream that came out whole: OpenAI's chat and completions with `data: [DONE]`, the
 # others with a last event of their own (Anthropic's messages, OpenAI's responses, LM Studio's own chat). An error event
 # is an ending too: LM Studio said what went wrong, so nothing is cut short.
@@ -644,7 +645,8 @@ class Door(http.server.BaseHTTPRequestHandler):
     _store_response, _owner, _answer_host = False, None, None
     _legacy_peers = False
     _away = False                                        # deferred as opportunistic work on this Mac, and a peer can take it: peers' copies alone
-    _wanted, _skipped = None, ()                         # the model this request asked for and the peers it could not be sent to, for _held
+    _wanted, _skipped, _skipped_at = None, (), 0.0       # the model this request asked for, the peers it could not be sent to and when
+                                                         # the last was added, for _held
     _unsafe, _dispatched, _until = False, False, None
     _sessions = ()                                       # the coding session IDs a session pause matches (runs.session_paused)
 
@@ -1060,6 +1062,8 @@ class Door(http.server.BaseHTTPRequestHandler):
         d = runs.deferred_for(project, run, kind)
         if d and self._wanted:                               # deferred from this Mac's replicas alone: a peer that serves the model
             self._away = True                                # takes it, a full one waited for as a slot here is
+            if not self._candidates(self._wanted, self._skipped) and self._skipped and time.monotonic() - self._skipped_at >= PEERS_AGAIN:
+                self._skipped.clear()                        # a peer that could not take it earlier is asked again
             if not self._candidates(self._wanted, self._skipped): self._away = False
         return None if self._away else d
 
@@ -1084,7 +1088,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 runs.session_saw(self._sessions, project)            # its session may have been paused while it waits
                 p = self._held(project, run, rec.get('run_id'), rec.get('kind'))
                 if p and p.get('deferred') != rec.get('deferred'):   # the reason changed, or a pause took over from a deferral
-                    if bool(p.get('deferred')) != bool(rec.get('deferred')): rec['blocked_at'] = time.time()   # the hold goes on; its blocker is new
+                    rec['blocked_at'] = time.time()                  # the hold goes on; its blocker is new
                     if p.get('deferred'): rec['deferred'] = p['deferred']
                     else: rec.pop('deferred', None)
                     mark_write(mark, rec)
@@ -1259,8 +1263,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                     if client_gone(self.connection):
                         code, note = 499, ('client closed the connection while queued' if tries == 1 else f'client closed the connection while held for a resend (after: {note})'); break
                     if not self._candidates(model, skip):  # the hold ran out, or no copy is loaded and none is on the way
-                        if self._held(project, runname, self._run_id, kind):
-                            tries -= 1
+                        if self._held(project, runname, self._run_id, kind) or self._candidates(model, skip):   # held, or that look changed
+                            tries -= 1                                                                          # where it may go
                             continue
                         if self._batch_pin: raise NoBatchReplica
                         if self._owner: raise NoConversationHost
@@ -1279,10 +1283,10 @@ class Door(http.server.BaseHTTPRequestHandler):
                         with llmshare.slot_any(eligible, wait=min(3600.0, remaining(until)) if until else 3600,
                                                ticket=llmshare._mark_key(rec), publish=publish, need=need, fits=admission.fits, waiting=waiting,
                                                cancelled=lambda: client_gone(self.connection), validate_grant=validate_grant, plan=plan) as (chosen, w):
+                            if self._away and peers.split(chosen)[1] is None: raise Paused    # deferred here after this copy was offered
                             waited += w
                             if until: remaining(until)
                             shifted = self._shifted and peers.split(chosen)[1] is not None
-                            if self._away and peers.split(chosen)[1] is None: raise Paused    # deferred here after this copy was offered
                             if client_gone(self.connection): code, note = 499, 'client closed the connection while queued'; break
                             m = maint.refusing()
                             if m:                                       # maintenance began while it waited for its turn
@@ -1327,7 +1331,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                         if (maint.peers_only() or self._away) and peers.LINK.up(chosen) and busy < peers.BUSY_TRIES:   # the program. Peers only, and it is still
                             busy += 1; note = f'requeued for peer {peer}: {why}'      # up: it was full (no slot or room in time), so back in the
                             continue                                                  # queue for it, after the look its refusal asked for
-                        skip.add(peer); note = f'requeued locally: {why}'             # back in the queue, here or another peer
+                        skip.add(peer); self._skipped_at = time.monotonic(); note = f'requeued locally: {why}'   # back in the queue, here or another peer
                         continue
                     if stalled and not self._sent and code != 499 and cuts < CUTS:   # the instance stalled (watchdog.py) and nothing reached the
                         cuts += 1; note = f'resent: {why}'                           # program: back in the queue at once; the stalled instance is

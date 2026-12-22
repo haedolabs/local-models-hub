@@ -942,6 +942,10 @@ def run(box, transport_only=False):
             marks = lambda: [m for m in llmshare.inflight() if m.get('run') == 'opptest' and m.get('state') == 'paused']
             until(lambda: any(m.get('deferred') for m in marks()), 10)
             time.sleep(1.2)
+            why['now'] = 'A CPU-heavy job is running.'
+            until(lambda: any(m.get('deferred') == why['now'] for m in marks()), 10)
+            m_ = (marks() or [{}])[0]
+            t('a deferral whose reason changes says since when the new one holds', m_.get('deferred') == why['now'] and m_.get('blocked_at', 0) >= m_.get('paused_at', 0) + 1, m_)
             runs.pause('local-models', 'opptest')
             until(lambda: marks() and not any(m.get('deferred') for m in marks()), 10)
             m_ = (marks() or [{}])[0]

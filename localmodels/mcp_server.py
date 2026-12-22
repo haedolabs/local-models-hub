@@ -169,7 +169,7 @@ def _status():
     if opp:
         why = runs.capacity()
         out['opportunistic'] = [names.project(r['project']) + (' · ' + (names.label(r['project'], r['run']) or 'one run') if r.get('run') else ' (every request)')
-                                + (f": deferred now ({why.rstrip('.')}); its requests wait at the gateway and the hub's agents wait it out"
+                                + (f": deferred on this Mac now ({why.rstrip('.')}); its requests go to a peer that serves the model, or wait at the gateway, where the hub's agents wait it out"
                                    if why else ': can run now') for r in opp]
     try:
         if claims.settings()[0]: out['claims'] = f"{len(claims.current())} live (the claims tool lists them)"

@@ -111,8 +111,9 @@
   localmodels index --clear [--dir FOLDER]   remove this folder's vector index
   localmodels profile [balanced|interactive|batch|development|economy]   read or set this Mac's operating profile
   localmodels opportunistic [<project> [<run>] [--off]]   list, or classify a project's (or one run's) requests as
-                                 opportunistic: those no person waits on run only while this Mac has spare capacity
-                                 for such work under its profile, and wait at the gateway otherwise; --off: ordinary again
+                                 opportunistic: those no person waits on run here only while this Mac has spare
+                                 capacity for such work under its profile; otherwise they go to a peer that serves the
+                                 model, or wait at the gateway; --off: ordinary again
   localmodels efficiency [--hours 1..24]   queue costs and input/output throughput by stage and host, first-content p95
   localmodels optimize [--hours 1..168]   compare interactive and background waits and suggest replica benchmarks
   localmodels optimize --compare REPORT [REPORT ...]   compare loadbench results on matched inputs
@@ -1524,7 +1525,7 @@ def opportunistic_cmd(a):
     if not words:
         if '--off' in a: print('localmodels opportunistic <project> [<run>] --off'); return 2
         why = runs.capacity(fresh=True)
-        now = f'deferred now: {why}' if why else 'can run now'
+        now = f'deferred on this Mac now: {why}' if why else 'can run here now'
         recs = runs.opportunistic()
         if not recs: print(f"nothing is classified as opportunistic (such work {'is ' + now if why else now})"); return 0
         for r in recs: print(f"opportunistic: {shown(r)} · {now}")
@@ -1542,9 +1543,9 @@ def opportunistic_cmd(a):
     try: rec, new = runs.classify(project, run)
     except ValueError as e: print(e); return 2
     why = runs.capacity(fresh=True)
-    print(('opportunistic: ' if new else 'already opportunistic: ') + shown(rec) + '. Requests no person waits on run while this Mac has '
-          'spare capacity for such work (localmodels profile) and wait at the gateway otherwise; those answering finish. '
-          + (f'Deferred now: {why}' if why else 'It can run now.'))
+    print(('opportunistic: ' if new else 'already opportunistic: ') + shown(rec) + '. Requests no person waits on run here while this Mac has '
+          'spare capacity for such work (localmodels profile); otherwise they go to a peer that serves the model, or wait at the gateway. '
+          'Those answering finish. ' + (f'Deferred on this Mac now: {why}' if why else 'It can run here now.'))
     return 0
 
 

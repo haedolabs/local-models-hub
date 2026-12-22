@@ -1053,6 +1053,27 @@ def test_two_doors(box):
             plan(A); plan(B)
             code, r, h = ask('d-back', **OPP)
             t('capacity back: this Mac answers it again', code == 200 and [s_[1] for s_ in A.seen] == ['d-back'], (code, A.seen, B.seen))
+            why['now'] = 'Economy defers opportunistic work.'
+            L.poll(force=True); plan(A); plan(B); gate, got = threading.Event(), {}
+            B.gates['y1'] = B.gates['y2'] = gate                # both of the peer's slots taken by work that never passed this Mac's door
+            direct = [threading.Thread(target=lambda tg=tg: link('/v1/chat/completions', method='POST', body=dict(model=F, messages=[], tag=tg))) for tg in ('y1', 'y2')]
+            for th in direct: th.start()
+            full = reached((B,), 'y1') and reached((B,), 'y2')
+            try:
+                with _patch.object(peers, 'BUSY_TRIES', 0), _patch.object(gateway, 'PEERS_AGAIN', 1.0):
+                    asker = threading.Thread(target=lambda: got.__setitem__('d-full', ask('d-full', timeout=60, **OPP))); asker.start()
+                    end, held = time.time() + 20, []
+                    while time.time() < end and not held:
+                        time.sleep(0.2); held = [m for m in llmshare.inflight() if m.get('state') == 'paused' and m.get('deferred')]
+                    gate.set()
+                    for th in direct: th.join(20)
+                    for _ in range(30):                          # the poller's looks, until one finds the peer's slots free again
+                        L.poll(force=True); asker.join(1)
+                        if not asker.is_alive(): break
+            finally: B.gates.pop('y1', None); B.gates.pop('y2', None); gate.set()
+            t('a peer that refused the deferred request for want of a slot is asked again once it has room: held meanwhile, never answered here',
+              full and held and got.get('d-full', (0,))[0] == 200 and [s_[1] for s_ in B.seen].count('d-full') == 1 and not A.seen,
+              (full, bool(held), got.get('d-full', (0,))[0], A.seen, B.seen))
             runs.unclassify('proj', 'opp')
 
         print('two doors: this Mac switched off to peers only')
