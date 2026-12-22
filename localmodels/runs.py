@@ -307,7 +307,7 @@ def opportunistic_for(project, run=None):
 
 def _opportunistic_write(recs):
     os.makedirs(os.path.dirname(OPPORTUNISTIC), exist_ok=True)
-    llmshare._write(OPPORTUNISTIC, dict(v=1, opportunistic=recs)); _opportunistic_cache['mtime'] = None
+    llmshare._write(OPPORTUNISTIC, dict(v=1, opportunistic=recs)); _opportunistic_cache.update(mtime=None, recs=list(recs))
 
 
 def classify(project, run=None, now=None):
@@ -340,18 +340,18 @@ def unclassify(project, run=None):
 def capacity(fresh=False):
     """'' while opportunistic work can run on this Mac (hardware.background), else the reason it waits. One reading serves
     every held request for CAPACITY_LOOK seconds, or until the operating profile changes. A reading that fails holds nothing."""
-    now = time.monotonic()
+    now, seen = time.monotonic(), dict(_capacity)
     try:
         from . import hardware
-        name = hardware.profile()
-        if fresh or name != _capacity['profile'] or _capacity['at'] is None or now - _capacity['at'] >= CAPACITY_LOOK:
-            v = hardware.view()
-            _capacity.update(at=now, profile=name, why='' if v['background'] else v['reason'])
+        if not (fresh or hardware.profile() != seen['profile'] or seen['at'] is None or now - seen['at'] >= CAPACITY_LOOK): return seen['why']
+        v = hardware.view()
+        why, name = ('' if v['background'] else v['reason']), v.get('profile')     # kept under the profile the reading was made with
     except Exception as e:
         from . import errors
         errors.record('runs: capacity for opportunistic work', e)
-        _capacity.update(at=now, profile=None, why='')
-    return _capacity['why']
+        why, name = '', None
+    _capacity.update(at=now, profile=name, why=why)
+    return why
 
 
 def deferred_for(project, run=None, kind=None):

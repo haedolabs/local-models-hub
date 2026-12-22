@@ -1019,6 +1019,42 @@ def test_two_doors(box):
         t('localmodels peer off with no name: usage, exit 2', peer_cli('off')[0] == 2)
         L.poll(force=True)
 
+        print('two doors: opportunistic work deferred on this Mac keeps running on the peer')
+        from localmodels import runs
+        from unittest.mock import patch as _patch
+        why = {'now': 'Economy defers opportunistic work.'}
+        OPP = dict(kind='batch', headers={'X-Run': 'opp', 'X-Run-Total': '9', 'X-Run-Done': '1'})
+        with _patch.object(runs, 'capacity', lambda fresh=False: why['now']):
+            runs.classify('proj', 'opp')
+            L.poll(force=True); plan(A); plan(B)
+            out = together(('d1', OPP), ('d2', OPP), ('d3', OPP))
+            t("deferred here: every request of the classified run is answered by the peer (the third waits for one of its 2 slots), this Mac's LM Studio sees none",
+              all(v_[0] == 200 for v_ in out.values()) and not A.seen and sorted(s_[1] for s_ in B.seen) == ['d1', 'd2', 'd3'],
+              ({k: v_[0] for k, v_ in out.items()}, A.seen, B.seen))
+            plan(A); plan(B)
+            code, r, h = ask('d-person', kind='ask', headers=OPP['headers'])
+            t("a person's request of that run is answered here", code == 200 and [s_[1] for s_ in A.seen] == ['d-person'] and not B.seen, (code, A.seen, B.seen))
+            front('/hub/link/off', dict(peer='peer', force=True))
+            plan(A); plan(B)
+            got = {}
+            th = threading.Thread(target=lambda: got.update(code=ask('d-held', timeout=60, **OPP)[0])); th.start()
+            end, held = time.time() + 10, []
+            while time.time() < end and not held:
+                time.sleep(0.2); held = [m for m in llmshare.inflight() if m.get('state') == 'paused' and m.get('deferred')]
+            t('no peer can take it: it waits here as deferred, sent nowhere', held and th.is_alive() and not A.seen and not B.seen, (held, A.seen, B.seen))
+            front('/hub/link/on', dict(peer='peer'))
+            for _ in range(50):
+                if not os.path.exists(off_file): break
+                time.sleep(0.1)
+            L.poll(force=True)
+            th.join(30)
+            t('the peer back: the held request goes to it', got.get('code') == 200 and [s_[1] for s_ in B.seen] == ['d-held'] and not A.seen, (got, A.seen, B.seen))
+            why['now'] = ''
+            plan(A); plan(B)
+            code, r, h = ask('d-back', **OPP)
+            t('capacity back: this Mac answers it again', code == 200 and [s_[1] for s_ in A.seen] == ['d-back'], (code, A.seen, B.seen))
+            runs.unclassify('proj', 'opp')
+
         print('two doors: this Mac switched off to peers only')
         from localmodels import maint
         maint.OFF, maint.SWITCHING = os.path.join(front_dir, 'off.json'), os.path.join(front_dir, 'switching.json')

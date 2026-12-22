@@ -1530,7 +1530,7 @@ def opportunistic_cmd(a):
         for r in recs: print(f"opportunistic: {shown(r)} · {now}")
         return 0
     if len(words) > 2: print('localmodels opportunistic <project> [<run>] [--off]: a run name with spaces goes in quotes'); return 2
-    project, run = words[0], words[1] if len(words) > 1 else None
+    project, run = llmshare.clean(words[0], 80), (llmshare.clean(words[1], 80) or None) if len(words) > 1 else None   # as the record stores them
     if '--off' in a:
         try: gone = runs.unclassify(project, run)
         except ValueError as e: print(e); return 2

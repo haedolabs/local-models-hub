@@ -163,11 +163,40 @@ def classification():
         t('a profile change is read by the next request, not when the cached reading expires', runs.deferred_for('research', 'survey', 'batch'))
         hardware.set_profile('batch')
         t('...in both directions', not runs.deferred_for('research', 'survey', 'batch'))
+    hardware.set_profile('balanced')
+    seen = iter(['economy', 'batch', 'economy', 'economy'])
+    with patch.object(routing, 'here', return_value=dict(busy=.2)), patch.object(admission, 'free_gib', return_value=64), \
+            patch.object(llmshare, 'waiting', return_value=dict(people=0, others=0)), patch.object(hardware, 'profile', side_effect=lambda: next(seen)):
+        runs.capacity(fresh=True)
+        t('a reading is kept under the profile it was made with, so one made across a switch is not reused',
+          runs.capacity() == 'Economy defers opportunistic work.')
+
+    class Overwritten(dict):
+        def update(self, *a, **k):
+            super().update(*a, **k); super().update(why='written by another request')
+    kept, runs._capacity = runs._capacity, Overwritten(runs._capacity)
+    try:
+        hardware.set_profile('economy')
+        t('a request gets its own reading, not one written beside it', runs.capacity(fresh=True) == 'Economy defers opportunistic work.')
+    finally: runs._capacity = kept
+    hardware.set_profile('batch'); runs.capacity(fresh=True)
+    runs.classify('late'); runs.opportunistic(); runs.unclassify('late')
+    os.chmod(path, 0); os.utime(path, (2, 2))
+    try: t('a removal that was written stays removed when the next read fails', 'late' not in [r['project'] for r in runs.opportunistic()])
+    finally: os.chmod(path, 0o600); os.utime(path)
+    long_name = 'p' * 80
+    runs.classify(long_name); runs.classify(long_name, 'survey')
+    import contextlib, io
+    from localmodels import cli, dash
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): code = cli.opportunistic_cmd([long_name + 'x', 'survey', '--off'])
+    t('--off looks for what still covers a run under the name as it is stored', code == 1 and 'still opportunistic' in out.getvalue())
+    runs.unclassify(long_name)
+    b = dash.request_blocker(dict(state='paused', paused_at=100, blocked_at=160, blocker=dict(reason='deferred: Economy defers opportunistic work', since=100, automatic=True)))
+    t('a pause that takes over from a deferral starts when it took over', b['since'] == 160 and b['automatic'] is False and b['reason'].startswith('paused'))
     gone = runs.unclassify('research', 'survey')
     t('a run made ordinary again leaves its project classified',
       len(gone) == 1 and [r.get('run') for r in runs.opportunistic()] == [None])
-    import contextlib, io
-    from localmodels import cli
     out = io.StringIO()
     with contextlib.redirect_stdout(out): code = cli.opportunistic_cmd(['research', 'survey', '--off'])
     t('--off for a run its project still covers says so, not that it is unclassified',

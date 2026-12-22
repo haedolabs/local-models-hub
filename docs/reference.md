@@ -46,7 +46,7 @@ Close-ups from an hour-long demo with 18 slots, 16 on this Mac and 2 on a peer.
 
 ### Scheduling and measurement
 
-Operating profiles set a per-replica limit on simultaneous background requests. The default `balanced` keeps the existing slot count. Use [the profile table](../GUIDE.md#hardware-and-scheduling) to choose a limit. The sampler checks the power source at most once every 30 seconds. A reading older than 90 seconds is unknown. A batch submitted with `opportunistic:true` checks current capacity before dispatch and can yield its runner with work pending. `localmodels opportunistic <project> [<run>]` classifies a program's own requests the same way: the gateway holds those no person waits on outside the admission queue while opportunistic work is deferred.
+Operating profiles set a per-replica limit on simultaneous background requests. The default `balanced` keeps the existing slot count. Use [the profile table](../GUIDE.md#hardware-and-scheduling) to choose a limit. The sampler checks the power source at most once every 30 seconds. A reading older than 90 seconds is unknown. A batch submitted with `opportunistic:true` checks current capacity before dispatch and can yield its runner with work pending. `localmodels opportunistic <project> [<run>]` classifies a program's own requests the same way: while opportunistic work is deferred, those no person waits on go to a peer that serves the model, and wait at the gateway outside the admission queue when none does. The profile's background slot limit applies to this Mac's replicas only.
 
 The top-level setting `"performance_routing": true` in `models.json` opts into three scheduling changes. It defaults to false.
 

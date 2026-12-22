@@ -317,7 +317,7 @@ def request_blocker(mark, now=None):
     else: reason = state.removeprefix('held: ') or 'waiting for admission'
     previous = mark.get('blocker')
     if previous and previous['reason'] == reason: return previous
-    return dict(reason=reason, since=mark.get('paused_at') or now or mark.get('since'), automatic=state != 'paused' or bool(mark.get('deferred')))
+    return dict(reason=reason, since=mark.get('blocked_at') or mark.get('paused_at') or now or mark.get('since'), automatic=state != 'paused' or bool(mark.get('deferred')))
 
 
 def client_state(row):

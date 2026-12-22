@@ -1332,7 +1332,7 @@ function runBlock(u, batches) {             // a run: who sent it | how far it i
       u.opportunistic ? el('span', {title: OPPORTUNISTIC_TIP}, ' · opportunistic') : '', b.run_id ? inspectRun(b.run_id) : ''),
     el('div', {class: 'rsub', title: `sent by ${program}` + (client ? `\nsession: ${client}${u.title ? ' · ' + u.title : ''}` : '')},
       el('span', {class: 'k'}, 'sent by'), u.app || 'a program', u.title ? ` · ${u.title}` : client ? ` · ${client}` : ''));
-  const ran = `started ${dayClock(b.started)} · running ${span(elapsed)}` + (total ? ` · ~${span(total)} in all` : ''), waits = blockerWords(u), phases = phaseWords(b);
+  const ran = `started ${dayClock(b.started)} · running ${span(elapsed)}` + (total ? ` · ~${span(total)} in all` : ''), waits = blockerWords(u, true), phases = phaseWords(b);
   const foot = el('div', {class: 'rfoot'}, waits ? el('span', {class: 'waits'}, waits) : '', phases || ran);
   foot.title = [waits, phases ? [...phases.children].map(x => x.textContent.replace(/^(now|next|later|done)/, '$1: ')).join('\n') : '', ran].filter(Boolean).join('\n');
   const prog = el('div', {class: 'rprog', title: [b.name, b.basis ? `estimate: ${BASIS[b.basis] || b.basis}, at the throughput the run gets` : ''].filter(Boolean).join(' · ')},
@@ -1414,7 +1414,7 @@ function heavyLines(q) {           // the heavy-run queue (heavy.queue): the run
     const est = q.expect ? (q.left >= 0 ? ` · ~${span(q.expect)} expected, ~${span(q.left)} left` : ` · ${span(-q.left)} over its ~${span(q.expect)}`) : ' · no earlier run on this Mac';
     lines.push(el('div', {class: 'oth', title: `holds the heavy-run turn (localmodels heavy: CPU-heavy jobs of every project, one at a time): process ${q.pid}, started ${dayClock(q.since || now - q.seconds)}` + (q.expect ? `; estimate: the median of its last good runs on this Mac` : '')},
       el('span', {class: 'ptag'}, 'heavy run'), ...who(q), ` · running ${span(q.seconds)}`, est,
-      q.warning ? el('span', {class: 'badge warn', title: q.warning}, 'batch profile: not deferred') : ''));
+      q.warning ? el('span', {class: 'badge warn', title: q.warning}, 'batch profile: no deferral for heavy runs') : ''));
   } else if (q.pid == null) lines.push(el('div', {class: 'oth'}, el('span', {class: 'ptag q'}, 'heavy runs'), 'the turn is free; the first waiter takes it now'));
   q.waiting.forEach((w, i) => {
     if (unlisted(w.project)) return;
@@ -1466,8 +1466,9 @@ function renderRuns() {            // the runs: a block each, then submitted bat
   steady($('runs-card'), 'runs', fitRuns($('runs-card'), box));
 }
 
-function blockerWords(u) {
-  return [...new Set((u.blockers || []).map(b => b.reason))].filter(w => !(u.paused && w.startsWith('paused'))).join(' · ');   // a pause has its own words
+function blockerWords(u, tagged) {   // tagged: beside a deferred tag that already gives the reason
+  return [...new Set((u.blockers || []).map(b => b.reason))].filter(w => !(u.paused && w.startsWith('paused'))   // a pause has its own words
+    && !(tagged && u.deferred && w.startsWith('deferred'))).join(' · ');
 }
 const OPPORTUNISTIC_TIP = 'Classified as opportunistic (localmodels opportunistic): its requests that no person waits on run only while this Mac has spare capacity under its operating profile, and wait at the gateway otherwise';
 function deferralWords(u) {         // why its requests wait for capacity, from the gateway's own reason
@@ -1508,14 +1509,14 @@ function clientRow(u) {            // a program using the models with no run: wh
   const claim = u.claim && !unlisted(u.claim.project) ? u.claim : null;
   const held = claim ? `${u.claim_match === 'session' ? 'its session works in' : 'in'} ${claimPlace(claim)}` : '';
   const counts = [[u.answering, 'active'], [u.waiting, 'queued'], [u.held - (u.deferred || 0), 'paused'], [u.deferred, 'deferred'], [u.blocked, 'blocked'], [u.direct, 'direct']].filter(([n]) => n);
-  const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`);
+  const [doing, ...also] = counts.map(([n, state]) => `${n} ${state}`), deferredTag = u.deferred && !u.answering && !u.waiting && !u.paused && !u.session_paused;
   return el('tr', {title: [program, u.title, u.step, !active && !u.direct ? 'listed until its lease ends, 2 min after its last request' : '', claim ? claimTip(claim) : ''].filter(Boolean).join(' · ')},
     el('td', {}, u.app || 'a program'),
     el('td', {title: u.project}, el('span', {class: 'dot', style: `background:${color(u.project)}`}), u.project),
     el('td', {}, kindWords(u.kind), u.opportunistic ? el('span', {title: OPPORTUNISTIC_TIP}, ' · opportunistic') : '', ...(u.paused || active ? [' ', pauseButton(u.pause_key, u.paused, u.pause_scope)] : []),
-      el('div', {class: 'muted'}, [from, held, ...also, blockerWords(u), u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
+      el('div', {class: 'muted'}, [from, held, ...(deferredTag ? counts.map(([n, state]) => `${n} ${state}`) : also), blockerWords(u), u.step ? `step: ${u.step}` : ''].filter(Boolean).join(' · ') || ' ')),
     el('td', {}, u.paused ? el('span', {class: 'ptag'}, 'paused') : u.session_paused ? el('span', {class: 'ptag', title: 'its session is paused: resume it on the session\'s row'}, 'paused')
-      : u.deferred && !u.answering && !u.waiting ? el('span', {class: 'ptag', title: deferralWords(u)}, 'deferred')
+      : deferredTag ? el('span', {class: 'ptag', title: deferralWords(u)}, 'deferred')
       : active ? el('span', {class: 'badge live'}, doing)
       : u.direct ? el('span', {class: 'badge warn', title: 'connected straight to LM Studio: it bypasses the gateway'}, doing) : el('span', {class: 'muted'}, 'idle')));
 }

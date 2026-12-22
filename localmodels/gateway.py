@@ -643,6 +643,8 @@ class Door(http.server.BaseHTTPRequestHandler):
     _operator = False
     _store_response, _owner, _answer_host = False, None, None
     _legacy_peers = False
+    _away = False                                        # deferred as opportunistic work on this Mac, and a peer can take it: peers' copies alone
+    _wanted, _skipped = None, ()                         # the model this request asked for and the peers it could not be sent to, for _held
     _unsafe, _dispatched, _until = False, False, None
     _sessions = ()                                       # the coding session IDs a session pause matches (runs.session_paused)
 
@@ -986,9 +988,10 @@ class Door(http.server.BaseHTTPRequestHandler):
         copy, affinity.py) first. A request that names one copy goes to that copy, or to its siblings when that copy is
         down, draining or stalled. [] when nothing can answer: the door then holds, or answers 503, never forwards the
         bare id. A request that came over the link is answered here only (no chains of Macs). Switched off to peers only:
-        the peers' copies alone, a full one included (waited for as a slot here is). self._shifted: whether the CPU shift
+        the peers' copies alone, a full one included (waited for as a slot here is); the same for one request deferred here
+        as opportunistic work (self._away). self._shifted: whether the CPU shift
         put peers first in the last order built."""
-        if maint.peers_only(): out = []
+        if maint.peers_only() or self._away: out = []
         else:
             away = crashes.down_copies(model) | recycle.draining() | crashes.stalled_copies(model)
             out = [c for c in llmshare.copies(model) if c not in away]
@@ -1007,7 +1010,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         self._legacy_peers = False
         if self._owner and self._owner != ownership.host(): out = []
         if not self._unsafe and not self._link and (llmshare.family(model) == model or not out):
-            there = peers.LINK.replicas(model, skip, full=maint.peers_only() or bool(self._owner))
+            there = peers.LINK.replicas(model, skip, full=maint.peers_only() or self._away or bool(self._owner))
             if self._store_response or self._owner:
                 hosts = {c: peers.LINK.conversation_host(c) for c in there}
                 self._legacy_peers = any(not host for host in hosts.values())
@@ -1047,10 +1050,18 @@ class Door(http.server.BaseHTTPRequestHandler):
         return self._send(200, dict(ok=True, paused=names.pause(rec), new=new, words=names.pause_words(rec)))
 
     def _held(self, project, run, run_id, kind):
-        """The pause that holds this request, else its deferral as opportunistic work (runs.held_for). A durable batch's
-        runner defers its own job before it dispatches (batches.background_hold), so a pinned request waits for a pause alone."""
-        if self._batch_pin: return runs.paused_for(project, run, run_id, self._sessions)
-        return runs.held_for(project, run, run_id, self._sessions, kind)
+        """The pause that holds this request, else its deferral as opportunistic work (runs.deferred_for), unless a peer can
+        take the deferred request: then nothing holds it and self._away keeps it off this Mac's copies. A durable batch's
+        runner defers its own job before it dispatches (batches.background_hold), and a request that came over the link is
+        the front's to defer, so both wait for a pause alone."""
+        self._away = False
+        p = runs.paused_for(project, run, run_id, self._sessions)
+        if p or self._batch_pin or self._link: return p
+        d = runs.deferred_for(project, run, kind)
+        if d and self._wanted:                               # deferred from this Mac's replicas alone: a peer that serves the model
+            self._away = True                                # takes it, a full one waited for as a slot here is
+            if not self._candidates(self._wanted, self._skipped): self._away = False
+        return None if self._away else d
 
     def _pause_hold(self, project, run, rec, mark, until=None):
         """Wait while this request's run (or its project) is paused (runs.pause) or deferred as opportunistic work
@@ -1073,12 +1084,13 @@ class Door(http.server.BaseHTTPRequestHandler):
                 runs.session_saw(self._sessions, project)            # its session may have been paused while it waits
                 p = self._held(project, run, rec.get('run_id'), rec.get('kind'))
                 if p and p.get('deferred') != rec.get('deferred'):   # the reason changed, or a pause took over from a deferral
+                    if bool(p.get('deferred')) != bool(rec.get('deferred')): rec['blocked_at'] = time.time()   # the hold goes on; its blocker is new
                     if p.get('deferred'): rec['deferred'] = p['deferred']
                     else: rec.pop('deferred', None)
                     mark_write(mark, rec)
         finally: runs.session_saw(self._sessions, project)
         resumed = time.time()
-        rec.pop('paused_at', None); rec.pop('deferred', None)
+        rec.pop('paused_at', None); rec.pop('deferred', None); rec.pop('blocked_at', None)
         rec.update(state='queued', t0=resumed, paused=rec.get('paused', 0) + resumed - h0)
         mark_write(mark, rec)
         return resumed - h0
@@ -1236,6 +1248,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                 note = 'unloaded after crashes'
             else:
                 attempt, skip, cuts, busy = 1, set(), 0, 0     # skip: the peers this request could not be sent to; cuts: resent after a stall;
+                self._wanted, self._skipped = model, skip
                                                                # busy: refusals by a peer still up, switched off to peers only
                 while True:
                     if self._owner and not self._candidates(model, skip): raise NoConversationHost
@@ -1269,6 +1282,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                             waited += w
                             if until: remaining(until)
                             shifted = self._shifted and peers.split(chosen)[1] is not None
+                            if self._away and peers.split(chosen)[1] is None: raise Paused    # deferred here after this copy was offered
                             if client_gone(self.connection): code, note = 499, 'client closed the connection while queued'; break
                             m = maint.refusing()
                             if m:                                       # maintenance began while it waited for its turn
@@ -1310,7 +1324,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                         if code == 200: affinity.remember(akey, chosen)
                         note = getattr(self, '_note', None) or note; break
                     if peer and not self._sent and code != 499 and len(skip) < 16:   # the peer could not take it, and nothing reached
-                        if maint.peers_only() and peers.LINK.up(chosen) and busy < peers.BUSY_TRIES:   # the program. Peers only, and it is still
+                        if (maint.peers_only() or self._away) and peers.LINK.up(chosen) and busy < peers.BUSY_TRIES:   # the program. Peers only, and it is still
                             busy += 1; note = f'requeued for peer {peer}: {why}'      # up: it was full (no slot or room in time), so back in the
                             continue                                                  # queue for it, after the look its refusal asked for
                         skip.add(peer); note = f'requeued locally: {why}'             # back in the queue, here or another peer
@@ -1330,6 +1344,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                 if note and not self._sent and code != 499:
                     code, _ = self._send(503, dict(error=f'no response from the model ({note}); the instance manager is reloading it; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER)
         except runs.InactiveRun as e:
+            if mark and rec.get('paused_at'): paused += time.time() - rec['paused_at']    # ended while held: the hold never returned its time
+            waited = max(0.0, time.time() - t0 - held - paused)
             note = str(e)
             code, _ = self._inactive_run(e)
         except NoConversationHost:

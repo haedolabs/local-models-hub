@@ -87,6 +87,12 @@ class Routing(unittest.TestCase):
             draining.return_value = {B}
             self.assertEqual(door._candidates(A, kind='chat', plan=p, prefer=B), [A])
 
+    def test_profile_slot_limit_applies_to_this_host_only(self):
+        with patch.object(R, '_parallel', return_value=4):
+            p = plan(profile='economy', enabled=False)
+            self.assertEqual(p.available([A, P], [(A, False), (P, False)]), [P])
+            self.assertEqual(plan(profile='development', enabled=False).available([A, P], [(A, False)] * 2 + [(P, False)] * 3), [P])
+
     def test_malformed_or_missing_parallel_does_not_relax_profile(self):
         with patch.object(L, 'listed', return_value=[None, {}, dict(id=A, parallel='4')]):
             self.assertEqual(plan(profile='development').available([A, B], [(A, False)]), [B])

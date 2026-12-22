@@ -257,7 +257,7 @@ class Plan:
             adaptive = self.enabled and peers.split(copy)[1] in interactive
             if not adaptive and self.profile in ('balanced', 'batch'): return True
             parallel = _parallel(copy)
-            limit = hardware.background_slots(parallel, self.profile)
+            limit = hardware.background_slots(parallel, self.profile) if peers.split(copy)[1] is None else parallel   # the profile is this Mac's
             if adaptive: limit = min(limit, max(1, parallel // 2))
             return background[copy] < limit
 

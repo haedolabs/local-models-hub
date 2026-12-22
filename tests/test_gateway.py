@@ -937,6 +937,34 @@ def run(box, transport_only=False):
             t('...and is answered once capacity returns', got.get('code') == 200, got.get('code'))
             plan()
             why['now'] = 'Economy defers opportunistic work.'
+            got = {}
+            th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='deferred-then-paused', kind='batch', headers=OPP, timeout=60)))); th.start()
+            marks = lambda: [m for m in llmshare.inflight() if m.get('run') == 'opptest' and m.get('state') == 'paused']
+            until(lambda: any(m.get('deferred') for m in marks()), 10)
+            time.sleep(1.2)
+            runs.pause('local-models', 'opptest')
+            until(lambda: marks() and not any(m.get('deferred') for m in marks()), 10)
+            m_ = (marks() or [{}])[0]
+            t('a pause takes over from a deferral: the mark says paused from when it took over, and keeps when the hold began',
+              m_ and not m_.get('deferred') and m_.get('blocked_at', 0) >= m_.get('paused_at', 0) + 1, m_)
+            runs.resume('local-models', 'opptest')
+            until(lambda: any(m.get('deferred') for m in marks()), 10)
+            why['now'] = ''
+            th.join(20)
+            t('...and after the resume and with capacity it is answered', got.get('code') == 200, got.get('code'))
+            why['now'] = 'Economy defers opportunistic work.'
+            ident = runs_post({'project': 'local-models', 'run': 'oppgen'})[1]['plan']['run_id']
+            runs.classify('local-models', 'oppgen')
+            got = {}
+            th = threading.Thread(target=lambda: got.update(zip(('code', 'r', 'h'), ask(tag='ended-while-held', kind='batch', headers={'X-Run-ID': ident}, timeout=60)))); th.start()
+            until(lambda: any(m.get('run') == 'oppgen' and m.get('state') == 'paused' for m in llmshare.inflight()), 10)
+            time.sleep(2.2)
+            runs_post(dict(run_id=ident, project='local-models', run='oppgen', end=True))
+            th.join(20)
+            row_ = rows_logged()[0]
+            t('a run ended while its request was held: refused, and its row keeps how long it was held',
+              got.get('code') in (400, 409) and row_.get('paused', 0) >= 2 and 'ended-while-held' not in [s_[1] for s_ in Fake.seen], (got.get('code'), row_))
+            runs.unclassify('local-models', 'oppgen')
             runs.unclassify('local-models', 'opptest')
             code, r, h = ask(tag='ordinary-again', kind='batch', headers=OPP)
             t('made ordinary again: answered whatever the capacity', code == 200 and not runs.opportunistic(), code)
