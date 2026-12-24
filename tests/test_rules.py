@@ -844,6 +844,14 @@ def test_recycle_admission():
          patch.object(models, '_listed', return_value={B, C2}), patch.object(models, 'unload_exactly') as unload, \
          patch.object(models, 'load', return_value=(True, '')), patch.object(models, 'ensure_server'):
         unload.return_value = (True, '', [B])
+        def overlap(model):
+            with patch.object(llmshare, 'parallel_of', return_value=4):
+                with llmshare.slot_any([model, C2], wait=0) as (other, _):
+                    t('a concurrent direct grant still takes a free slot on the first replica', other == model)
+            return 4
+        with patch.object(llmshare, 'parallel_of', side_effect=overlap):
+            granted = llmshare._take_slot(B)
+            if granted: llmshare._release(granted)
         before = llmshare.busy_slots()
         with llmshare.slot(B, wait=.1):
             with crashes._state() as st: st['recycle']['job'] = job

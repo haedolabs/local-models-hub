@@ -927,10 +927,11 @@ def slot_load(model, since=None):
 
 
 @contextlib.contextmanager
-def _take_lock(m):
-    """Serialize a replica's slot grants with its final drain check and reload. Other replicas stay available."""
+def _take_lock(m, *, shared=False):
+    """Grants share the lock. A recycle needs exclusive access for the final drain check and reload."""
     with open(os.path.join(_slot_dir(m), 'take.lock'), 'a+') as h:
-        try: fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        try: fcntl.flock(h, mode | fcntl.LOCK_NB)
         except BlockingIOError:
             yield False
             return
@@ -954,7 +955,7 @@ def _take_slot(m, need=0, fits=None):
     """One free slot of a local copy, or None; need: the context written into it (slot_load)."""
     from . import recycle
     d = _slot_dir(m)
-    with _take_lock(m) as granted, family_access([m]) as available:
+    with _take_lock(m, shared=True) as granted, family_access([m]) as available:
         if not granted or not available or m in recycle.draining(fresh=True): return None
         if fits and not fits(m, slot_load(m), need): return None
         for i in range(parallel_of(m)):
