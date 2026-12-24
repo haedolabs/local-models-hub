@@ -440,9 +440,15 @@ def strict_format(schema):
     return {'type': 'json_schema', 'json_schema': {'name': 'result', 'strict': True, 'schema': schema}}
 
 
+def _complete(message, *, allow_omitted=False):
+    """Older completions may omit finish_reason. An explicit null is an unfinished turn."""
+    return (message.get('_finish', 'stop' if allow_omitted else None) == 'stop'
+            and not message.get('tool_calls') and not message.get('refusal'))
+
+
 def visible_json(message, missing, prose=False):
     """The single-pass contract excludes reasoning, refusals, and incomplete or intermediate tool turns."""
-    if message.get('tool_calls') or message.get('refusal') or message.get('_finish') != 'stop': return missing
+    if not _complete(message): return missing
     return reply_json({'content': message.get('content')}, 'stop', missing=missing, prose=prose)
 
 
@@ -584,7 +590,8 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
         c = (r.get('choices') or [{}])[0]
         if not isinstance(c, dict) or not isinstance(c.get('message'), dict): return {}
         m = dict(c['message'])
-        m['_finish'] = c.get('finish_reason')
+        if 'finish_reason' in c: m['_finish'] = c['finish_reason']
+        else: m.pop('_finish', None)
         return m
 
     def turn(body, stage='answer'):
@@ -631,9 +638,11 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
             body = dict(messages=msgs, max_tokens=start)
             if tools: body['tools'] = tools
             m = turn(body)
-            if m.get('_finish') == 'length' and not m.get('tool_calls') and start == n_out and not usage.get('cut'):   # cut off: once more, with room,
+            if m.get('_finish') == 'length' and start == n_out and not usage.get('cut'):
                 roomier(turn_kind, n_out); usage['cut'] = 1; body['max_tokens'] = 2 * n_out; m = turn(body, 'repair')
-            if m.get('_finish') == 'length' and not m.get('tool_calls'): out['cut'] = True
+            if m.get('_finish') == 'length':
+                final = answer(m)
+                break
             tcs = m.get('tool_calls') or []
             if direct and not tools and tcs: break          # unsolicited tool calls cannot be structured answers
             if direct and not isinstance(m.get('content'), str): m['content'] = ''
@@ -676,6 +685,12 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                 roomier(turn_kind, n_out); usage['cut'] = 1; m = turn(dict(messages=msgs, max_tokens=2 * n_out), 'repair')
             final = answer(m)
             msgs.append({'role': 'assistant', 'content': final})
+        if not direct and not _complete(m, allow_omitted=True):
+            if final: out['partial_answer'] = final
+            if m.get('_finish') == 'length':
+                out['cut'] = True
+                raise ValueError('answer reached its output token limit')
+            raise ValueError('model returned no complete final answer')
         missing = object()                                 # JSON null is a result; a parse failure is not
         result = missing
         retry_empty = False
@@ -728,8 +743,9 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
                     last_err = (e.code, err_text(e)); modes.pop(0); continue
                 root_type = schema.get('type') if isinstance(schema, dict) else None
                 plain = 'response_format' not in body
-                obj = (visible_json(m, missing, prose=plain) if job.get('single_pass') else
-                       reply_json(m, m.get('_finish'), root_type, missing, prose=plain))
+                if job.get('single_pass'): obj = visible_json(m, missing, prose=plain)
+                elif _complete(m, allow_omitted=True): obj = reply_json(m, m.get('_finish'), root_type, missing, prose=plain)
+                else: obj = missing
                 if obj is missing and m.get('_finish') == 'length' and not grown:             # cut off: once more with room,
                     roomier(answer_kind, n_out)                                               # and the next of its kind starts there
                     grown, tokens = True, 2 * n_out; usage['cut'] = usage.get('cut', 0) + 1; continue
@@ -752,7 +768,13 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
             if result is not missing:
                 if unchecked(schema) is None: usage['verified'] = 1
                 if direct: final = json.dumps(result, ensure_ascii=False)
-        out.update(ok=bool(final) if job.get('schema') is None else result is not missing, answer=final, result=None if result is missing else result)
+        if schema is not None and result is missing:
+            final = ''
+            if m.get('_finish') == 'length':
+                out['cut'] = True
+                partial = answer(m)
+                if partial: out['partial_answer'] = partial
+        out.update(ok=bool(final) if schema is None else result is not missing, answer=final, result=None if result is missing else result)
     except Deferred: raise
     except urllib.error.HTTPError as e:
         body = err_text(e)
@@ -772,7 +794,7 @@ def run_job(job, model, defs, call, project, log_dir=None, logs=None, extra=None
     try:
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, (lab if log_dir else f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{lab}") + '.json')
-        json.dump(dict(out, job=job), open(path, 'w'), indent=1, default=str)
+        with open(path, 'w') as f: json.dump(dict(out, job=job), f, indent=1, default=str)
         out['log'] = path
     except OSError as e: out['log'] = None; out.setdefault('error', f'could not write the log: {e}')
     if mark and os.path.exists(mark):

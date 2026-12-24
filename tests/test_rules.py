@@ -834,6 +834,49 @@ def test_recycle_resumed(box):
         L.api_models, L.loaded, L.read_ok, models.load, models.unload, models.ensure_server, L.settings = real
 
 
+def test_recycle_admission():
+    from localmodels import models
+    reset(time.time() - 600)
+    rows = [row(B), row(C2)]
+    job = dict(copy=B, family=B, why='threshold', state='draining', since=time.time(), counts={})
+    families = {B: dict(key=B, copies=2, context=65536, parallel=4)}
+    with patch.object(llmshare, 'loaded', _sandbox.listing(rows)), patch.object(llmshare, 'read_ok', return_value=True), \
+         patch.object(models, '_listed', return_value={B, C2}), patch.object(models, 'unload_exactly') as unload, \
+         patch.object(models, 'load', return_value=(True, '')), patch.object(models, 'ensure_server'):
+        unload.return_value = (True, '', [B])
+        before = llmshare.busy_slots()
+        with llmshare.slot(B, wait=.1):
+            with crashes._state() as st: st['recycle']['job'] = job
+            if recycle.ready(rows, before)[1]: models._recycle(job, families)
+            t('an admission after the first slot check keeps a threshold recycle draining',
+              not unload.called and (recycle.job() or {}).get('state') == 'draining')
+        with patch.object(recycle, 'job', return_value=None):
+            held = llmshare._take_slot(B)
+            if held: llmshare._release(held)
+            t('a stale candidate cannot take a slot after a drain was published', held is None)
+        for state, queued, whole in [('GENERATING', 0, True), ('IDLE', 1, True), ('IDLE', 0, False)]:
+            rows[0].update(state=state, queued=queued)
+            with patch.object(llmshare, 'read_ok', return_value=whole):
+                models._recycle(job, families)
+            t(f'an ordinary recycle requires a fresh idle target ({state}, queued {queued}, whole {whole})', not unload.called)
+        rows[0].update(state='IDLE', queued=0)
+        def during_unload(ident):
+            held = llmshare._take_slot(ident)
+            if held: llmshare._release(held)
+            sibling = llmshare._take_slot(C2)
+            if sibling: llmshare._release(sibling)
+            t('a stale grant cannot take the unloading copy and the sibling still serves', held is None and sibling is not None)
+            return True, '', [ident]
+        unload.side_effect = during_unload
+        models._recycle(job, families)
+        t('an idle replica finishes the drain exactly once', unload.call_count == 1 and not recycle.job())
+        rows.reverse()
+        with crashes._state() as st: st['recycle']['job'] = job
+        models._recycle(job, families)
+        t('a changed unload target requires a new drain plan', unload.call_count == 1 and not recycle.job())
+    reset(time.time() - 600)
+
+
 def test_key_drift(box):
     print("a family's model key changed in its settings: its replicas are reloaded under the new key, never under a run")
     from localmodels import llmshare as L, models
@@ -3469,6 +3512,7 @@ def main():
     try:
         sandbox(box)
         test_recycle()
+        test_recycle_admission()
         test_affinity()
         test_routing(box)
         test_admission(box)

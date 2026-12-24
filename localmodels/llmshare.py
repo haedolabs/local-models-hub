@@ -481,13 +481,32 @@ def copy_ids(base, n):
     return [base] + [f'{base}:{i}' for i in range(2, int(n) + 1)]
 
 
-def copies(model, fresh=False):
+def family_heads(rows):
+    """Use the base instance as the active version, then the lowest suffix if the base is absent."""
+    selected = {}
+    for row in rows:
+        name = row['id']
+        base = family(name)
+        if base not in selected or (len(name), name) < (len(selected[base]['id']), selected[base]['id']):
+            selected[base] = row
+    return selected
+
+
+def same_model(row, active):
+    """A common key on this host implies a common definition file. Check the loaded weights too."""
+    return all(row.get(k) == active.get(k) for k in ('key', 'variant', 'bytes', 'format'))
+
+
+def copies(model, fresh=False, *, pinned=False):
     """The loaded copies a request for this model may go to, first copy first (one still loading is left out). A request
     naming one copy (<id>:2) gets that copy while it is loaded, else its family's loaded copies; [] when none is loaded
     (the door then holds a known family or answers 503, never forwards a bare id for LM Studio to load on its own terms)."""
     base = family(model)
-    rows = [r for r in loaded(fresh) if family(r['id']) == base and r['state'] != 'LOADING']
-    ids = [r['id'] for r in rows]
+    rows = [r for r in loaded(fresh) if family(r['id']) == base]
+    if len(rows) > 1 and not pinned:
+        active = family_heads(rows)[base]
+        rows = [r for r in rows if same_model(r, active)]
+    ids = [r['id'] for r in rows if r['state'] != 'LOADING']
     if base != model and model in ids: return [model]
     mine = sorted(ids, key=lambda i: (i != base, len(i), i))
     if mine: return mine
@@ -909,13 +928,13 @@ def slot_load(model, since=None):
 
 @contextlib.contextmanager
 def _take_lock(m):
-    """The per-copy mutex of a take by context size: the load is read and a slot taken under it, by any gateway."""
-    h = open(os.path.join(_slot_dir(m), 'take.lock'), 'a+')
-    try:
-        fcntl.flock(h, fcntl.LOCK_EX); yield
-    finally:
-        try: fcntl.flock(h, fcntl.LOCK_UN)
-        finally: h.close()
+    """Serialize a replica's slot grants with its final drain check and reload. Other replicas stay available."""
+    with open(os.path.join(_slot_dir(m), 'take.lock'), 'a+') as h:
+        try: fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
 
 
 def _take(models):
@@ -931,11 +950,13 @@ def _take(models):
     return None, None
 
 
-def _take_slot(m, need=0):
+def _take_slot(m, need=0, fits=None):
     """One free slot of a local copy, or None; need: the context written into it (slot_load)."""
+    from . import recycle
     d = _slot_dir(m)
-    with family_access([m]) as available:
-        if not available: return None
+    with _take_lock(m) as granted, family_access([m]) as available:
+        if not granted or not available or m in recycle.draining(fresh=True): return None
+        if fits and not fits(m, slot_load(m), need): return None
         for i in range(parallel_of(m)):
             h = open(os.path.join(d, f'slot-{i}.lock'), 'a+')
             try: fcntl.flock(h, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -977,10 +998,9 @@ def _take_fitting(mine, need, fits):
                 h, got = _take([m])
                 if h is not None: return h, got
             continue
-        # The host lock protects headroom across replicas; the per-copy lock also excludes older workers during handoff.
-        with flocked(os.path.join(RUN, 'admission.lock')), _take_lock(m):
-            if not fits(m, slot_load(m), need): continue
-            h = _take_slot(m, need)
+        # The host lock protects headroom across replicas.
+        with flocked(os.path.join(RUN, 'admission.lock')):
+            h = _take_slot(m, need, fits)
             if h is not None: return h, m
     return None, None
 
@@ -1363,18 +1383,16 @@ def swap_blockers(models, note=True, project=None):
 
 # ---------------------------------------------------------------- talking to LM Studio: through the hub
 def hub_up(fresh=False):
-    """Whether to route through the gateway (cached 5 s). A slow or overloaded gateway still owns admission."""
-    if fresh or time.time() - _hub['at'] > 5:
+    """Only a refused connection permits direct inference. Cache positive responses for five seconds."""
+    if fresh or not _hub['up'] or time.time() - _hub['at'] > 5:
+        up = True
         try:
-            health = json.load(urlopen(HUB + '/hub/health', timeout=3))
-            up = isinstance(health, dict) and health.get('ok') is True
-            _hub['health'] = health if up else {}
+            urlopen(HUB + '/hub/health', timeout=3).close()
         except urllib.error.HTTPError as e:
-            up = e.code == 503
             e.close()
         except urllib.error.URLError as e: up = not isinstance(getattr(e, 'reason', None), ConnectionRefusedError)
         except ConnectionRefusedError: up = False
-        except (OSError, ValueError): up = True
+        except (OSError, ValueError, http.client.HTTPException): up = True
         _hub.update(at=time.time(), up=up)
     return _hub['up']
 

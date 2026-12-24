@@ -48,6 +48,8 @@ def main():
     try:
         run(box)
         test_profiles()
+        test_ask(box)
+        test_review_retry()
         test_reuse(box)
         test_loadbench()
     finally: shutil.rmtree(box, ignore_errors=True)
@@ -173,7 +175,9 @@ def run(box):
     t('labels are made distinct', [j['label'] for j in agent.unique_labels([dict(label='a'), dict(label='a'), dict(label='b/c')])] == ['a', 'a-2', 'b-c'])
     s = Script([dict(content='one'), dict(content='two'), dict(content='three')]); agent.post = s
     boom = lambda job: (_ for _ in ()).throw(RuntimeError('boom')) if job['label'] == 'bad' else []
-    with patch.dict(os.environ, OPENCODE_SESSION_ID='ses_batch', CLAUDE_CODE_SESSION_ID='', CLAUDE_CODE_HOST_SESSION_ID=''):
+    harness = {key: '' for _, keys in llmshare.HARNESSES for key in keys}
+    harness.update(OPENCODE_SESSION_ID='ses_batch', CLAUDE_CODE_HOST_SESSION_ID='')
+    with patch.dict(os.environ, harness):
         summary, d, results = agent.batch([dict(label='good', prompt='x'), dict(label='bad', prompt='y')], 'm', boom, NO_CALL, 'test', parallel=2, logs=logs, quiet=True)
     t('one job that raises never takes the batch down: summary.json written, the other job fine', summary['jobs'] == 2 and summary['done'] == 2 and summary['ok'] == 1
       and os.path.exists(os.path.join(d, 'summary.json')) and any('boom' in (r.get('error') or '') for r in results), summary)
@@ -265,6 +269,9 @@ def test_profiles():
 
     found = dict(content='{"items":["found"]}')
     task = dict(profile='extract', schema=SCHEMA, single_pass=True)
+    r = agent.run_job(dict(task, prompt='Find'), 'm', NO_TOOLS, NO_CALL, 'test', context=8192, persist=False,
+                      transport=lambda *a, **kw: dict(choices=[dict(message=found)]))
+    t('single-pass extraction still requires an explicit stop', not r['ok'] and not r['usage']['verified'])
     stages = lambda calls: [c['headers'].get('X-Hub-Stage') for c in calls]
     r, calls = job([found], nonempty=True, **task)
     t('a validated extraction uses one strict request and carries only bounded metadata', r['ok']
@@ -321,6 +328,22 @@ def test_profiles():
 
     tools = lambda j: [dict(name='read_file', description='read', inputSchema={'type': 'object'})]
     read = dict(tool_calls=[dict(id='1', function=dict(name='read_file', arguments='{}'))], finish='tool_calls')
+    for before in ([], [read]):
+        last = dict(content='partial', finish='length')
+        r, calls = job(before + [last, last], max_turns=1, max_tokens=81, review='diff', tools=tools)
+        t('an incomplete review fails after the length retry, including after the last tool turn',
+          not r['ok'] and not r.get('answer') and r.get('cut') and r.get('partial_answer') == 'partial'
+          and r.get('error') and calls[-1]['body']['max_tokens'] == 162)
+        r, _ = job(before + [dict(content='whole')], max_turns=1, max_tokens=81, review='diff', tools=tools)
+        t('a new review can finish with the larger budget', r['ok'] and r['answer'] == 'whole' and not r.get('cut'))
+    for incomplete in (dict(finish='content_filter'), dict(finish=None), dict(refusal='declined'), dict(finish='tool_calls')):
+        r, _ = job([dict(content='partial', **incomplete)])
+        t('nonterminal or refused prose cannot be a final answer', not r['ok'] and r.get('error') and not r.get('answer'))
+        r, _ = job([dict(content='draft')] + [dict(found, **incomplete)] * 2, schema=SCHEMA)
+        t('nonterminal or refused formatted output cannot be a final answer', not r['ok'] and r.get('error') and not r.get('answer'))
+    r, _ = job([dict(content='draft')] + [dict(found, finish='length')] * 3, schema=SCHEMA, max_tokens=43)
+    t('a cut formatting step keeps the partial text out of the answer',
+      not r['ok'] and r.get('cut') and r.get('partial_answer') == found['content'] and not r.get('answer'))
     r, calls = job([read, found], tools=tools, call=lambda *a: 'evidence', **task)
     t('tool turns remain free to read before the final validated answer', r['ok'] and len(r['calls']) == 1
       and stages(calls) == ['answer', 'answer'] and all('response_format' not in c['body'] for c in calls)
@@ -342,6 +365,48 @@ def test_profiles():
     t('a review refuses an over-budget group of calls', not r['ok'] and '16' in r.get('error', '') and len(executed) == 8)
     r, calls = job([], review='unknown')
     t('unknown reviews fail before inference', not r['ok'] and not calls)
+
+
+def test_ask(box):
+    from localmodels import cli, mcp_server
+    for value, expected, status in [('null', 'null', 0), ('invalid', 'incomplete or invalid structured answer', 1)]:
+        source = Script([dict(content='unvalidated prose'), dict(content=value), dict(content=value)])
+        output = io.StringIO()
+        with patch.object(agent, 'loaded_model', return_value=({'id': 'demo'}, None)), patch.object(agent, 'post', source), \
+             patch.object(mcp_server, '_root', return_value=(box, None)), contextlib.redirect_stdout(output):
+            code = cli.ask(dict(prompt='lookup', schema='{"type":"null"}', no_files=True))
+        t('ask prints the validated value or a formatting error', code == status and output.getvalue().splitlines()[0] == expected)
+
+    scope = mcp_server.Project(box, box)
+    job = scope.namespace + '/20260101-000000-ask'
+    folder = os.path.join(box, job)
+    os.makedirs(folder)
+    for name, row in [('jobs', dict(project_root=box, jobs=[dict(label='ask')])), ('summary', {}),
+                      ('ask', dict(label='ask', ok=False, cut=True, error='limit', partial_answer='part'))]:
+        llmshare._write(os.path.join(folder, name + '.json'), row)
+    with patch.object(mcp_server, 'AGENTS', box), patch.object(mcp_server, '_session_folder', return_value=scope), \
+         patch.object(mcp_server, 'start', return_value=(job, folder)):
+        r = mcp_server.call('ask', dict(prompt='review', wait_seconds=0))
+        t('an incomplete ask reports its error and partial text separately',
+          not r['ok'] and r.get('cut') and r.get('error') == 'limit' and not r.get('answer') and r.get('partial_answer') == 'part')
+        status = mcp_server.job_status(job, within=scope)
+        t('summary rows contain no partial text', 'partial_answer' not in status['jobs'][0])
+
+
+def test_review_retry():
+    from localmodels import batches, mcp_server
+    stages = [dict(id='review', prompt='Read', review='diff', max_tokens=25), dict(id='check', prompt='Check', needs=['review'])]
+    with tempfile.TemporaryDirectory(dir=_sandbox.BOX) as root, patch.object(batches, 'model_info', return_value=('m', 'a' * 64, 4096)):
+        _, d = batches.submit(mcp_server.AGENTS, mcp_server._project(root), root, 'review-test', stages,
+                              1, False, None, None, None, [], workflow=True)
+        with patch.object(batches, 'request', return_value=dict(choices=[dict(finish_reason='length', message=dict(content='part'))])) as send:
+            batches.run(d)
+            t('a partial review blocks downstream inference', send.call_count == 2 and batches.status(d)['failed'] == 2)
+        t('the failed review and its dependency are retryable', batches.retry(d) == 2)
+        with patch.object(batches, 'request', return_value=dict(choices=[dict(finish_reason='stop', message=dict(content='whole'))])) as send:
+            batches.run(d)
+            t('only a complete review reaches the next stage', send.call_count == 2 and not batches.status(d)['failed']
+              and 'whole' in send.call_args.args[2]['messages'][1]['content'])
 
 
 def test_reuse(box):
@@ -445,6 +510,30 @@ def test_loadbench():
     t('recall matches a quantity and value once per planted mention',
       loadbench.score([result], planted) == (0, 1)
       and loadbench.score([dict(result, quantity='order total', value='5000.00')] * 2, planted) == (1, 1))
+    _, facts = loadbench.memo(0)
+    answers = [dict(quantity=p['quantity'], value=p['value'], quote=p.get('quote')) for p in facts]
+    def measured_quotes(items):
+        with patch.object(loadbench, 'ask', return_value=dict(empty, items=items)), contextlib.redirect_stdout(io.StringIO()):
+            return loadbench.cell('quotes', 'm', 1, True, 1, 100, 1)
+    correct = measured_quotes(answers)
+    t('each accurate quote earns credit', correct.get('quoted') == correct['found'] == len(facts))
+    changed = [dict(a) for a in answers]
+    changed[0]['quote'], changed[1]['quote'] = changed[1]['quote'], changed[0]['quote']
+    changed[2]['quote'], changed[3]['quote'] = 'Fabricated.', ''
+    changed.append(changed[-1])
+    measured = measured_quotes(changed)
+    t('quantity and value recall is independent of missing, misattributed, invented and duplicate quotes',
+      measured['found'] == len(facts) and measured['invented'] == 1 and measured.get('quoted') == len(facts) - 4
+      and measured.get('missing_quotes') == measured.get('duplicate_quotes') == 1 and measured.get('wrong_quotes') == 3)
+    t('only quote counts are saved', 'Fabricated.' not in json.dumps(measured) and 'quantity' not in json.dumps(measured))
+    incomplete = extraction(dict(items=[dict(quantity=answers[0]['quantity'], value=answers[0]['value'])]))
+    t('a missing quote key is counted even when the schema fails',
+      not incomplete['parsed'] and loadbench.score(incomplete['items'], facts, evidence=True)['missing_quotes'] == 1)
+    copies = [dict(facts[0], quote=q) for q in ('First sentence.', 'Other sentence.')]
+    repeated = [dict(answers[0], quote='Other sentence.')] * 2
+    counts = loadbench.score(repeated, copies, evidence=True)
+    t('matching quantities in two sentences cannot share one quote',
+      counts['found'] == 2 and counts['quoted'] == counts['duplicate_quotes'] == 1)
     with patch.object(loadbench, 'ask', side_effect=lambda *args: dict(empty)) as ask, contextlib.redirect_stdout(io.StringIO()):
         loadbench.cell('on', 'm', 1, True, 2, 100, 1)
         loadbench.cell('off', 'm:2', 1, False, 2, 100, 1)

@@ -243,6 +243,10 @@ def _bind(spec, run_id=None, legacy=False):
     try:
         p = runs.declare(spec['project'], name, phases, run_id=run_id, namespace=namespace,
                          legacy_started=spec['started'] if legacy else None)
+    except runs.NamespaceConflict:
+        if legacy or spec.get('run') or run_id is not None: raise
+        # Timestamped job names are unique only inside one project's private folder.
+        p = runs.declare(spec['project'], default + '-' + uuid.uuid4().hex, phases, namespace=namespace)
     except runs.LegacyGenerationEnded:
         p = runs.current(spec['project'], name)
         if not (p and p.get('ended') and p['since'] <= spec['started']
@@ -539,7 +543,11 @@ def run_name(spec):
     return spec.get('run') or spec['job'].rsplit('/', 1)[-1]
 
 
-class GenerationHold(agent.Deferred):
+class BatchHold(agent.Deferred):
+    """No stage can proceed until a condition shared by the whole batch clears."""
+
+
+class GenerationHold(BatchHold):
     def __init__(self, state, since=None):
         self.state, self.since = state, since
         super().__init__('paused by operator' if state == 'paused' else 'run has ended or been superseded', 1)
@@ -556,10 +564,12 @@ def generation_hold(spec):
 
 def request(spec, path, body, headers):
     """Only the pinned inference routes accept these requests; an older gateway cannot silently reroute them."""
-    headers = dict(headers, **{'Content-Type': 'application/json', 'X-Project': spec['project'], 'X-Kind': 'batch',
+    headers = dict(headers, **{'Content-Type': 'application/json', 'X-Project': llmshare.clean(spec['project']), 'X-Kind': 'batch',
                                'X-Batch-Pin': spec['pin'], 'X-Batch-Peers': ','.join(spec['peers'])})
-    if not spec['endpoint']: headers['X-Batch-Context'] = spec['context']
-    headers = {k: str(v).encode('latin1', 'replace').decode('latin1') for k, v in headers.items()}
+    # The front resolves the canonical name from the generation ID and checks the project independently.
+    headers.pop('X-Run', None)
+    if not spec['endpoint']: headers['X-Batch-Context'] = str(spec['context'])
+    runs.encode_batch_names(headers)
     req = urllib.request.Request(llmshare.HUB + GENERATION_ROUTES[path], data=json.dumps(body).encode(), headers=headers)
     try:
         with llmshare.urlopen(req, timeout=3600) as reply: return json.load(reply)
@@ -569,7 +579,9 @@ def request(spec, path, body, headers):
             raise GenerationHold('paused') from e
         if e.code == 409 and e.headers and e.headers.get('X-Batch-Ended') == '1':
             e.close()
-            raise GenerationHold('ended') from e
+            hold = generation_hold(spec)
+            if hold: raise hold from e
+            raise BatchHold('gateway rejected the active run identity; check the gateway version and project name', 60) from e
         if e.code in (400, 409):
             hold = generation_hold(spec)
             if hold and hold.state == 'ended':
@@ -587,10 +599,14 @@ def request(spec, path, body, headers):
             elif e.code == 429 or 'no free LM Studio slot' in agent.err_text(e): reason = 'waiting for model capacity'
             elif e.code == 409 or 'model swap in progress' in agent.err_text(e): reason = 'waiting for the model swap to finish'
             elif e.code in (502, 504): reason = 'waiting for the inference gateway to respond'
-            raise agent.Deferred(f'HTTP {e.code}: {reason}', wait or 5) from e
+            shared = e.code in (404, 409, 502, 504) or maintenance.startswith('on') or (
+                'switched-off' in maintenance and ('peers-only' not in maintenance or not spec['peers']))
+            error = BatchHold if shared else agent.Deferred
+            e.close()
+            raise error(f'HTTP {e.code}: {reason}', wait or 5) from e
         raise
     except (OSError, http.client.HTTPException) as e:
-        raise agent.Deferred('waiting for the gateway connection', 5) from e
+        raise BatchHold('waiting for the gateway connection', 5) from e
 
 
 def embedding_size(vector):
@@ -643,7 +659,7 @@ def opportunistic(spec):
 def background_hold(spec):
     if opportunistic(spec):
         from . import hardware
-        if not hardware.background(): return agent.Deferred('waiting for capacity for opportunistic work', 10)
+        if not hardware.background(): return BatchHold('waiting for capacity for opportunistic work', 10)
 
 
 def perform(spec, task, progress):
@@ -658,7 +674,7 @@ def perform(spec, task, progress):
         # Previously accepted jobs treated these keys as opaque metadata. Preserve that behavior on recovery.
         task = {k: v for k, v in task.items() if k not in V5_OPTIONS}
     files = agent.Files([spec['root']], where=f"the {spec['project']} project's folder")
-    if spec['read_files'] and files.base != spec['root']: raise agent.Deferred('waiting for the original project folder', 30)
+    if spec['read_files'] and files.base != spec['root']: raise BatchHold('waiting for the original project folder', 30)
     def send(path, body, project, kind, headers=None):
         hold = background_hold(spec)
         if hold: raise hold
@@ -690,21 +706,32 @@ def execute_items(db, d, spec):
     dimensions = db.execute('SELECT dimensions FROM run').fetchone()[0]
     pending, last, delay = {}, 0, None
     plan = workflows.Plan(db) if spec.get('workflow') else None
+    now = time.time()
+    waiting = {model: hold for model, hold in spec.pop('model_waits', {}).items() if hold['wake'] > now}
     with cf.ThreadPoolExecutor(max_workers=spec['parallel']) as pool:
         while True:
             if not delay and done < spec['total']: delay = generation_hold(spec)
             if not delay:
                 limit = spec['parallel'] - len(pending)
                 if plan:
-                    for seq, task in plan.take(limit):
-                        pending[plan.dispatch(pool, perform, spec, task, done)] = (seq, task)
+                    while plan.ready and len(pending) < spec['parallel']:
+                        seq, task = plan.ready.popleft()
+                        future = plan.dispatch(pool, perform, spec, task, done, waiting)
+                        if future is not None: pending[future] = (seq, task)
                 else:
                     for seq, data in db.execute('SELECT seq,task FROM item WHERE ok IS NULL AND seq>? ORDER BY seq LIMIT ?',
                                                 (last, limit)).fetchall():
                         task = json.loads(data)
                         pending[pool.submit(perform, spec, task, done)] = (seq, task)
                         last = seq
-            if not pending: return None if done == spec['total'] else delay
+            if not pending:
+                if done == spec['total']: return None
+                if waiting:
+                    spec['model_waits'] = waiting
+                    if not delay:
+                        first = min(waiting.values(), key=lambda hold: hold['wake'])
+                        return agent.Deferred(first['reason'], first['wake'] - time.time())
+                return delay
             ready, _ = cf.wait(pending, return_when=cf.FIRST_COMPLETED)
             exports, committed = [], []
             with db:
@@ -712,6 +739,11 @@ def execute_items(db, d, spec):
                     seq, task = pending.pop(fut)
                     try: r = fut.result()
                     except agent.Deferred as e:
+                        if plan and not isinstance(e, BatchHold):
+                            model, wake = task['model'], time.time() + e.seconds
+                            if model not in waiting or wake > waiting[model]['wake']:
+                                waiting[model] = dict(reason=str(e), wake=wake)
+                            continue
                         if delay is None or isinstance(delay, GenerationHold):
                             delay = e
                         elif not isinstance(e, GenerationHold) and e.seconds > delay.seconds:
@@ -762,6 +794,16 @@ def agent_files(db, d, spec):
     return efficiency
 
 
+def _pending(db):
+    return db.execute('SELECT 1 FROM item WHERE ok IS NULL LIMIT 1').fetchone() is not None
+
+
+def _complete(db, d, spec):
+    if not spec['endpoint']: spec['efficiency'] = agent_files(db, d, spec)
+    with db: db.execute("UPDATE run SET spec=?,state='completed',reason=NULL,wake=0", (json.dumps(spec),))
+    dequeue(d)
+
+
 def run(d):
     with lock(d) as acquired:
         if not acquired or not os.path.isfile(marker(d)): return 0
@@ -777,6 +819,10 @@ def run(d):
             if not spec.get('run_id'):
                 identity(d)
                 spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])
+            # An interrupted export needs no project files, active generation, or model capacity.
+            if not _pending(db):
+                _complete(db, d, spec)
+                return 0
             if generation_hold(spec): return 0
             llmshare._write(os.path.join(d, 'runner.json'), dict(pid=os.getpid(), started=time.time()))
             delay = background_hold(spec)
@@ -800,9 +846,7 @@ def run(d):
                 with db: db.execute("UPDATE run SET spec=?,state=?,reason=?,wake=?",
                                     (json.dumps(spec), state, str(delay), wake))
                 return 0
-            if not spec['endpoint']: spec['efficiency'] = agent_files(db, d, spec)
-            with db: db.execute("UPDATE run SET spec=?,state='completed',reason=NULL,wake=0", (json.dumps(spec),))
-            dequeue(d)
+            _complete(db, d, spec)
     return 0
 
 
@@ -882,8 +926,9 @@ def recover(stop=None):
                 with database(d) as db:
                     wake, raw, state = db.execute('SELECT wake,spec,state FROM run').fetchone()
                     spec = json.loads(raw)
+                    pending = _pending(db)
                 if wake > time.time(): continue
-                if state != 'completed':
+                if state != 'completed' and pending:
                     if not spec.get('run_id'):
                         identity(d)
                         with database(d) as db: spec = json.loads(db.execute('SELECT spec FROM run').fetchone()[0])

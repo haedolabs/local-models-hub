@@ -15,7 +15,7 @@ import time
 import urllib.error
 import uuid
 
-from . import agent, batches, llmshare, peers as links
+from . import agent, batches, llmshare, peers as links, whois
 
 MAX_FILES, MAX_BYTES, MAX_CHUNKS = 2000, 8 << 20, 4096
 FILE_BYTES, CHUNK_BYTES, CHUNK_LINES = 512 << 10, 1200, 24
@@ -40,12 +40,33 @@ def _allowed(path):
     return '.local.' not in name and (name.endswith(TEXT) or name in ('makefile', 'dockerfile'))
 
 
+def _linked_checkout(root, parts, excluded):
+    if len(excluded) != 1: return False
+    i = excluded[0]
+    if parts[i:i + 2] == ['.claude', 'worktrees']: i += 1
+    elif parts[i] != '.worktrees': return False
+    container = '/' + '/'.join(parts[:i + 1])
+    while root != container:
+        marker = os.path.join(root, '.git')
+        if os.path.lexists(marker):
+            if os.path.islink(marker) or not os.path.isfile(marker): return False
+            gitdir = whois._pointed(root)
+            if not gitdir or not whois._linked_main(root): return False
+            # A copied .git file still points at the original checkout.
+            back = whois._read(os.path.join(gitdir, 'gitdir')).rstrip('\r\n')
+            return bool(back) and os.path.realpath(os.path.join(gitdir, back)) == marker
+        root = os.path.dirname(root)
+    return False
+
+
 def _root(folder):
     """The caller already resolved and authorized this folder. Never follow a replacement symlink."""
     root = os.path.abspath(folder)
     if root != os.path.realpath(root) or not os.path.isdir(root) or root == '/':
         raise ValueError('expected a resolved project folder')
-    if any(map(_skip, root.split('/')[1:])):
+    parts = root.split('/')[1:]
+    excluded = [i for i, part in enumerate(parts) if _skip(part)]
+    if excluded and not _linked_checkout(root, parts, excluded):
         raise ValueError('project search excludes hidden, private, dependency and build folders')
     return root
 
@@ -97,7 +118,9 @@ def _tracked(root, stats):
     """Git checkouts use the index for membership only. Bound both time and output of the listing."""
     parent = root
     while not os.path.lexists(os.path.join(parent, '.git')):
-        if parent == os.path.dirname(parent): return None
+        if parent == os.path.dirname(parent):
+            if any(map(_skip, root.split('/')[1:])): raise ValueError('linked checkout disappeared')
+            return None
         parent = os.path.dirname(parent)
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     cmd = ['git', '-C', root, '-c', 'core.fsmonitor=false', 'ls-files', '--cached', '-z', '--', '.']

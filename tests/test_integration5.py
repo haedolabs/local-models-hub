@@ -133,6 +133,43 @@ class Integration(unittest.TestCase):
         self.assertNotIn('hidden', json.dumps(row))
         self.assertEqual(llmshare.slot_load('test/model'), 0)
 
+    def test_failed_stream_is_reported_once_without_replay(self):
+        from localmodels import efficiency
+        for data in (b'data: {"choices":[]}\n\n', b'data: {"error":"failed"}\n\ndata: [DONE]\n\n'):
+            class BrokenStream(Engine):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.read1 = io.BytesIO(data).read1
+            with self.subTest(data=data), service(), patch.object(gateway, 'Upstream', side_effect=BrokenStream) as send, \
+                    patch.object(gateway.affinity, 'remember') as remember, patch.object(gateway.crashes, 'nudge'):
+                rc, wire = http('/v1/chat/completions', dict(model='test/model', messages=[], stream=True))
+                self.assertEqual(rc, 200)
+                self.assertIn(b'error', wire)
+                row = llmshare.requests_log(1)[-1]
+                self.assertEqual(row['status'], 502)
+                self.assertEqual(efficiency.summary([row])['total']['failed'], 1)
+                self.assertEqual(send.call_count, 1)
+                remember.assert_not_called()
+
+    def test_automatic_lease_expires_each_idle_model_independently(self):
+        now = gateway.time.time()
+        with patch.object(gateway, '_live', {}), patch.object(gateway.time, 'time', return_value=now) as clock:
+            def begin(model):
+                return gateway.begin_lease(os.getpid(), 'indexer', 'batch', model, {})
+            first, second = begin('chat'), begin('chat')
+            gateway.end_lease(first)
+            clock.return_value += llmshare.STALE + 1
+            gateway.end_lease(begin('embed'))
+            self.assertTrue(llmshare._lease_users({'chat'}))
+            gateway.end_lease(second)
+            clock.return_value += llmshare.STALE - 1
+            gateway.end_lease(begin('embed'))
+            self.assertTrue(llmshare._lease_users({'chat'}))
+            clock.return_value += 2
+            gateway.end_lease(begin('embed'))
+            self.assertFalse(llmshare._lease_users({'chat'}))
+            self.assertTrue(llmshare._lease_users({'embed'}))
+
     def test_workflow_round_trip(self):
         """MCP -> private SQLite -> pinned inference -> gateway -> validated result -> next stage -> reuse."""
         def route(req, timeout):

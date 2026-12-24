@@ -271,7 +271,8 @@ def plans():
 def comparison():
     with tempfile.TemporaryDirectory(dir=_sandbox.BOX) as folder:
         path = os.path.join(folder, 'benchmark.json')
-        requests = [dict(seed=i, found=4, invented=0, planted=4, seconds=i+1, finish='stop', parsed=True, error=None) for i in range(2)]
+        legacy = [dict(seed=i, found=4, invented=0, planted=4, seconds=i+1, finish='stop', parsed=True, error=None) for i in range(2)]
+        requests = [dict(r, quoted=4, wrong_quotes=0, missing_quotes=0, duplicate_quotes=0) for r in legacy]
         cell = dict(model='engine', at_once=1, think=False, n=2, wall=3, requests=requests)
         faster = dict(cell, at_once=2, wall=2, requests=list(reversed(requests)))
         mismatch = dict(cell, requests=[requests[0], dict(requests[1], planted=5)])
@@ -305,8 +306,22 @@ def comparison():
             return hardware.compare([path])['groups'][0]
 
         def damaged(**change):
+            if 'found' in change: change.setdefault('quoted', change['found'])
+            if 'invented' in change: change.setdefault('wrong_quotes', change['invented'])
             return dict(faster, requests=[requests[0], dict(requests[1], **change)])
 
+        group = compare(dict(cell, requests=legacy), dict(faster, requests=legacy))
+        t('older reports retain field recall without qualifying as verified quotations',
+          not group['qualified'] and not group['recommendation'] and group['cells'][0].get('field_exact') == 2
+          and not group['cells'][0]['exact'] and group['cells'][0].get('quoted') is None)
+        for error in ('wrong_quotes', 'missing_quotes', 'duplicate_quotes'):
+            group = compare(cell, damaged(quoted=3, **{error: 1}))
+            rejected = group['cells'][1]
+            t('a field match without its own source sentence cannot qualify',
+              group['qualified'] == 1 and rejected['exact'] == 1 and rejected['field_exact'] == 2
+              and rejected['quoted'] == 7 and rejected[error] == 1)
+        for wrong in (dict(quoted=5), dict(quoted=3), dict(wrong_quotes=-1), dict(missing_quotes=True)):
+            t('invalid quote counts invalidate a comparison', invalid(lambda: compare(cell, damaged(**wrong))))
         for change in (dict(invented=1), dict(found=3), dict(finish='length'), dict(empty=True), dict(parsed=False), dict(error='failed')):
             group = compare(cell, damaged(**change))
             t('a faster cell cannot qualify with ' + next(iter(change)), group['qualified'] == 1 and
@@ -327,7 +342,7 @@ def comparison():
         off, on = hardware.compare([path])['groups']
         t('thinking modes qualify independently and retain the original cell numbers',
           off['recommendation']['cell'] == 3 and on['recommendation']['cell'] == 2)
-        blank = [dict(r, found=0, planted=0) for r in requests]
+        blank = [dict(r, found=0, planted=0, quoted=0) for r in requests]
         t('empty task sets cannot qualify on vacuous exact matches',
           compare(dict(cell, requests=blank), dict(faster, requests=blank))['recommendation'] is None)
         t('a cell cannot demonstrate more concurrency than the number of memos',

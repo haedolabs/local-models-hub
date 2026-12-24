@@ -1040,16 +1040,31 @@ def _recycle(job, fams):
     """Unload a drained copy and load it again with its family's settings (under the swap lock). A reload that changes its
     model key is a swap: made under llmshare.swap_guard, so never while a run or a request uses its family; then a key
     change (job 'change') is given up and tried later, and any other recycle reloads the copy with the key it has. -> words."""
+    with llmshare._take_lock(job['copy']) as reserved:
+        return _recycle_reserved(job, fams) if reserved else []
+
+
+def _recycle_reserved(job, fams):
     copy, base, t0 = job['copy'], job['family'], time.time()
     f = fams.get(base) or {}
     key, context, parallel = f.get('key') or base, f.get('context') or 32768, f.get('parallel') or 4
-    recycle.reloading(copy)
     listed = _listed()
     if listed is not None and copy not in listed:          # resumed after a cut between the unload and the load: only the load is
+        recycle.reloading(copy)
         return _resume_recycle(job, copy, base, f, key, context, parallel, t0)
     rows, whole = llmshare.loaded(fresh=True, force=True, sure=True)
     row = next((r for r in rows if r['id'] == copy), None) if whole else None
-    now = (row or {}).get('key') or ((crashes._read(fresh=True).get('seen') or {}).get(copy) or {}).get('key')   # unread: the key last seen
+    if not row: return [f'{copy}: recycle deferred until LM Studio confirms the instance']
+    older = recycle.oldest_first(rows, copy)
+    if older:
+        words = f'recycle deferred: an unload would take {older} first'
+        recycle.given_up(copy, words, retry=False)
+        return [f'{copy}: {words}']
+    if not job.get('stall') and (row['state'] != 'IDLE' or llmshare.model_busy(row)
+                                 or llmshare.busy_slots().get(llmshare._safe(copy))):
+        return []
+    recycle.reloading(copy)
+    now = row.get('key')
     if not now:
         words = "recycle deferred: LM Studio's listing could not be read"
         recycle.given_up(copy, words, retry=False)

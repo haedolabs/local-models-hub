@@ -23,7 +23,7 @@ Time left is measured, never assumed: the pace over the last 15 minutes or the l
 back, so it follows a run that speeds up or slows down. Before this run has finished 3 units, the pace of the last run of
 the same name on this Mac; with neither, it says it is estimating. Each Mac's estimate is its own.
 """
-import glob, hashlib, json, os, re, time, uuid
+import glob, hashlib, json, os, re, time, urllib.parse, uuid
 
 from . import llmshare
 
@@ -48,6 +48,34 @@ def _count(v):
     try: n = int(str(v).strip())
     except (TypeError, ValueError): return None
     return n if 0 <= n <= 10**9 else None
+
+
+_BATCH_NAMES = ('X-Project', 'X-Run', 'X-Phase')
+
+
+def encode_batch_names(headers):
+    """Keep each name in the legacy Latin-1 wire format unless it needs UTF-8."""
+    encoded = []
+    for field in _BATCH_NAMES:
+        try: headers.get(field, '').encode('latin1')
+        except UnicodeEncodeError:
+            encoded.append(field)
+            headers[field] = urllib.parse.quote(headers[field], safe='')
+    if encoded: headers['X-Batch-UTF8'] = ','.join(encoded)
+
+
+def decode_batch_names(headers):
+    """Only marked fields use percent encoding. HTTPMessage appends on assignment."""
+    if 'X-Batch-UTF8' not in headers: return
+    fields = headers['X-Batch-UTF8'].split(',')
+    del headers['X-Batch-UTF8']
+    if len(fields) != len(set(fields)): raise ValueError('duplicate batch name')
+    for field in fields:
+        if field not in _BATCH_NAMES or field not in headers: raise ValueError('unknown batch name')
+        value = urllib.parse.unquote(headers[field], errors='strict')
+        if re.search(r'[\x00-\x1f\x7f]', value): raise ValueError('invalid batch name')
+        del headers[field]
+        headers[field] = value
 
 
 def from_headers(h, project=None):
@@ -163,6 +191,10 @@ class LegacyGenerationEnded(ValueError):
     """A legacy batch is older than the current execution of its label."""
 
 
+class NamespaceConflict(ValueError):
+    """Another project folder owns the active run with this name."""
+
+
 def declare(project, run, phases=None, end=False, now=None, run_id=None, namespace=None, legacy_started=None):
     """Serialize each run's read/modify/write transaction across gateway workers and CLI processes."""
     project, run = llmshare.clean(project, 80), llmshare.clean(run, 80)
@@ -174,7 +206,7 @@ def declare(project, run, phases=None, end=False, now=None, run_id=None, namespa
         if legacy_started and old and (old.get('ended') or old.get('since', 0) > legacy_started):
             raise LegacyGenerationEnded('legacy job belongs to an ended run')
         if namespace and old and not old.get('ended') and old.get('namespace') not in (None, namespace):
-            raise ValueError('run belongs to another project folder')
+            raise NamespaceConflict('run belongs to another project folder')
         if run_id is not None and (not old or old.get('run_id') != run_id or (old.get('ended') and not end)):
             raise ValueError('run has ended or been superseded')
         return _declare(project, run, phases, end, now, path, old, namespace)

@@ -24,6 +24,11 @@ def _open(filename):
     with closing(sqlite3.connect(filename, timeout=5)) as db:
         db.execute('CREATE TABLE IF NOT EXISTS owners (digest BLOB PRIMARY KEY, host TEXT, expires INTEGER NOT NULL)')
         db.execute('CREATE INDEX IF NOT EXISTS expiration ON owners(expires)')
+        # Workers draining during a deploy still insert three columns into owners.
+        db.execute('CREATE TABLE IF NOT EXISTS contexts (digest BLOB PRIMARY KEY, tokens INTEGER NOT NULL)')
+        for event in ('DELETE', 'UPDATE'):
+            db.execute(f'''CREATE TRIGGER IF NOT EXISTS clear_on_{event} AFTER {event} ON owners
+                           BEGIN DELETE FROM contexts WHERE digest=OLD.digest; END''')
         yield db
 
 
@@ -45,19 +50,27 @@ def _digest(api, response_id):
 
 
 def lookup(api, response_id):
+    return resolve(api, response_id)[0]
+
+
+def resolve(api, response_id):
     with _open(path()) as db:
-        row = db.execute('SELECT host FROM owners WHERE digest=? AND expires>?', (
+        row = db.execute('''SELECT host,tokens FROM owners LEFT JOIN contexts USING(digest)
+                            WHERE digest=? AND expires>?''', (
             _digest(api, response_id), int(time.time()))).fetchone()
-    return row[0] if row else None
+    return row if row and row[0] else (None, None)
 
 
-def remember(api, response_id, host):
+def remember(api, response_id, host, tokens=None):
     now = int(time.time())
+    digest = _digest(api, response_id)
     with _open(path()) as db, db:
         db.execute('DELETE FROM owners WHERE expires<=?', (now,))
         # If different hosts issued the same ID, neither may receive a continuation.
         db.execute('''INSERT INTO owners VALUES (?,?,?) ON CONFLICT(digest) DO UPDATE SET
                       host=CASE WHEN host=excluded.host THEN host END, expires=excluded.expires''',
-                   (_digest(api, response_id), host, now + TTL))
+                   (digest, host, now + TTL))
+        if type(tokens) is int and 0 < tokens <= 2**31 - 1:
+            db.execute('INSERT OR REPLACE INTO contexts VALUES (?,?)', (digest, tokens))
         db.execute('''DELETE FROM owners WHERE rowid IN (SELECT rowid FROM owners
                       ORDER BY expires,rowid LIMIT max(0,(SELECT count(*) FROM owners)-?))''', (LIMIT,))

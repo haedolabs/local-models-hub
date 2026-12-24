@@ -165,11 +165,16 @@ def log(rec):
     llmshare._append(llmshare.REQUESTS, dict(rec, hub=os.getpid(), **({'gen': GENERATION} if GENERATION else {})), roll_at=LOG_MAX)
 
 
-def _lease_run(rec, run):
-    """Keep in a hub lease (its `lately`) the model and run a request names ({model, run, run_id, sessions}), beside those of
-    its last STALE seconds, so a swap can tell a paused run's lease from another's (runs.lease_held)."""
+def _lease_run(entry, run=None):
+    """Expire idle models independently. In-flight requests can outlive the recent run history."""
+    rec = entry['rec']
     now = time.time()
-    rec['lately'] = [r for r in rec.get('lately') or [] if now - r['at'] <= llmshare.STALE and any(r[k] != run[k] for k in run)] + [dict(run, at=now)]
+    recent = [r for r in rec.get('lately', ()) if now - r['at'] <= llmshare.STALE
+              and (run is None or any(r[k] != run[k] for k in run))]
+    if run is not None: recent.append(dict(run, at=now))
+    rec['lately'] = recent
+    rec['models'] = list(dict.fromkeys(r['model'] for r in entry['active'] + recent if r['model']))
+    entry['n'] = len(entry['active'])
 
 
 def begin_lease(pid, project, kind, model, who, front=None, run=None, sessions=()):
@@ -180,13 +185,12 @@ def begin_lease(pid, project, kind, model, who, front=None, run=None, sessions=(
     with _lock:
         holder = holder_pid(pid)
         path = llmshare.hub_lease_path(project, holder, front)
-        e = _live.setdefault(path, dict(n=0, path=path, rec=dict(v=llmshare.VERSION, project=project, pid=holder, models=[], kind=kind, hub_pid=os.getpid(),
+        e = _live.setdefault(path, dict(active=[], path=path, rec=dict(v=llmshare.VERSION, project=project, pid=holder, models=[], kind=kind, hub_pid=os.getpid(),
                                                        since=time.time(), via='hub', client=pid, app=who.get('app'), **({'from': front} if front else {}))))
-        e['n'] += 1
         rec = e['rec']
         run = dict(model=model, run=(run or {}).get('run'), run_id=(run or {}).get('run_id'), sessions=list(sessions))
-        _lease_run(rec, run)
-        if model and model not in rec['models']: rec['models'].append(model)
+        e['active'].append(run)
+        _lease_run(e, run)
         for k in ('session', 'host_session', 'harness'):
             if who.get(k): rec[k] = who[k]
         if kind != 'other': rec['kind'] = kind
@@ -194,7 +198,8 @@ def begin_lease(pid, project, kind, model, who, front=None, run=None, sessions=(
         try:
             os.makedirs(llmshare.LEASES, exist_ok=True); llmshare._write(path, rec)
         except OSError as ex:
-            e['n'] -= 1
+            e['active'].pop()
+            _lease_run(e)
             if e['n'] <= 0: _live.pop(path, None)
             errors.record('hub lease: publish', ex)
             return None                                    # never run an unattributed, swap-unprotected request
@@ -205,8 +210,8 @@ def end_lease(lease):
     """Release the entry acquired by this request (begin_lease), even when adoption moved its file."""
     entry, run = lease
     with _lock:
-        _lease_run(entry['rec'], run)
-        entry['n'] -= 1
+        entry['active'].remove(run)
+        _lease_run(entry, run)
         entry['rec']['beat'] = time.time()
         try: llmshare._write(entry['path'], entry['rec'])
         except OSError as e: errors.record('hub lease: refresh on completion', e)
@@ -226,8 +231,10 @@ def beats():
                     except OSError: pass
                 except OSError: pass
             for path, e in list(_live.items()):
-                if e['n'] > 0:
-                    e['rec']['beat'] = time.time()
+                prior = e['rec']['models']
+                _lease_run(e)
+                if e['n'] > 0 or (e['rec']['models'] and prior != e['rec']['models']):
+                    if e['n']: e['rec']['beat'] = time.time()
                     try: llmshare._write(path, e['rec'])
                     except OSError as ex: errors.record('hub lease: heartbeat', ex)
                 elif time.time() - e['rec'].get('beat', 0) > llmshare.STALE:
@@ -639,6 +646,7 @@ class Door(http.server.BaseHTTPRequestHandler):
     _sent, _dialect, _link = False, 'openai', None      # _link: the front's name, for a request that came over the link
     _stall = None                                        # the instance a forward was cut from because it stalled (watchdog.py)
     _batch_pin, _batch_peers, _batch_context = None, (), 0
+    _link_pin = None
     _shifted = False                                     # the last slot order put a peer first for the CPU shift (routing.py)
     _reserved = 0                                        # decoded body bytes charged to this worker's BODY_BUDGET
     _operator = False
@@ -893,6 +901,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             return self._send(401, dict(error='unauthorized: missing or invalid X-Hub-Token (peer-token)'))
         if (self.headers.get('Host') or '').lower() not in self.server.hosts: return self._send(403, dict(error='forbidden: Host does not match the link listener address'))
         self._link = llmshare.clean(self.headers.get('X-Hub-From'), 40) or 'a peer'
+        self._link_pin = self.headers.get('X-Hub-Fingerprint')
         path = self.path
         route = path.split('?')[0].rstrip('/').lower()
         if method == 'POST' and route in batches.INFERENCE_PATHS: return self.batch_inference(route)
@@ -953,35 +962,50 @@ class Door(http.server.BaseHTTPRequestHandler):
             return self._send(400, dict(error='a non-streaming request with a model is required'))
         self._batch_pin = value
         self._batch_peers = set((self.headers.get('X-Batch-Peers') or '').split(',')) - {''}
+        try: runs.decode_batch_names(self.headers)
+        except ValueError as e: return self._send(400, dict(error=str(e)))
         return self.generate(batches.INFERENCE_PATHS[route], body, j, self.headers.get('X-Project'))
 
     def _conversation(self, path, j):
         route = path.split('?')[0].rstrip('/').lower()
         self._store_response = route in ownership.ROUTES and j.get('store') is not False
         self._owner = self._answer_host = None
+        self._history = 0
         if route not in ownership.ROUTES: return
         self._conversation_api = dialect(route)
         previous = j.get('previous_response_id')
         if previous is None: return
         if not isinstance(previous, str) or not previous.strip():
             return 400, 'previous_response_id must be a nonempty string'
-        self._owner = ownership.lookup(self._conversation_api, previous)
+        self._owner, self._history = ownership.resolve(self._conversation_api, previous)
         if not self._owner:
             return 400, 'unknown, expired, or ambiguous previous_response_id; start a new conversation with its history'
         if self._link and self._owner != ownership.host():
             return 503, 'the originating LM Studio host is unavailable on this link'
 
-    def _remember_response(self, obj, peer):
+    def _context_need(self, body, j, model, embeds):
+        window = admission.window(model)
+        need = admission.estimate(body, j, window, not embeds)
+        if self._history is None: return window or max(65536, need)
+        need += self._history
+        return min(window, need) if window else need
+
+    def _remember_response(self, obj, peer, usage=None):
         if not self._store_response or not isinstance(obj, dict): return
         api = self._conversation_api
         # Some terminal SSE frames carry the type only on the event: line.
         kind = obj.get('type')
         if kind and kind not in ('chat.end', 'response.completed', 'response.incomplete'): return
+        prompt, completion = _usage(usage or counts(obj))
+        tokens = None
+        if type(prompt) is int and type(completion) is int and prompt > 0 and completion > 0:
+            tokens = prompt + completion
+            if self._history and prompt < self._history: tokens += self._history
         obj = obj.get('result' if api == 'native' else 'response', obj)
         if not isinstance(obj, dict): return
         value = obj.get('response_id' if api == 'native' else 'id')
         if isinstance(value, str) and value:
-            ownership.remember(api, value, self._answer_host if peer else ownership.host())
+            ownership.remember(api, value, self._answer_host if peer else ownership.host(), tokens)
 
     def _candidates(self, model, skip=(), kind=None, prefer=None, plan=None):
         """The copies this request may go to right now, in the order it takes them: the model's loaded copies, less those
@@ -998,17 +1022,19 @@ class Door(http.server.BaseHTTPRequestHandler):
         if maint.peers_only() or self._away: out = []
         else:
             away = crashes.down_copies(model) | recycle.draining() | crashes.stalled_copies(model)
-            out = [c for c in llmshare.copies(model) if c not in away]
+            out = [c for c in llmshare.copies(model, pinned=bool(self._batch_pin)) if c not in away]
             if not out and llmshare.family(model) != model:
-                out = [c for c in llmshare.copies(llmshare.family(model)) if c not in away]
+                out = [c for c in llmshare.copies(llmshare.family(model), pinned=bool(self._batch_pin)) if c not in away]
             if self._link and out and llmshare.family(model) not in (llmshare.settings().get('families') or {}):
                 # An embedding requested by a front need not be in local settings. Never forward an unlisted id for JIT loading.
                 loaded = {r['id'] for r in llmshare.loaded() if r['state'] != 'LOADING'}
                 out = [c for c in out if c in loaded]
-        if self._batch_pin and out:
+        if (self._batch_pin or self._link_pin) and out:
             rows, ok = llmshare.loaded(sure=True)
             ids = {r['id'] for r in rows if ok and r['state'] != 'LOADING' and r['id'] in out
-                   and (r.get('context') or 0) >= self._batch_context and batches.pin(peers.fingerprint(r)) == self._batch_pin}
+                   and (r.get('context') or 0) >= self._batch_context
+                   and (not self._batch_pin or batches.pin(peers.fingerprint(r)) == self._batch_pin)
+                   and (not self._link_pin or peers.offer_pin(peers.fingerprint(r)) == self._link_pin)}
             out = [c for c in out if c in ids]
         there = []
         self._legacy_peers = False
@@ -1206,7 +1232,7 @@ class Door(http.server.BaseHTTPRequestHandler):
             if tags: sent_along.update({'X-Hub-' + k.title(): v for k, v in tags.items()})
             if runname: sent_along['X-Run'] = runname
             if self._run_id: sent_along['X-Run-ID'] = self._run_id
-            need = admission.estimate(body, j, admission.window(model), not embeds)   # its context; room[0]: why it last waited for room
+            need = self._context_need(body, j, model, embeds)
             akey = None if embeds else affinity.key(j, model)                       # its conversation: back to the copy that served it
             prefer = None                                                           # (affinity.py; a digest, in memory only)
             try: asked = max(0, int(next((j[k] for k in ('max_tokens', 'max_completion_tokens', 'max_output_tokens') if j.get(k) is not None), 0)))
@@ -1283,13 +1309,16 @@ class Door(http.server.BaseHTTPRequestHandler):
                         if self._batch_pin: raise NoBatchReplica
                         if self._owner: raise NoConversationHost
                         if self._legacy_peers: raise NoConversationHost
-                        why = (f'local models switched off here (peers only) and the peer refused it {busy} times for want of a slot or room ({peer_states()})'
+                        why = (f'the advertised replica of {base} is no longer available' if self._link_pin else
+                               f'local models switched off here (peers only) and the peer refused it {busy} times for want of a slot or room ({peer_states()})'
                                if maint.peers_only() and busy >= peers.BUSY_TRIES else
                                f'local models switched off here (peers only) and no peer can take this request now ({peer_states()})' if maint.peers_only() else
                                f'{base} is still reloading after a crash' if crashes.reloading(model) else
                                f'{base} is being recycled' if recycle.draining() else
                                f'{base}: its instance stalled and is being reloaded' if crashes.stalled_copies(model) else f'no instance of {base} is loaded (localmodels use {base})')
-                        code, _ = self._send(503, dict(error=f'{why}; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER); note = why; break
+                        code, _ = self._send(503, dict(error=f'{why}; retry in {RETRY_AFTER} s'), retry_after=RETRY_AFTER,
+                                             admission='unavailable' if self._link_pin else None)
+                        note = why; break
                     rec.update(state='queued', copy=None); mark_write(mark, rec)     # queued again after a hold or a resend
                     prefer = affinity.preferred(akey)
                     queue_start = time.time()
@@ -1418,6 +1447,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                      **({'harness': who['harness']} if who.get('harness') else {}), kind=kind, model=model, copy=chosen, endpoint=path.split('?')[0].rstrip('/').rsplit('/', 1)[-1], status=code, stream=bool(j.get('stream')),
                      seconds=round(ended - t0, 2), waited=round(held + (waited or 0), 2), prompt_tokens=p, completion_tokens=c,
                      bytes=admission.prompt_bytes(body), ctx=need, **({'wait_for': room[0]} if room[0] else {}),   # sizes only, never content
+                     **({'continuation': True} if self._owner else {}),
                      **({'held': round(held, 2)} if held else {}), **({'paused': round(paused, 1)} if paused else {}), **({'note': note} if note else {}), **({'step': step} if step else {}),
                      **({'tries': tries} if tries > 1 else {}), **({'affinity': 'same' if chosen == prefer else 'moved'} if prefer and code == 200 else {}), **run, **({'peer': peers.split(chosen)[1]} if peers.split(chosen)[1] else {}),
                      **({'from': front} if front else {}), **({'cpu': cpu} if cpu is not None else {}),   # this Mac's CPU busy over it
@@ -1446,7 +1476,7 @@ class Door(http.server.BaseHTTPRequestHandler):
         name, target = (peers.split(peer)[1], None) if peer else (None, None)
         if peer:
             target, extra = peers.LINK.target(peer)
-            if not target: return 502, {}, f'peer {name}: removed from settings'
+            if not target: return 502, {}, f'peer {name}: model offer no longer available'
             headers = {k: v for k, v in headers.items() if k.lower() not in OWN}   # the client's own credentials stay on this Mac
             headers.update(along or {}); headers.update(extra); headers['X-Timeout'] = str(peers.PEER_WAIT)
             if self._batch_pin:
@@ -1455,6 +1485,7 @@ class Door(http.server.BaseHTTPRequestHandler):
                     path = batches.DURABLE_ROUTES[path]
                 else: path = batches.ROUTES[path]
                 headers['X-Batch-Pin'] = self._batch_pin
+                runs.encode_batch_names(headers)
         who = f'peer {name}' if name else 'LM Studio'
         peer_catalog = method == 'GET' and not self._link and path.split('?')[0] == '/api/v0/models' and maint.peers_only()
         up = None
@@ -1538,12 +1569,12 @@ class Door(http.server.BaseHTTPRequestHandler):
                 self._response_meta(resp); self.end_headers(); self._sent = True
                 whole = failed = False
                 for data, ev, terminal in stream_lines(resp, self._dialect, rename):
+                    usage = merge(usage, counts(ev))
                     if terminal:
                         whole = True
                         failed = failed or terminal in FAILED_EVENTS
                         if terminal in ('chat.end', 'response.completed', 'response.incomplete'):
-                            self._remember_response(ev, peer)
-                    usage = merge(usage, counts(ev))
+                            self._remember_response(ev, peer, usage)
                     self.wfile.write(data)
                     self.wfile.flush()
                     if (getattr(self, '_stream_start', None) is not None and self._first_content is None
@@ -1560,7 +1591,8 @@ class Door(http.server.BaseHTTPRequestHandler):
                         self.wfile.write(b'event: error\ndata: ' + json.dumps(event).encode() + b'\n\n')
                     else: self.wfile.write(CUT.get(self._dialect, CUT['openai']))
                 self.wfile.flush()
-                return code, usage, None
+                # The wire status is already sent. Record the failed inference without replaying its output.
+                return (502 if failed or not whole else code), usage, None
             remember = self._store_response
             if rename or peer_catalog or remember:
                 data = up.prefix(RESPONSE_JSON_MAX)

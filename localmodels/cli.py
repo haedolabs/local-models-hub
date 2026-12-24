@@ -23,7 +23,7 @@
   localmodels off --peers [reason ...]   the same here, while the gateway keeps admitting requests and sends every one to
                                  its peers' slots (503 with Retry-After when no peer can take it); nothing is cut and no
                                  lease refuses it: this Mac's instances are unloaded once the requests on them finish.
-                                 Peers are asked to load missing embedding families they already have on disk
+                                 Ask uses matching chat models on peers. Peers can load missing embeddings from disk
   localmodels on                 switch them on again: the families loaded when switched off are loaded (all replicas)
   localmodels pause [<project> [<run>]] [--why reason]   pause a run (the name its requests send as X-Run), or every
                                  request of a project: requests already answering finish; the rest wait at the gateway, out
@@ -829,7 +829,9 @@ def ask(a):
     with llmshare.lease(project, [m['id']], 'ask'):
         r = agent.run_job(job, m['id'], defs, lambda n, x, j: files.call(n, x), project,
                           logs=os.path.join(mcp_server.AGENTS, llmshare._safe(project)), kind='ask')
-    print(json.dumps(r['result'], indent=1) if r.get('result') is not None else r.get('answer') or r.get('error'))
+    if not r['ok']: print(r.get('error') or 'no valid answer')
+    elif schema is not None: print(json.dumps(r['result'], indent=1))
+    else: print(r['answer'])
     print(f"\n({r['seconds']} s, {r['turns']} turns, {len(r['calls'])} tool calls; log: {r['log']})")
     return 0 if r['ok'] else 1
 

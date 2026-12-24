@@ -81,7 +81,8 @@ TOOLS = [
      "files in this project's folder with read-only tools (read_files=false: no files, model only). schema=... "
      "constrains the answer to JSON matching a JSON Schema. think=false disables the model's thinking: several times faster "
      "and as accurate for lookups and extraction; leave it on (the default) for checks and judgment. Blocks up to "
-     "wait_seconds (default 120), else returns a job id for job_status. Treat the answer as a lead to verify.",
+     "wait_seconds (default 120), else returns a job id for job_status. In peers-only mode a matching peer can answer. "
+     "Check ok before using an answer. A partial_answer is incomplete and cannot unlock a workflow stage.",
      'inputSchema': _o({**TASK_OPTIONS, 'prompt': {'type': 'string'}, 'read_files': {'type': 'boolean'}, 'schema': {'type': 'object'}, 'think': {'type': 'boolean'},
                         'max_turns': {'type': 'integer', 'minimum': 1, 'maximum': 40}, 'max_tokens': {'type': 'integer', 'minimum': 256, 'maximum': 32000},
                         'folder': FOLDER, 'wait_seconds': {'type': 'integer', 'minimum': 0, 'maximum': 600}}, ['prompt'])},
@@ -409,9 +410,13 @@ def job_status(job, label=None, results=False, cap=200_000, within=None, after=0
         line = dict(label=s, ok=r.get('ok'), seconds=r.get('seconds'), error=r.get('error'),
                     answer_chars=len(r.get('answer') or ''), result_chars=len(json.dumps(r.get('result'))) if r.get('result') is not None else 0,
                     **({'empty_answers': u['empty']} if u.get('empty') else {}), **({'retries': u['retries']} if u.get('retries') else {}))
+        if r.get('cut'): line['cut'] = True
         if results or label:
             if label: line.update(usage=u, profile=r.get('profile'))
             ans, res = r.get('answer') or '', r.get('result')
+            if r.get('partial_answer'):
+                if label: line['partial_answer'] = r['partial_answer']
+                else: line['note'] = 'partial answer available by label'
             if not label and len(ans) > 6000:
                 ans, line['note'] = ans[:6000], 'truncated; ask for this label alone'
             if size + len(ans) + (len(json.dumps(res)) if res is not None else 0) > cap and not label: line['note'] = 'left out: the reply is full; ask for this label alone'
@@ -500,7 +505,9 @@ def call(name, a):
         st = job_status(job, label='ask', within=scope)
         if st.get('finished'):
             r = (st.get('results') or [{}])[0]
-            return dict(ok=bool(r.get('ok')), job=job, answer=r.get('answer'), result=r.get('result'), error=r.get('error'), seconds=r.get('seconds'), usage=r.get('usage'), profile=r.get('profile'))
+            return dict(ok=bool(r.get('ok')), job=job, answer=r.get('answer'), result=r.get('result'), error=r.get('error'),
+                        seconds=r.get('seconds'), usage=r.get('usage'), profile=r.get('profile'),
+                        **{key: r[key] for key in ('cut', 'partial_answer') if key in r})
         return dict(ok=True, job=job, running=True, note=f'still working after {wait} s: follow it with job_status', problem=st.get('problem'))
     raise KeyError(f'unknown tool {name}')
 

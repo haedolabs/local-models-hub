@@ -217,6 +217,47 @@ def test_units(box):
       and not fam['ctx']['by'].get('front') and fam['copies'][0]['stalled'], fam)
 
 
+def test_rollout():
+    from localmodels import agent
+    base = dict(id=F, key='vendor/new', variant='new@8bit', state='IDLE', parallel=2, context=8192, bytes=1000)
+    sibling = dict(base, id=F2, key='vendor/old', variant='old@4bit', bytes=500, context=2048)
+    rows = [sibling, base]
+    conf = dict(families={F: dict(key=base['key'], copies=2)})
+    door = object.__new__(gateway.Door)
+    with patch.object(llmshare, 'settings', return_value=conf), patch.object(llmshare, 'read_ok', return_value=True), \
+         patch.object(llmshare, 'loaded', _sandbox.listing(rows)), patch.object(peers.LINK, 'replicas', return_value=[]), \
+         patch.object(models, 'gpu', return_value={}), patch.object(models, 'conditions', return_value=(0, 0)):
+        t('an ordinary family request cannot spill to the previous model key during a rollout', door._candidates(F) == [F])
+        sibling.update(key=base['key'], variant='new@4bit')
+        t('an explicit sibling id cannot select the wrong variant', door._candidates(F2) == [F])
+        fam = peers.report()['families'][F]
+        t('a peer counts only slots of the advertised fingerprint', fam['slots'] == 2 and fam['fingerprint'] == peers.fingerprint(base))
+        with patch.object(recycle, 'draining', return_value={F}):
+            t('the previous variant cannot serve while the base drains', not door._candidates(F) and not peers.report()['families'][F]['slots'])
+        door._link, door._link_pin = 'front', '0' * 64
+        t('the peer refuses a request pinned to an obsolete offer', not door._candidates(F))
+        peer, link = peers.Peer('mac'), peers.Link()
+        link.peers, link.order = {'mac': peer}, ['mac']
+        peer.state, peer.url, peer.match, peer.cap = 'up', 'http://127.0.0.1:1', {F: (True, None)}, {F: 2}
+        peer.report = dict(families={F: fam})
+        c = peers.cid(F, 'mac')
+        with patch.object(llmshare, 'listed', return_value=rows), patch.object(peers, 'token', return_value=TOKEN):
+            t('a linked request carries the model fingerprint the front accepted',
+              link.replicas(F) == [c] and link.target(c)[1].get('X-Hub-Fingerprint') == peers.offer_pin(fam['fingerprint']))
+            base['variant'] = 'another@8bit'
+            t('a rollout here invalidates a stale peer match before the next poll', not link.replicas(F) and not link.target(c)[0])
+            base['variant'] = 'new@8bit'
+        fam.update(match=True, cap=0)
+        offered = {F: fam, 'other': dict(fam, match=False)}
+        with patch.object(peers, 'view', return_value=[dict(state='up', families=offered)]):
+            def catalog(path):
+                return peers.embedding_catalog(dict(data=[dict(id='local-only', type='llm', state='loaded')]))
+            with patch.object(agent, 'get', side_effect=catalog):
+                chosen, _ = agent.loaded_model()
+                t('ask discovers a matching busy peer and its usable context, ignoring local and mismatched models',
+                  chosen and chosen['id'] == F and agent.context_of(F) == 8192 and not agent.loaded_model('other')[0])
+
+
 def test_keeper(box):
     print("the peer's keeper: LM Studio's guardrail refusing a load, said plainly, not retried blindly; no lone copy recycled without proof")
     from localmodels import llmshare as L
@@ -937,6 +978,8 @@ def test_two_doors(box):
         t('a web page over the link (an Origin): refused', link('/hub/peer', headers={'Origin': 'http://example.com'})[0] == 403)
         t('an unload over the link: refused', link('/api/v1/models/unload', method='POST', body=dict(instance_id=F))[0] == 403)
         t("the dashboard over the link: refused", link('/')[0] == 403)
+        t('a linked request cannot use weights loaded after the advertised offer',
+          link('/v1/chat/completions', method='POST', body=dict(model=F, messages=[]), headers={'X-Hub-Fingerprint': '0' * 64})[0] == 503)
         open(peers.TOKEN_FILE, 'w').write('c' * 64 + '\n'); os.chmod(peers.TOKEN_FILE, 0o600)
         L.poll(force=True)
         v = {p['name']: p for p in peers.view()}.get('peer') or {}
@@ -1295,6 +1338,7 @@ def main():
         crashes._seen_state.update(at=0.0, st={})
         peers.LMSTUDIO_HOME = os.path.join(box, 'lmstudio-home'); os.makedirs(peers.LMSTUDIO_HOME)     # never this Mac's own LM Studio settings
         test_units(box)
+        test_rollout()
         test_keeper(box)
         test_commands(box)
         test_copy_model(box)

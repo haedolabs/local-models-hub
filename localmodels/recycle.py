@@ -228,9 +228,9 @@ def job():
     return ((crashes._read().get('recycle') or {}).get('job')) or None
 
 
-def draining():
-    """The copies the door must send nothing new to right now."""
-    j = job()
+def draining(fresh=False):
+    """The replica excluded from routing. A grant must see drains published by another worker since selection."""
+    j = (crashes._read(fresh=True).get('recycle') or {}).get('job') if fresh else job()
     return {j['copy']} if j else set()
 
 
@@ -366,7 +366,7 @@ def ready(rows, busy):
     row = next((x for x in rows if x['id'] == j['copy']), None)
     held = busy.get(llmshare._safe(j['copy']), 0)
     if j.get('stall'): return j, held == 0 or time.time() - (j.get('stall_at') or j.get('since') or 0) >= STALL_GRACE
-    return j, held == 0 and (row is None or row['state'] == 'IDLE')
+    return j, held == 0 and (row is None or (row['state'] == 'IDLE' and not llmshare.model_busy(row)))
 
 
 def given_up(copy, why, states=('draining', 'reloading'), retry=True):

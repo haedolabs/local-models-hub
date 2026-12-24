@@ -245,7 +245,8 @@ def _cell(cell):
             isinstance(cell.get('requests'), list) and len(cell['requests']) == cell['n']):
         raise ValueError('expected a complete loadbench cell with wall time and per-request scores')
     tasks, latencies = {}, []
-    found = invented = failed = exact = 0
+    found = invented = failed = field_exact = exact = unmeasured = 0
+    quotes = dict(quoted=0, missing_quotes=0, wrong_quotes=0, duplicate_quotes=0)
     for r in cell['requests']:
         if not (isinstance(r, dict) and all(count(r.get(k)) for k in ('seed', 'found', 'planted', 'invented')) and
                 r['found'] <= r['planted'] and _number(r.get('seconds')) and isinstance(r.get('parsed'), bool)):
@@ -254,20 +255,33 @@ def _cell(cell):
         tasks[r['seed']] = r['planted']
         latencies.append(r['seconds'])
         invented += r['invented']
-        if r.get('error') or not r['parsed'] or r.get('finish') == 'length' or r.get('empty'):
+        if any(k in r for k in quotes):
+            if (not all(count(r.get(k)) for k in quotes) or r['quoted'] > r['found'] or
+                    sum(r[k] for k in quotes) != r['found'] + r['invented']):
+                raise ValueError('invalid loadbench quotation counts')
+            for k in quotes: quotes[k] += r[k]
+        else:
+            unmeasured += 1
+        if r.get('error') or not r['parsed'] or r.get('finish') != 'stop' or r.get('empty'):
             failed += 1
             continue
         found += r['found']
-        exact += int(r['found'] == r['planted'] and not r['invented'])
+        if r['found'] == r['planted'] and not r['invented']:
+            field_exact += 1
+            if r.get('quoted') == r['planted']: exact += 1
     wall = cell['wall']
     reasons = []
     if failed: reasons.append(f'{failed} failed, truncated, or empty responses')
     if invented: reasons.append(f'{invented} invented figures')
+    if unmeasured:
+        reasons.append(f'{unmeasured} memos lack quotation measurements')
+        quotes = dict.fromkeys(quotes)
     if exact != len(tasks): reasons.append(f'{exact} of {len(tasks)} memos matched exactly')
     if not all(tasks.values()): reasons.append('Some memos had no planted figures')
     if cell['at_once'] > len(tasks): reasons.append('Fewer memos than concurrent requests')
     return tasks, dict(model=cell['model'], at_once=cell['at_once'], wall=wall, p95_s=_p95(latencies),
-                       found=found, planted=sum(tasks.values()), invented=invented, failed=failed, exact=exact, reasons=reasons,
+                       found=found, planted=sum(tasks.values()), invented=invented, failed=failed, field_exact=field_exact,
+                       exact=exact, reasons=reasons, **quotes,
                        correct_per_s=round(found / wall, 3), exact_per_s=round(exact / wall, 3))
 
 

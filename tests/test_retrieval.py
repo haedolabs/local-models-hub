@@ -119,6 +119,33 @@ class Search(unittest.TestCase):
         git('rm', '--cached', '-f', 'sub/valid.py')
         self.assertFalse(retrieval.verify(sub, matches[0])['ok'])
 
+    def test_linked_checkout_under_hidden_worktree_container(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        def git(*args):
+            subprocess.run(['git', '-C', self.root, '-c', 'user.name=test', '-c', 'user.email=t@example.invalid',
+                            '-c', 'commit.gpgsign=false', *args], check=True, env=env, capture_output=True)
+        git('init', '--template=')
+        git('add', 'routing.py')
+        git('commit', '-m', 'fixture')
+        for container in ('.worktrees/example', '.claude/worktrees'):
+            checkout = self.root / container / 'branch'
+            git('worktree', 'add', '--detach', checkout)
+            (checkout / 'routing.py').write_text('checkout only')
+            (checkout / 'untracked.py').write_text('checkout only')
+            hits = retrieval.search(checkout, 'checkout only')['hits']
+            self.assertEqual([h['path'] for h in hits], ['routing.py'])
+            self.assertTrue(retrieval.verify(checkout, hits[0])['ok'])
+            self.assertEqual(retrieval.index(checkout, 'embed')['files'], 1)
+            for rel in ('build', '.private', 'credentials', '.worktrees/nested'):
+                excluded = checkout / rel
+                excluded.mkdir(parents=True)
+                with self.assertRaises(ValueError): retrieval.search(excluded, 'test')
+            other = checkout.parent / 'other'
+            other.mkdir()
+            (other / '.git').write_bytes((checkout / '.git').read_bytes())
+            with self.assertRaises(ValueError): retrieval.search(other, 'test')
+            with self.assertRaises(ValueError): retrieval.search(checkout.parent, 'test')
+
     def test_plain_folder_does_not_include_nested_git_projects(self):
         nested = self.root / 'nested'
         sub = nested / 'sub'

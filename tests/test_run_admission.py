@@ -1,7 +1,8 @@
 """Sandbox checks for local slot wakeups and run validation at grant."""
+import io
 import threading
 import unittest
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -94,6 +95,23 @@ class RunAdmission(unittest.TestCase):
         self.assertNotEqual(rid, successor)
         with self.assertRaises(ValueError):
             runs.from_headers(dict(headers, **{'X-Run-ID': rid}), 'legacy')
+
+    def test_health_errors_never_authorize_direct_inference(self):
+        path = '/v1/chat/completions'
+        for status in [429, 500, 503, b'{"ok":false}', b'[]', b'broken']:
+            health = (HTTPError(L.HUB, status, 'busy', {}, io.BytesIO())
+                      if isinstance(status, int) else io.BytesIO(status))
+            with self.subTest(status=status), patch.dict(L._hub, at=0), \
+                    patch.object(L, 'urlopen', side_effect=[health, io.BytesIO(b'{}')]) as send:
+                L.post(path, {'model': MODEL}, 'test')
+                self.assertEqual(send.call_args.args[0].full_url, L.HUB + path)
+                self.assertTrue(L.hub_up())
+
+    def test_gateway_recovers_before_the_next_request(self):
+        with patch.dict(L._hub, at=0), patch.object(L, 'urlopen', side_effect=[
+                URLError(ConnectionRefusedError()), io.BytesIO(b'{}')]):
+            self.assertFalse(L.hub_up())
+            self.assertTrue(L.hub_up())
 
     def test_sdk_keeps_controlled_requests_at_the_gateway(self):
         refused = URLError(ConnectionRefusedError())

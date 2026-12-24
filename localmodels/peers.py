@@ -392,6 +392,24 @@ def fingerprint(row):
     return dict(variant=row.get('variant') or row.get('key'), bytes=row.get('bytes'), format=row.get('format'), definition=definition(row.get('key')))
 
 
+def family_fingerprints(rows):
+    """Choose the base instance before excluding draining or unavailable replicas. Listing order can change on reload."""
+    return {base: fingerprint(row) for base, row in llmshare.family_heads(rows).items()}
+
+
+def _local_identity(fam):
+    return family_fingerprints(r for r in llmshare.listed() if llmshare.family(r['id']) == fam).get(fam)
+
+
+def _offered(peer, fam):
+    return (((peer.report or {}).get('families') or {}).get(fam) or {}).get('fingerprint')
+
+
+def offer_pin(fp):
+    """Bind an ordinary linked request to the model the peer advertised at admission."""
+    return hashlib.sha256(json.dumps(fp, sort_keys=True).encode()).hexdigest()
+
+
 def match(mine, theirs, pinned=None):
     """Whether a peer's copy of a family is the same model as this Mac's. mine: this Mac's fingerprint (live, or the last
     seen), None when this Mac has never seen the family loaded; pinned: the variant the settings name, if any.
@@ -534,7 +552,7 @@ def send(src, target, dest):
 # ---------------------------------------------------------------- the peer's side: what it tells a front
 def usable_copy(copy):
     return (isinstance(copy, dict) and copy.get('state') != 'LOADING'
-            and not any(copy.get(k) for k in ('down', 'draining', 'stalled')))
+            and not any(copy.get(k) for k in ('down', 'draining', 'stalled', 'mismatch')))
 
 
 def capacity_for(fam, front):
@@ -565,11 +583,13 @@ def report(front=None):
     marks = llmshare.inflight()
     loads = admission.in_flight(marks)
     usable_ids = collections.defaultdict(set)
+    heads = llmshare.family_heads(rows)
+    identities = {base: fingerprint(r) for base, r in heads.items()}
     for r in rows:
         base = llmshare.family(r['id'])
         kind = 'embedding' if r.get('type') == 'embedding' or llmshare.embedding(base, conf) else 'llm'
         f = fams.setdefault(base, dict(kind=kind, copies=[], slots=0, busy=0, answering=collections.Counter(), answering_usable=collections.Counter(),
-                                       holders=collections.Counter(), fingerprint=None, in_settings=base in conf,
+                                       holders=collections.Counter(), fingerprint=identities[base], in_settings=base in conf,
                                        ctx=dict(budget=0, load=0, by=collections.Counter())))
         down = r['id'] in crashes.down_copies(base)
         n = busy.get(llmshare._safe(r['id']), 0)
@@ -577,12 +597,12 @@ def report(front=None):
         copy = dict(id=r['id'], parallel=r.get('parallel') or 1, context=r.get('context'), state=r['state'], busy=n,
                     down=down, draining=r['id'] in draining, stalled=r['id'] in stalled, ctx=loads.get(r['id'], 0), budget=b)
         copy['fingerprint'] = fingerprint(r)
+        if not llmshare.same_model(r, heads[base]) or copy['fingerprint'] != f['fingerprint']: copy['mismatch'] = True
         f['copies'].append(copy)
         if usable_copy(copy):
             usable_ids[base].add(r['id'])
             f['slots'] += max(1, r.get('parallel') or 1); f['busy'] += n
             f['ctx']['budget'] += b; f['ctx']['load'] += loads.get(r['id'], 0)
-        if f['fingerprint'] is None or r['id'] == base: f['fingerprint'] = copy['fingerprint']
     for m in marks:
         if m.get('state') != 'answering': continue
         f = fams.get(llmshare.family(m.get('copy') or m.get('model')))
@@ -755,6 +775,10 @@ class Link:
                             key=lambda c: (c.get('id') != b, len(str(c.get('id'))), str(c.get('id'))))
                 p.first[b] = int(cs[0].get('parallel') or 1) if cs else 0
                 if b not in conf: p.match[b] = (False, "not a family in this host's settings"); continue
+                if any(c.get('fingerprint') and c['fingerprint'] != f.get('fingerprint') for c in cs):
+                    p.match[b] = (False, 'peer is serving different variants of the same family')
+                    p.cap[b] = p.first[b] = 0
+                    continue
                 p.match[b] = match(self.mine.get(b), (f or {}).get('fingerprint'), (conf.get(b) or {}).get('variant'))
         self._ensure_embeddings(p, tok, rep, conf)
         if p.state == 'up' and time.time() - p.route_at > ROUTE_EVERY:
@@ -799,9 +823,7 @@ class Link:
 
     def _mine(self):
         """This Mac's own fingerprint of each family it has loaded now (the last one seen stands while none is)."""
-        for r in llmshare.loaded():
-            b = llmshare.family(r['id'])
-            if r['id'] == b or b not in self.mine: self.mine[b] = fingerprint(r)
+        self.mine.update(family_fingerprints(llmshare.loaded()))
 
     # ---- the door's queue asks these
     def replicas(self, model, skip=(), full=False):
@@ -811,8 +833,10 @@ class Link:
         fam = llmshare.family(model)
         self.follow()
         if not self.peers or fam not in (llmshare.settings().get('families') or {}): return []
+        local = _local_identity(fam)
         with self.lock:
             return [cid(fam, n) for n in self.order if n in self.peers and n not in skip and self.peers[n].state == 'up'
+                    and (not local or _offered(self.peers[n], fam) == local)
                     and self.peers[n].match.get(fam, (False,))[0] and (self.peers[n].cap.get(fam, 0) > 0 or full and self.peers[n].first.get(fam, 0) > 0)]
 
     def conversation_host(self, copy):
@@ -896,10 +920,16 @@ class Link:
         return others + load + need <= budget
 
     def target(self, c):
-        """Where to send a request for a copy on a peer, and the headers that let it in: (url, {header: value})."""
-        _, name = split(c)
-        with self.lock: p = self.peers.get(name)
-        return (p.url if p else None), {'X-Hub-Token': token() or '', 'X-Hub-From': me()}
+        """Recheck the offer in case either Mac changed models after the last poll."""
+        fam, name = split(c)
+        with self.lock:
+            p = self.peers.get(name)
+            if not p or p.state != 'up' or not p.match.get(fam, (False,))[0]: return None, {}
+            fp = _offered(p, fam)
+            url = p.url
+        local = _local_identity(fam)
+        if not fp or (local and fp != local): return None, {}
+        return url, {'X-Hub-Token': token() or '', 'X-Hub-From': me(), 'X-Hub-Fingerprint': offer_pin(fp)}
 
     def failed(self, c, code, words, headers=None):
         """A request sent to a peer got no answer from it (nothing reached the program): mark the peer for what it said.
@@ -1088,27 +1118,30 @@ def capacity(model):
 
 
 def embedding_catalog(catalog):
-    """The v0 catalog in peers-only mode: preserve native metadata and show an embedding as loaded only when a
-    healthy, matching peer serves it. Busy slots still count as loaded; a requested or mismatched model does not."""
+    """The peers-only v0 catalog. A busy matching peer still serves its model once a slot opens."""
     families = llmshare.settings().get('families') or {}
     serving = {}
     for p in view():
         if p.get('state') != 'up': continue
         for b, f in (p.get('families') or {}).items():
-            if llmshare.embedding(b, families) and f.get('match') and f.get('slots'):
-                contexts = [c['context'] for c in f.get('copies') or [] if usable_copy(c) and c.get('context')]
-                serving.setdefault(b, []).extend(contexts)
+            if b not in families or not f.get('match') or not f.get('slots'): continue
+            embedding = llmshare.embedding(b, families)
+            if f.get('kind') and (f['kind'] == 'embedding') != embedding: continue
+            copies = [c for c in f.get('copies') or [] if usable_copy(c)]
+            if not copies or any(c.get('fingerprint') and c['fingerprint'] != f.get('fingerprint') for c in copies): continue
+            serving.setdefault(b, []).extend(c.get('context') for c in copies)
     rows = catalog.setdefault('data', [])
-    by_id = {m.get('id'): m for m in rows if isinstance(m, dict) and m.get('type') == 'embeddings'}
+    by_id = {m.get('id'): m for m in rows if isinstance(m, dict) and m.get('type') in ('embeddings', 'llm', 'vlm')}
     for m in by_id.values():
         m['state'] = 'not-loaded'
         m.pop('loaded_context_length', None)
     for b, contexts in serving.items():
         m = by_id.get(b)
         if m is None:
-            m = dict(id=b, object='model', type='embeddings'); rows.append(m)
+            m = dict(id=b, object='model', type='embeddings' if llmshare.embedding(b, families) else 'llm'); rows.append(m)
+        if (m['type'] == 'embeddings') != llmshare.embedding(b, families): continue
         m['state'] = 'loaded'
-        if contexts: m['loaded_context_length'] = min(contexts)
+        if all(type(n) is int and n > 0 for n in contexts): m['loaded_context_length'] = min(contexts)
     return catalog
 
 

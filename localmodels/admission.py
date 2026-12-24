@@ -92,7 +92,7 @@ def ratio():
 
 
 def ratio_sample(row):
-    return (row.get('status') == 200 and isinstance(row.get('bytes'), int) and row['bytes'] > 0
+    return (row.get('status') == 200 and not row.get('continuation') and isinstance(row.get('bytes'), int) and row['bytes'] > 0
             and isinstance(row.get('prompt_tokens'), int) and row['prompt_tokens'] >= 500)
 
 

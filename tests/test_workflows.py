@@ -128,8 +128,8 @@ class Workflow(unittest.TestCase):
             batches.run(d)
             self.assertEqual(batches.status(d)['state'], 'waiting')
             self.assertEqual(batches.status(d)['done'], 1)
-            with batches.database(d, True) as db, db: db.execute('UPDATE run SET wake=0')
-            batches.run(d)
+            with patch.object(batches.time, 'time', return_value=batches.status(d)['retry_at'] + 1):
+                batches.run(d)
             self.assertEqual(batches.status(d)['failed'], 2)
             self.assertEqual(calls, ['decide', 'verify', 'verify'])
             self.assertEqual(batches.retry(d), 2)
@@ -156,6 +156,81 @@ class Workflow(unittest.TestCase):
         self.assertEqual(json.loads(Path(d, 'decide.json').read_text())['result'], saved['result'])
         efficiency = batches.status(d)['efficiency']
         self.assertEqual((efficiency['format'], efficiency['fallback'], efficiency['tokens_per_success']), (1, 1, 14))
+
+    def test_offline_model_does_not_stop_independent_branches(self):
+        stages = [dict(id='a', prompt='a', model='offline'), dict(id='also', prompt='also', model='offline'),
+                  dict(id='b', prompt='b'), dict(id='c', prompt='c', needs=['b']),
+                  dict(id='join', prompt='join', needs=['a', 'c'])]
+        _, d = self.submit(stages, parallel=1)
+        calls, offline = [], True
+        def send(spec, path, body, headers):
+            calls.append(body['messages'][1]['content'].splitlines()[0])
+            if offline and spec['model'] == 'offline': raise agent.Deferred('waiting for a permitted replica', 5)
+            return dict(choices=[dict(message=dict(content='done'), finish_reason='stop')])
+        with patch.object(batches, 'request', side_effect=send):
+            batches.run(d)
+            self.assertEqual(calls, ['a', 'b', 'c'])
+            self.assertEqual([r['custom_id'] for r in batches.results(d)], ['b', 'c'])
+            self.assertEqual(batches.status(d)['state'], 'waiting')
+            self.assertGreater(batches.status(d)['retry_at'], 0)
+            offline = False
+            with patch.object(batches.time, 'time', return_value=batches.status(d)['retry_at'] + 1):
+                batches.run(d)
+        self.assertEqual(calls, ['a', 'b', 'c', 'a', 'also', 'join'])
+        self.assertTrue(batches.status(d)['finished'])
+
+    def test_generation_hold_stops_all_models(self):
+        _, d = self.submit([dict(id='a', prompt='a'), dict(id='b', prompt='b', model='second')])
+        with patch.object(batches, 'perform', side_effect=batches.GenerationHold('paused')) as perform:
+            batches.run(d)
+            self.assertEqual(perform.call_count, 1)
+        self.assertEqual(batches.status(d)['done'], 0)
+
+    def test_models_keep_separate_retry_deadlines(self):
+        _, d = self.submit([dict(id='a', prompt='a'), dict(id='b', prompt='b', model='second')])
+        calls = []
+        def perform(spec, task, progress):
+            calls.append(task['id'])
+            if calls.count(task['id']) == 1:
+                raise agent.Deferred('waiting for a permitted replica', 300 if task['id'] == 'a' else 5)
+            return dict(ok=True, answer='done')
+        with patch.object(batches, 'perform', side_effect=perform):
+            now = batches.time.time()
+            with patch.object(batches.time, 'time', return_value=now): batches.run(d)
+            self.assertEqual(batches.status(d)['retry_at'], now + 5)
+            with patch.object(batches.time, 'time', return_value=now + 6): batches.run(d)
+            self.assertEqual(calls, ['a', 'b', 'b'])
+            self.assertEqual(batches.status(d)['retry_at'], now + 300)
+            with patch.object(batches.time, 'time', return_value=now + 301): batches.run(d)
+        self.assertEqual(calls, ['a', 'b', 'b', 'a'])
+        self.assertTrue(batches.status(d)['finished'])
+
+    def test_final_commit_can_be_exported_after_run_ends(self):
+        from localmodels import hardware, runs
+        _, d = self.submit([dict(id='one', prompt='one')], opportunistic=True)
+        with patch.object(hardware, 'background', return_value=True), \
+             patch.object(batches, 'perform', return_value=dict(ok=True, answer='done')), \
+             patch.object(batches, 'agent_files', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError): batches.run(d)
+        s = batches.status(d)
+        self.assertEqual(s['done'], 1)
+        runs.declare(s['project'], None, end=True, run_id=s['run_id'])
+        stop = threading.Event()
+        with patch.object(hardware, 'background', return_value=False), \
+             patch.object(batches, 'queued', return_value=[d]), patch.object(stop, 'wait', side_effect=lambda _: stop.set()), \
+             patch.object(batches.subprocess, 'Popen') as spawn:
+            batches.recover(stop)
+            self.assertEqual([c.args[0][-1] for c in spawn.call_args_list], [d])
+        with patch.object(batches, 'perform') as perform, patch.object(hardware, 'background', return_value=False), \
+             patch.object(batches, 'agent_files', wraps=batches.agent_files) as export:
+            batches.run(d)
+            batches.run(d)
+            perform.assert_not_called()
+            export.assert_called_once()
+        self.assertTrue(batches.status(d)['finished'])
+        self.assertEqual(batches.page(d, include=True)['results'][0]['answer'], 'done')
+        self.assertFalse(Path(batches.marker(d)).exists())
+        self.assertTrue(Path(d, 'summary.json').exists())
 
     def test_join_failure_before_skip(self):
         stages = [DECIDE, dict(VERIFY, id='skip', when=dict(VERIFY['when'], equals=False)),

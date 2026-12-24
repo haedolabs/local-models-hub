@@ -14,7 +14,7 @@ them planted (dates and amounts; the generator knows the answers), and a strict 
 4 concurrent} x {thinking on; thinking off}. The one-instance cell pins every request to the second replica (<family>:2), so
 nothing is unloaded and the first replica idles, which is the same for throughput. Per cell it prints: wall time, completion and
 prompt tokens a second in all, seconds a request (median, p90), empty answers, recall of planted quantity/value pairs,
-and unmatched items (the report's `invented` count). All cells use the same seeded memos. It holds a 'test' lease and refuses to start while a batch is using
+unmatched items, and exact source sentences for the reported pairs. All cells use the same seeded memos. It holds a 'test' lease and refuses to start while a batch is using
 the models (--anyway: start regardless). --smoke: two short requests in one cell, to check the tool itself. Report:
 ~/Library/Logs/LocalModels/loadbench-<time>.json. Run it when the model or the engine changes; GUIDE.md keeps what it found.
 --url measures one LM Studio directly (another Mac's, say, through `ssh -L 2234:127.0.0.1:1234 <that Mac>`): the same
@@ -33,7 +33,7 @@ so the numbers compare with the one-instance cells of a run through the gateway.
                              window, when the gateway refuses new requests and the instance manager recycles nothing.
                              Report: ~/Library/Logs/LocalModels/loadbench-memory-<time>.json.
 """
-import argparse, concurrent.futures as cf, contextlib, http.client, json, os, random, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
+import argparse, collections, concurrent.futures as cf, contextlib, http.client, json, os, random, re, statistics, subprocess, sys, threading, time, urllib.error, urllib.request
 
 if __name__ == '__main__' and sys.argv[1:2] == ['mixed']:
     from mixed_load import main as mixed_main
@@ -84,7 +84,7 @@ def date_forms(y, m, d):
 
 
 def memo(seed, chars=13000, planted_share=0.5):
-    """-> (text, planted [{quantity, kind, value, forms}]): about chars characters, planted_share of its sentences a fact."""
+    """-> (text, planted [{quantity, kind, value, forms, quote}]): about chars characters, planted_share of its sentences a fact."""
     rnd, parts, planted, n = random.Random(seed), [], [], 0
     while n < chars:
         if rnd.random() < planted_share:
@@ -96,7 +96,7 @@ def memo(seed, chars=13000, planted_share=0.5):
                 y, m, d = rnd.randrange(2019, 2027), rnd.randrange(1, 13), rnd.randrange(1, 29)
                 forms = date_forms(y, m, d); v = rnd.choice(forms)
                 s = rnd.choice(DATES).format(q=q, v=v)
-            planted.append(dict(quantity=q, kind=kind, value=v, forms=forms))
+            planted.append(dict(quantity=q, kind=kind, value=v, forms=forms, quote=s))
         else: s = rnd.choice(FILLER)
         parts.append(s); n += len(s) + 1
         if rnd.random() < 0.12: parts.append('\n\n')
@@ -111,17 +111,32 @@ def norm(s):
     return value.replace(', ', ' ')
 
 
-def score(items, planted):
-    """Match each reported quantity and value to at most one planted mention, accepting equivalent date forms."""
-    remaining = [(norm(p['quantity']), {norm(f) for f in p['forms']}) for p in planted]
+def score(items, planted, *, evidence=False):
+    """Count field matches and verbatim sentences independently, once per source occurrence."""
+    aliases, fields, sentences = {}, collections.Counter(), collections.Counter()
+    for fact in planted:
+        name = norm(fact['quantity'])
+        forms = frozenset(norm(f) for f in fact['forms'])
+        pair = (name, forms)
+        for value in forms: aliases[name, value] = pair
+        fields[pair] += 1
+        if fact.get('quote'): sentences[pair, fact['quote']] += 1
+    found = quoted = missing = wrong = duplicate = 0
     for item in items:
-        quantity, value = norm(item['quantity']), norm(item['value'])
-        for i, (name, forms) in enumerate(remaining):
-            if name == quantity and value in forms:
-                remaining.pop(i)
-                break
-    found = len(planted) - len(remaining)
-    return found, len(items) - found
+        pair = aliases.get((norm(item['quantity']), norm(item['value'])))
+        if fields[pair]:
+            fields[pair] -= 1
+            found += 1
+        quote = item.get('quote')
+        if not isinstance(quote, str) or not quote.strip(): missing += 1
+        elif (pair, quote) not in sentences: wrong += 1
+        elif not sentences[pair, quote]: duplicate += 1
+        else:
+            sentences[pair, quote] -= 1
+            quoted += 1
+    if not evidence: return found, len(items) - found
+    return dict(found=found, invented=len(items) - found, quoted=quoted, missing_quotes=missing,
+                wrong_quotes=wrong, duplicate_quotes=duplicate)
 
 
 # ---------------------------------------------------------------- one request, through the gateway (or --url, direct)
@@ -154,8 +169,13 @@ def ask(model, text, think, max_tokens, tag):
     obj = agent.reply_json(m, choice.get('finish_reason'), 'object', prose=think)
     parsed = agent.valid(obj, SCHEMA)
     if not parsed and not err: err = 'answer did not match the extraction schema'
+    items = obj.get('items') if isinstance(obj, dict) else None
+    # A missing quotation still counts against fidelity when the other fields can be scored.
+    if not isinstance(items, list) or not all(isinstance(item, dict) and isinstance(item.get('quantity'), str)
+                                             and isinstance(item.get('value'), str) for item in items):
+        items = []
     u = r.get('usage') or {}
-    return dict(seconds=round(time.time() - t0, 1), items=obj['items'] if parsed else [], parsed=parsed, prompt=u.get('prompt_tokens') or 0,
+    return dict(seconds=round(time.time() - t0, 1), items=items, parsed=parsed, prompt=u.get('prompt_tokens') or 0,
                 completion=u.get('completion_tokens') or 0, reasoning=(u.get('completion_tokens_details') or {}).get('reasoning_tokens') or 0,
                 finish=choice.get('finish_reason'), error=err)
 
@@ -169,13 +189,14 @@ def cell(name, model, at_once, think, n, max_tokens, run_id):
         _tag[threading.get_ident()] = tag
         text, planted = memos[i]
         r = ask(model, text, think, max_tokens, tag)
-        found, invented = score(r['items'], planted)
-        r.update(tag=tag, seed=i, planted=len(planted), found=found, invented=invented, n_items=len(r['items']),
+        r.update(score(r['items'], planted, evidence=True))
+        r.update(tag=tag, seed=i, planted=len(planted), n_items=len(r['items']),
                  empty=r['parsed'] and not r['items'] and r['finish'] != 'length' and not r['error'])   # a well-formed answer with nothing in it
         r.pop('items')
         results[i] = r
         print(f"    {name} #{i + 1:>2}: {r['seconds']:>6.1f} s · {r['completion']:>5} tokens written ({r['reasoning']} thinking) · "
-              f"{r['n_items']:>3} items, {found} of {len(planted)} planted found, {invented} unmatched" + (f" · {r['error']}" if r['error'] else '')
+              f"{r['n_items']:>3} items, {r['found']} of {len(planted)} planted found, {r['invented']} unmatched, "
+              f"{r['quoted']} exact quotes" + (f" · {r['error']}" if r['error'] else '')
               + (' · EMPTY' if r['empty'] else ''), flush=True)
     with cf.ThreadPoolExecutor(max_workers=at_once) as ex: list(ex.map(one, range(n)))
     wall = time.time() - t0
@@ -189,7 +210,7 @@ def cell(name, model, at_once, think, n, max_tokens, run_id):
                 busy_completion_per_s=busy, per_request_per_s=round(busy / at_once, 1),
                 completion=comp, prompt=prom, median_s=secs[len(secs) // 2] if secs else None, p90_s=secs[int(len(secs) * 0.9)] if secs else None,
                 empty=sum(r['empty'] for r in rs), errors=sum(1 for r in rs if r['error']), cut_off=sum(1 for r in rs if r['finish'] == 'length'),
-                planted=sum(r['planted'] for r in rs), found=sum(r['found'] for r in rs), invented=sum(r['invented'] for r in rs),
+                **{k: sum(r[k] for r in rs) for k in ('planted', 'found', 'invented', 'quoted', 'missing_quotes', 'wrong_quotes', 'duplicate_quotes')},
                 items=sum(r['n_items'] for r in rs), requests=rs)
 
 
@@ -339,7 +360,8 @@ def main():
             print(f"  -> {c['wall']:.0f} s wall · {c['busy_completion_per_s']} tokens/s written while every slot is busy ({c['per_request_per_s']} a request; "
                   f"{c['completion_per_s']} over the wall time) + {c['prompt_per_s']} prompt tokens/s · a request: median {c['median_s']} s, p90 {c['p90_s']} s · "
                   f"{c['empty']} empty, {c['errors']} errors, {c['cut_off']} cut off at max tokens · "
-                  f"recall {c['found']}/{c['planted']} ({100 * c['found'] / max(1, c['planted']):.0f}%), {c['invented']} unmatched of {c['items']} items", flush=True)
+                  f"recall {c['found']}/{c['planted']} ({100 * c['found'] / max(1, c['planted']):.0f}%), {c['invented']} unmatched of {c['items']} items, "
+                  f"{c['quoted']} exact quotes", flush=True)
     time.sleep(1)
     rows = {r.get('session'): r for r in llmshare.requests_log((time.time() - t0) / 3600 + 0.1) if str(r.get('session', '')).startswith('loadbench-')}
     for c in out:
@@ -347,10 +369,10 @@ def main():
             d = rows.get(r['tag']) or {}
             r['waited'], r['copy'] = d.get('waited'), d.get('copy')
     print('\nsummary:')
-    print(f"  {'cell':<22} {'wall s':>7} {'busy w/s':>9} {'wall w/s':>9} {'prompt/s':>9} {'median s':>9} {'p90 s':>7} {'empty':>6} {'errors':>7} {'cut':>4} {'recall':>7} {'unmatched':>9}")
+    print(f"  {'cell':<22} {'wall s':>7} {'busy w/s':>9} {'wall w/s':>9} {'prompt/s':>9} {'median s':>9} {'p90 s':>7} {'empty':>6} {'errors':>7} {'cut':>4} {'recall':>7} {'unmatched':>9} {'quotes':>7}")
     for c in out:
         print(f"  {c['cell']:<22} {c['wall']:>7.0f} {c['busy_completion_per_s']:>9.1f} {c['completion_per_s']:>9.1f} {c['prompt_per_s']:>9.1f} {c['median_s'] or 0:>9.1f} "
-              f"{c['p90_s'] or 0:>7.1f} {c['empty']:>6} {c['errors']:>7} {c['cut_off']:>4} {100 * c['found'] / max(1, c['planted']):>6.0f}% {c['invented']:>9}")
+              f"{c['p90_s'] or 0:>7.1f} {c['empty']:>6} {c['errors']:>7} {c['cut_off']:>4} {100 * c['found'] / max(1, c['planted']):>6.0f}% {c['invented']:>9} {c['quoted']:>7}")
     print('  busy w/s: tokens written a second while every slot is busy (each request\'s own pace x slots); wall w/s: over the whole cell, tail included')
     os.makedirs(os.path.expanduser('~/Library/Logs/LocalModels'), exist_ok=True)
     path = os.path.expanduser(f"~/Library/Logs/LocalModels/loadbench-{time.strftime('%Y%m%d-%H%M')}.json")
@@ -376,7 +398,8 @@ def straight(a):
         c = cell(name, a.model, a.at_once, think, n, max_tokens, run_id)
         out.append(c)
         print(f"  -> {c['wall']:.0f} s wall · {c['busy_completion_per_s']} tokens/s written while every slot is busy · {c['prompt_per_s']} prompt tokens/s · "
-              f"median {c['median_s']} s · {c['empty']} empty, {c['errors']} errors · recall {c['found']}/{c['planted']}", flush=True)
+              f"median {c['median_s']} s · {c['empty']} empty, {c['errors']} errors · recall {c['found']}/{c['planted']}, "
+              f"{c['quoted']} exact quotes", flush=True)
     os.makedirs(os.path.expanduser('~/Library/Logs/LocalModels'), exist_ok=True)
     path = os.path.expanduser(f"~/Library/Logs/LocalModels/loadbench-{a.label}-{time.strftime('%Y%m%d-%H%M')}.json")
     json.dump(dict(url=BASE['url'], model=a.model, at=round(t0), n=n, max_tokens=max_tokens, minutes=round((time.time() - t0) / 60, 1), cells=out), open(path, 'w'), indent=1)

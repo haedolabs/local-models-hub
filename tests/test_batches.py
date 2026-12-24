@@ -414,6 +414,7 @@ class Durable(unittest.TestCase):
                             BytesIO(b'private diagnostic about record/2'))
         with patch.object(llmshare, 'urlopen', side_effect=refusal):
             batches.run(folder)
+        self.assertTrue(refusal.closed)
         state = batches.status(folder)
         self.assertEqual((state['state'], state['done'], state['failed']), ('waiting', 0, 0))
         self.assertIn('permits only this Mac', state['reason'])
@@ -648,6 +649,85 @@ class Durable(unittest.TestCase):
                 dispatch.reset_mock()
             with post(local, '/v1/embeddings') as reply: self.assertEqual(reply.status, 200)
             dispatch.assert_called_once()
+
+    def test_generation_names_survive_local_and_linked_headers(self):
+        from localmodels import gateway, runs
+        project, run, phase = 'Review 20% — 東京', 'Audit — draft', 'Résultats ✓'
+        with patch.object(batches, 'model_info', return_value=(MODEL, '0' * 64, 4096)):
+            _, d = batches.submit(mcp_server.AGENTS, self.scope, self.project, project,
+                                  [item(1, '/v1/embeddings')], 1, False, run, phase, MODEL, [])
+        seen = []
+        def receive(req, **kw):
+            headers = dict(req.header_items())
+            def read(headers):
+                raw = ''.join(f'{k}: {v}\r\n' for k, v in headers.items()) + '\r\n'
+                return http.client.parse_headers(BytesIO(raw.encode('latin1')))
+            door = object.__new__(gateway.Door)
+            door.headers = read(headers)
+            door._body = lambda: req.data
+            door._link = None
+            def dispatch(path, body, payload, actual):
+                names = runs.from_headers(door.headers, actual)
+                seen.append((actual, names['run'], names['phase']))
+                linked = {'X-Project': actual, 'X-Run': names['run'], 'X-Phase': names['phase']}
+                runs.encode_batch_names(linked)
+                incoming = read(linked)
+                runs.decode_batch_names(incoming)
+                seen.append(tuple(incoming[k] for k in ('X-Project', 'X-Run', 'X-Phase')))
+                return BytesIO(b'{"data":[{"index":0,"embedding":[1]}]}')
+            door.generate = dispatch
+            return door.batch_inference(batches.GENERATION_ROUTES['/v1/embeddings'])
+        with patch.object(llmshare, 'urlopen', side_effect=receive): batches.run(d)
+        self.assertEqual(seen, [(project, run, phase)] * 2)
+        self.assertEqual(batches.status(d)['failed'], 0)
+        self.assertTrue(batches.status(d)['finished'])
+
+    def test_same_second_default_runs_in_distinct_project_folders(self):
+        from localmodels import runs
+        def submit(folder, **options):
+            root = Path(self.project, folder, 'project')
+            root.mkdir(parents=True, exist_ok=True)
+            return mcp_server.start('batch', [item(0, '/v1/embeddings')], parallel=1, folder=str(root), **options)
+        with patch.object(batches, 'model_info', return_value=(MODEL, '0' * 64, 4096)), \
+             patch.object(time, 'strftime', return_value='20261125-010203'):
+            first, a = submit('one')
+            second, b = submit('two', submission_key='key')
+            self.assertEqual(submit('two', submission_key='key')[0], second)
+            self.assertEqual(first.split('/')[1], second.split('/')[1])
+            left, right = runs.resolve(batches.identity(a)), runs.resolve(batches.identity(b))
+            self.assertEqual(left['project'], right['project'])
+            self.assertEqual(left['run'], first.split('/')[1])
+            self.assertNotEqual(left['run'], right['run'])
+            self.assertNotEqual(left['namespace'], right['namespace'])
+            with self.assertRaisesRegex(ValueError, 'another project folder'): submit('two', run=left['run'])
+            with self.assertRaisesRegex(ValueError, 'another project folder'): submit('two', run_id=left['run_id'])
+
+    def test_batch_header_encoding_is_explicit_and_rejects_controls(self):
+        from localmodels import runs
+        names = {'X-Project': '100%2F', 'X-Run': 'literal %0A'}
+        runs.decode_batch_names(names)
+        self.assertEqual(names['X-Run'], 'literal %0A')
+        runs.encode_batch_names(names)
+        self.assertEqual(names, {'X-Project': '100%2F', 'X-Run': 'literal %0A'})
+        names['X-Run'] = '判定'
+        runs.encode_batch_names(names)
+        self.assertEqual(names['X-Project'], '100%2F')
+        for bad in ('%0D%0A', '%00', '%FF'):
+            with self.assertRaises(ValueError): runs.decode_batch_names(dict(names, **{'X-Run': bad}))
+        runs.decode_batch_names(names)
+        self.assertEqual(names, {'X-Project': '100%2F', 'X-Run': '判定'})
+
+    def test_active_generation_rejected_by_gateway_backs_off(self):
+        _, d = self.submit([item(0, '/v1/embeddings')])
+        refusal = HTTPError('http://localhost/', 409, 'inactive', {'X-Batch-Ended': '1'}, BytesIO())
+        with patch.object(llmshare, 'urlopen', side_effect=refusal) as send:
+            batches.run(d)
+            batches.run(d)
+        s = batches.status(d)
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual((s['state'], s['done']), ('waiting', 0))
+        self.assertIn('identity', s['reason'])
+        self.assertGreater(s['retry_at'], time.time())
 
     def test_saved_agent_context_on_wire(self):
         from localmodels import gateway

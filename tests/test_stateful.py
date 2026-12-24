@@ -14,7 +14,7 @@ from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 import _sandbox
-from localmodels import gateway, llmshare, peers, ownership
+from localmodels import admission, gateway, llmshare, peers, ownership
 
 
 class OwnershipTests(unittest.TestCase):
@@ -48,6 +48,28 @@ class OwnershipTests(unittest.TestCase):
                 self.assertEqual(self.use(route, previous_response_id=first)[0], 503)
                 self.door._link = None
 
+    def test_history_reservation_after_worker_change(self):
+        for route, field, usage in [
+                ('/api/v1/chat', 'response_id', dict(stats=dict(input_tokens=48000, total_output_tokens=128))),
+                ('/v1/responses', 'id', dict(usage=dict(input_tokens=48000, output_tokens=128)))]:
+            with self.subTest(route=route), patch.object(admission, 'window', return_value=65536), \
+                    patch.object(admission, 'budget', return_value=65536):
+                self.use(route)
+                self.door._remember_response(dict(usage, **{field: 'large-history'}), None)
+                door = gateway.Door.__new__(gateway.Door)
+                j = dict(model='demo', previous_response_id='large-history', max_output_tokens=128)
+                self.assertIsNone(door._conversation(route, j))
+                body = json.dumps(j).encode()
+                need = door._context_need(body, j, 'demo', False)
+                self.assertEqual(need, 48128 + admission.estimate(body, j))
+                self.assertFalse(admission.fits('demo', 30000, need))
+                door._remember_response({field: 'unknown-usage'}, None)
+                self.assertIsNone(door._conversation(route, dict(j, previous_response_id='unknown-usage')))
+                self.assertEqual(door._context_need(body, j, 'demo', False), 65536)
+                self.assertIsNone(door._conversation(route, {}))
+                self.assertEqual(door._context_need(body, j, 'demo', False), admission.estimate(body, j))
+        self.assertFalse(admission.ratio_sample(dict(status=200, continuation=True, bytes=86, prompt_tokens=48128)))
+
     def test_store_false_and_unknown(self):
         self.use('/v1/responses', store=False)
         self.door._remember_response({'id': 'no-store'}, None)
@@ -71,9 +93,16 @@ class OwnershipTests(unittest.TestCase):
         now = time.time() + 2 * ownership.TTL
         with patch.object(ownership, 'LIMIT', 2), patch.object(time, 'time', return_value=now):
             for value in ('oldest', 'middle', 'newest'):
-                ownership.remember('native', value, 'host')
+                ownership.remember('native', value, 'host', 900)
             self.assertIsNone(ownership.lookup('native', 'oldest'))
             self.assertEqual(ownership.lookup('native', 'middle'), 'host')
+            with ownership._open(ownership.path()) as db, db:
+                self.assertEqual(db.execute('SELECT count(*) FROM contexts').fetchone()[0], 2)
+                # A worker from before context accounting can update an ID during handoff.
+                db.execute('INSERT INTO owners VALUES (?,?,?) ON CONFLICT(digest) DO UPDATE SET expires=excluded.expires',
+                           (ownership._digest('native', 'middle'), 'host', now + 5))
+            self.assertEqual(ownership.resolve('native', 'middle'), ('host', None))
+            self.assertEqual(ownership.resolve('native', 'newest'), ('host', 900))
         with patch.object(time, 'time', return_value=now + ownership.TTL):
             self.assertIsNone(ownership.lookup('native', 'newest'))
 
